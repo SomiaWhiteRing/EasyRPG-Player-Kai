@@ -302,21 +302,21 @@ void Output::ErrorStr(std::string const& err) {
 }
 
 void Output::WarningStr(std::string const& warn) {
-	if (log_level < LogLevel::Warning) {
+	if (log_level < LogLevel::Warning || (Player::player_config.hide_maniac_logs.Get() && warn.compare(0, 6, "Maniac") == 0)) {
 		return;
 	}
 	WriteLog(LogLevel::Warning, warn, Color(255, 255, 0, 255));
 }
 
 void Output::InfoStr(std::string const& msg) {
-	if (log_level < LogLevel::Info) {
+	if (log_level < LogLevel::Info || (Player::player_config.hide_maniac_logs.Get() && msg.compare(0, 6, "Maniac") == 0)) {
 		return;
 	}
 	WriteLog(LogLevel::Info, msg, Color(255, 255, 255, 255));
 }
 
 void Output::DebugStr(std::string const& msg) {
-	if (log_level < LogLevel::Debug) {
+	if (log_level < LogLevel::Debug || (Player::player_config.hide_maniac_logs.Get() && msg.compare(0, 6, "Maniac") == 0)) {
 		return;
 	}
 	WriteLog(LogLevel::Debug, msg, Color(128, 128, 128, 255));

@@ -69,10 +69,11 @@ public:
 		std::function<void(void)> action;
 		OptionMode mode;
 		Font::SystemColor color = Font::ColorDefault;
-		int current_value;
-		int original_value;
-		int min_value;
-		int max_value;
+		double current_value;
+		double original_value;
+		double min_value;
+		double max_value;
+		double step_value = 1.0;
 		std::vector<int> options_index;
 		std::vector<std::string> options_text;
 		std::vector<std::string> options_help;
