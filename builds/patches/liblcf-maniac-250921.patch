@@ -110,7 +110,7 @@ index 2e82eaf..ffaf91e 100644
  SaveEventExecState,keyinput_decision,f,Int32,0x18,0,0,0,Maniac: Mouse Left (Bit 1)
  SaveEventExecState,keyinput_cancel,f,Int32,0x19,0,0,0,Maniac: Mouse Right (Bit 1)
 diff --git a/generator/csv/fields_easyrpg.csv b/generator/csv/fields_easyrpg.csv
-index 62b5fc7..4217c22 100644
+index 62b5fc7..2190e8b 100644
 --- a/generator/csv/fields_easyrpg.csv
 +++ b/generator/csv/fields_easyrpg.csv
 @@ -1,14 +1,42 @@
@@ -156,17 +156,16 @@ index 62b5fc7..4217c22 100644
  SaveEventExecState,easyrpg_active,f,Boolean,0xC9,False,0,0,When true state of an event is preserved in easyrpg_string and easyrpg_parameters
  SaveEventExecState,easyrpg_string,f,DBString,0xCA,,0,0,Preserved string data of an event
  SaveEventExecState,easyrpg_parameters,f,Vector<Int32>,0xCB,,0,0,Preserved int parameter of an event
-@@ -19,6 +47,9 @@ SavePicture,easyrpg_type,f,Enum<EasyRpgPictureType>,0xCA,0,0,1,Type of this pict
+@@ -19,6 +47,8 @@ SavePicture,easyrpg_type,f,Enum<EasyRpgPictureType>,0xCA,0,0,1,Type of this pict
  SavePicture,maniac_current_magnify_height,f,Double,0x0A,100.0,0,0,Current zoom level of picture (y direction).
  SavePicture,maniac_image_data,f,Vector<UInt8>,0x1C,,0,0,Deflate compressed image data of a picture modified with EditPicture command
  SavePicture,maniac_finish_magnify_height,f,Int32,0x24,100,0,0,Final zoom level to animate picture to (y direction).
-+SavePicture,maniac_image_data,f,Vector<UInt8>,0x1C,,0,0,Zlib compressed BGRA pixels of an original Maniac mutable picture
 +SavePicture,maniac_spritesheet_start,f,Int32,0x1D,0,0,0,Maniac automatic sheet start frame
 +SavePicture,maniac_spritesheet_end,f,Int32,0x1E,0,0,0,Maniac automatic sheet end frame
  SaveEasyRpgWindow,texts,f,Array<SaveEasyRpgText>,0x01,,0,0,Texts to render
  SaveEasyRpgWindow,width,f,Int32,0x02,0,0,0,Window width (px)
  SaveEasyRpgWindow,height,f,Int32,0x03,0,0,0,Window height (px)
-@@ -40,6 +71,7 @@ SaveMapEventBase,easyrpg_runtime_flags,f,EasyRpgEventRuntime_Flags,0xCC,0,0,0,Ru
+@@ -40,6 +70,7 @@ SaveMapEventBase,easyrpg_runtime_flags,f,EasyRpgEventRuntime_Flags,0xCC,0,0,0,Ru
  SavePartyLocation,maniac_horizontal_pan_speed,f,Double,0x8D,0,0,0,horizontal speed in the scrolls of the screen
  SavePartyLocation,maniac_vertical_pan_speed,f,Double,0x8E,0,0,0,vertical speed in the scrolls of the screen
  SaveSystem,maniac_strings,f,Vector<DBString>,0x24,,0,0,rpg::Strings
@@ -174,7 +173,7 @@ index 62b5fc7..4217c22 100644
  SaveSystem,maniac_message_window_width,f,Int32,0x2D,0,0,0,Width of the message window in pixels
  SaveSystem,maniac_message_window_height,f,Int32,0x2E,0,0,0,Height of the message window in pixels
  SaveSystem,maniac_message_font_name,f,DBString,0x2F,,0,0,Font to use in the message window
-@@ -52,9 +84,11 @@ SaveSystem,maniac_message_hook_callback_system_variable,f,Int32,0x43,0,0,0,Varia
+@@ -52,9 +83,11 @@ SaveSystem,maniac_message_hook_callback_system_variable,f,Int32,0x43,0,0,0,Varia
  SaveSystem,maniac_message_hook_callback_system_string_variable,f,Int32,0x44,0,0,0,String Variable populated when hook is invoked
  SaveSystem,maniac_message_hook_callback_user_variable,f,Int32,0x45,0,0,0,Variable (starting range) populated when hook is invoked
  SaveSystem,maniac_message_hook_callback_user_string_variable,f,Int32,0x46,0,0,0,String Variable populated when hook is invoked (TODO: Difference between System and User callback)
@@ -189,7 +188,7 @@ index 62b5fc7..4217c22 100644
  SaveSystem,maniac_options,,Vector<UInt8>,0x8A,,0,0,"Various FatalMix options (XX XA XB XC). A: MsgSkip OFF/RShift (0/4) B: TestPlay Keep/ON/OFF (0/2/4), C: Pause focus lost Wait/Run (0/1)"
  SaveSystem,maniac_joypad_bindings,,Vector<UInt8>,0x8B,,0,0,"JoyLeft, JoyRight, JoyUp, JoyDown, Joy1, ... Joy12"
  SaveSystem,maniac_message_spacing_char,f,Int32,0x8E,0,0,0,Additional spacing between characters in the message window (Editor value - 1)
-@@ -137,6 +171,7 @@ Terms,easyrpg_battle2k3_escape,f,DBString,0xD8,DBString(kDefaultTerm),0,1,RPG Ma
+@@ -137,6 +170,7 @@ Terms,easyrpg_battle2k3_escape,f,DBString,0xD8,DBString(kDefaultTerm),0,1,RPG Ma
  Terms,easyrpg_battle2k3_special_combat_back,f,DBString,0xD9,,0,1,Message for back and pincer attack
  Terms,easyrpg_battle2k3_skill,f,DBString,0xDA,DBString(kDefaultTerm),0,1,RPG Maker 2003 battle general skill start notification
  Terms,easyrpg_battle2k3_item,f,DBString,0xDB,DBString(kDefaultTerm),0,1,RPG Maker 2003 battle general item start notification
@@ -197,7 +196,7 @@ index 62b5fc7..4217c22 100644
  System,easyrpg_alternative_exp,f,Int32,0xC8,0,0,0,Which EXP formula to use: 0=Default 1=2k 2=2k3
  System,easyrpg_battle_options,f,Vector<Int16>,0xC9,"[0,1,2]",0,0,Available battle options where 0=Battle 1=AutoBattle 2=Escape 3=Win 4=Lose
  System,easyrpg_max_actor_hp,f,Int32,0xCA,-1,0,0,Absolute maximum HP value actors can have
-@@ -159,3 +194,4 @@ System,easyrpg_default_actorai,f,Int32,0xDA,-1,0,0,System default actor AI with
+@@ -159,3 +193,4 @@ System,easyrpg_default_actorai,f,Int32,0xDA,-1,0,0,System default actor AI with
  System,easyrpg_default_enemyai,f,Int32,0xDB,-1,0,0,System default enemy AI with 0=RPG_RT 1=RPG_RT+
  Database,maniac_string_variables,f,Array<StringVariable>,0x21,,0,0,
  StringVariable,name,f,DBString,0x01,,0,0,String
@@ -323,7 +322,7 @@ index 2581cc1..dbf0e35 100644
  			easyrpg_alternative_exp = 0xC8,
  			/** Available battle options where 0=Battle 1=AutoBattle 2=Escape 3=Win 4=Lose */
 diff --git a/src/generated/lcf/lsd/chunks.h b/src/generated/lcf/lsd/chunks.h
-index 10ea25a..b116376 100644
+index 10ea25a..d3485c5 100644
 --- a/src/generated/lcf/lsd/chunks.h
 +++ b/src/generated/lcf/lsd/chunks.h
 @@ -84,8 +84,26 @@ namespace LSD_Reader {
@@ -368,7 +367,7 @@ index 10ea25a..b116376 100644
  			/** Width of the message window in pixels */
  			maniac_message_window_width = 0x2D,
  			/** Height of the message window in pixels */
-@@ -188,13 +210,17 @@ namespace LSD_Reader {
+@@ -188,11 +210,15 @@ namespace LSD_Reader {
  			maniac_message_hook_callback_user_variable = 0x45,
  			/** String Variable populated when hook is invoked (TODO: Difference between System and User callback) */
  			maniac_message_hook_callback_user_string_variable = 0x46,
@@ -385,11 +384,8 @@ index 10ea25a..b116376 100644
 -			/** FatalMix Picture Limit */
 +			/** Maniac raw picture limit request with default 1000 and effective minimum 1 */
  			maniac_picture_limit = 0x89,
--			/** Various FatalMix options (XX XA XB XC). A: MsgSkip OFF/RShift (0/4) B: TestPlay Keep/ON/OFF (0/2/4), C: Pause focus lost Wait/Run (0/1) */
-+			/** Maniac inactive execution BER scalar narrowed to low byte on runtime load */
+ 			/** Various FatalMix options (XX XA XB XC). A: MsgSkip OFF/RShift (0/4) B: TestPlay Keep/ON/OFF (0/2/4), C: Pause focus lost Wait/Run (0/1) */
  			maniac_options = 0x8A,
- 			/** JoyLeft, JoyRight, JoyUp, JoyDown, Joy1, ... Joy12 */
- 			maniac_joypad_bindings = 0x8B,
 @@ -265,7 +291,25 @@ namespace LSD_Reader {
  			/** int */
  			weather = 0x30,
@@ -417,14 +413,12 @@ index 10ea25a..b116376 100644
  		};
  	};
  	struct ChunkSavePicture {
-@@ -357,7 +401,13 @@ namespace LSD_Reader {
+@@ -357,7 +401,11 @@ namespace LSD_Reader {
  			/** Deflate compressed image data of a picture modified with EditPicture command */
  			maniac_image_data = 0x1C,
  			/** Final zoom level to animate picture to (y direction). */
 -			maniac_finish_magnify_height = 0x24
 +			maniac_finish_magnify_height = 0x24,
-+			/** Zlib compressed BGRA pixels of an original Maniac mutable picture */
-+			maniac_image_data = 0x1C,
 +			/** Maniac automatic sheet start frame */
 +			maniac_spritesheet_start = 0x1D,
 +			/** Maniac automatic sheet end frame */
@@ -432,7 +426,7 @@ index 10ea25a..b116376 100644
  		};
  	};
  	struct ChunkSavePartyLocation {
-@@ -739,7 +789,17 @@ namespace LSD_Reader {
+@@ -739,7 +787,17 @@ namespace LSD_Reader {
  			/** One group of (Current loop count, end loop value) for each identation */
  			maniac_loop_info = 0x12,
  			/** Runtime changes to the engine config */
@@ -451,7 +445,7 @@ index 10ea25a..b116376 100644
  		};
  	};
  	struct ChunkSaveEventExecState {
-@@ -754,7 +814,7 @@ namespace LSD_Reader {
+@@ -754,7 +812,7 @@ namespace LSD_Reader {
  			wait_movement = 0x0D,
  			/**  */
  			keyinput_wait = 0x15,
@@ -460,7 +454,7 @@ index 10ea25a..b116376 100644
  			keyinput_variable = 0x16,
  			/**  */
  			keyinput_all_directions = 0x17,
-@@ -1065,7 +1125,9 @@ namespace LSD_Reader {
+@@ -1065,7 +1123,9 @@ namespace LSD_Reader {
  			/** array of rpg::SaveCommonEvent */
  			common_events = 0x72,
  			/** Additional save data written by EasyRPG Player */
@@ -471,7 +465,7 @@ index 10ea25a..b116376 100644
  		};
  	};
  	struct ChunkSaveEasyRpgData {
-@@ -1075,7 +1137,33 @@ namespace LSD_Reader {
+@@ -1075,7 +1135,33 @@ namespace LSD_Reader {
  			/** Codepage used to store text in the savegame data */
  			codepage = 0x02,
  			/** User generated windows e.g. through ShowStringPicture */
@@ -506,7 +500,7 @@ index 10ea25a..b116376 100644
  		};
  	};
  	struct ChunkSaveEasyRpgWindow {
-@@ -1114,6 +1202,28 @@ namespace LSD_Reader {
+@@ -1114,6 +1200,28 @@ namespace LSD_Reader {
  			flags = 0x08
  		};
  	};
@@ -833,14 +827,13 @@ index f93e5f5..7d994b6 100644
  
  	inline bool operator==(const SaveEventExecState::EasyRpgStateRuntime_Flags& l, const SaveEventExecState::EasyRpgStateRuntime_Flags& r) {
 diff --git a/src/generated/lcf/rpg/savepicture.h b/src/generated/lcf/rpg/savepicture.h
-index 8a3ef5e..621fe28 100644
+index 8a3ef5e..fc407a0 100644
 --- a/src/generated/lcf/rpg/savepicture.h
 +++ b/src/generated/lcf/rpg/savepicture.h
-@@ -166,6 +166,16 @@ namespace rpg {
+@@ -166,6 +166,15 @@ namespace rpg {
  		double maniac_current_magnify_height = 100.0;
  		std::vector<uint8_t> maniac_image_data;
  		int32_t maniac_finish_magnify_height = 100;
-+		std::vector<uint8_t> maniac_image_data;
 +		int32_t maniac_spritesheet_start = 0;
 +		int32_t maniac_spritesheet_end = 0;
 +		// Maniac reuses the follow-map word and bottom-transparency chunk for image storage.
@@ -853,13 +846,12 @@ index 8a3ef5e..621fe28 100644
  	};
  	inline std::ostream& operator<<(std::ostream& os, SavePicture::Effect code) {
  		os << static_cast<std::underlying_type_t<decltype(code)>>(code);
-@@ -241,8 +251,10 @@ namespace rpg {
- 		&& l.easyrpg_blend_mode == r.easyrpg_blend_mode
+@@ -242,7 +251,9 @@ namespace rpg {
  		&& l.easyrpg_type == r.easyrpg_type
  		&& l.maniac_current_magnify_height == r.maniac_current_magnify_height
-+		&& l.maniac_finish_magnify_height == r.maniac_finish_magnify_height
  		&& l.maniac_image_data == r.maniac_image_data
 -		&& l.maniac_finish_magnify_height == r.maniac_finish_magnify_height;
++		&& l.maniac_finish_magnify_height == r.maniac_finish_magnify_height
 +		&& l.maniac_spritesheet_start == r.maniac_spritesheet_start
 +		&& l.maniac_spritesheet_end == r.maniac_spritesheet_end;
  	}
@@ -1563,7 +1555,7 @@ index fb9f7b3..71bf254 100644
  	LSD_Reader::ChunkSaveEventExecState::keyinput_2k3up,
  	"keyinput_2k3up",
 diff --git a/src/generated/lsd_savepicture.cpp b/src/generated/lsd_savepicture.cpp
-index 073c245..ba39ccd 100644
+index 073c245..c5b2c5d 100644
 --- a/src/generated/lsd_savepicture.cpp
 +++ b/src/generated/lsd_savepicture.cpp
 @@ -55,7 +55,7 @@ static TypedField<rpg::SavePicture, double> static_current_y(
@@ -1611,17 +1603,10 @@ index 073c245..ba39ccd 100644
  	&rpg::SavePicture::flags,
  	LSD_Reader::ChunkSavePicture::flags,
  	"flags",
-@@ -328,6 +328,27 @@ static TypedField<rpg::SavePicture, int32_t> static_maniac_finish_magnify_height
+@@ -328,6 +328,20 @@ static TypedField<rpg::SavePicture, int32_t> static_maniac_finish_magnify_height
  	0,
  	0
  );
-+static TypedField<rpg::SavePicture, std::vector<uint8_t>> static_maniac_image_data(
-+	&rpg::SavePicture::maniac_image_data,
-+	LSD_Reader::ChunkSavePicture::maniac_image_data,
-+	"maniac_image_data",
-+	0,
-+	0
-+);
 +static TypedField<rpg::SavePicture, int32_t> static_maniac_spritesheet_start(
 +	&rpg::SavePicture::maniac_spritesheet_start,
 +	LSD_Reader::ChunkSavePicture::maniac_spritesheet_start,
@@ -1639,11 +1624,10 @@ index 073c245..ba39ccd 100644
  
  
  template <>
-@@ -376,6 +397,9 @@ Field<rpg::SavePicture> const* Struct<rpg::SavePicture>::fields[] = {
+@@ -376,6 +390,8 @@ Field<rpg::SavePicture> const* Struct<rpg::SavePicture>::fields[] = {
  	&static_maniac_current_magnify_height,
  	&static_maniac_image_data,
  	&static_maniac_finish_magnify_height,
-+	&static_maniac_image_data,
 +	&static_maniac_spritesheet_start,
 +	&static_maniac_spritesheet_end,
  	NULL
@@ -2094,18 +2078,13 @@ index a36f071..0f8892d 100644
  	return os;
  }
 diff --git a/src/generated/rpg_savepicture.cpp b/src/generated/rpg_savepicture.cpp
-index a43cb6b..b368366 100644
+index a43cb6b..a0f4786 100644
 --- a/src/generated/rpg_savepicture.cpp
 +++ b/src/generated/rpg_savepicture.cpp
-@@ -73,6 +73,13 @@ std::ostream& operator<<(std::ostream& os, const SavePicture& obj) {
+@@ -73,6 +73,8 @@ std::ostream& operator<<(std::ostream& os, const SavePicture& obj) {
  	}
  	os << "]";
  	os << ", maniac_finish_magnify_height="<< obj.maniac_finish_magnify_height;
-+	os << ", maniac_image_data=";
-+	for (size_t i = 0; i < obj.maniac_image_data.size(); ++i) {
-+		os << (i == 0 ? "[" : ", ") << obj.maniac_image_data[i];
-+	}
-+	os << "]";
 +	os << ", maniac_spritesheet_start="<< obj.maniac_spritesheet_start;
 +	os << ", maniac_spritesheet_end="<< obj.maniac_spritesheet_end;
  	os << "}";

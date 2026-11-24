@@ -6,6 +6,7 @@
 *.py      text
 *.rb      text
 *.sh      text
+/builds/patches/*.patch text eol=lf
 *.bat     text eol=crlf
 
 # external sources
