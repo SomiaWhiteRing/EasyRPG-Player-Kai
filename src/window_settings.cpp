@@ -529,7 +529,7 @@ void Window_Settings::RefreshEngineFont(bool mincho) {
 	});*/
 
 	AddOption(sample_text, [this]() {
-		sample_text.Set(static_cast<SampleText>(GetCurrentOption().current_value));
+		sample_text.Set(static_cast<SampleText>(static_cast<int>(GetCurrentOption().current_value)));
 	});
 	set_help2();
 

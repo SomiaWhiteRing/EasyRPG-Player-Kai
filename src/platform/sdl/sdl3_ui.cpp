@@ -367,7 +367,7 @@ bool Sdl3Ui::RefreshDisplayMode() {
 			return false;
 		}
 
-		SDL_GetWindowSize(sdl_window, &window.width, &window.height);
+		SDL_GetWindowSizeInPixels(sdl_window, &window.width, &window.height);
 		window.size_changed = true;
 
 		auto window_sg = lcf::makeScopeGuard([&]() {
@@ -814,8 +814,7 @@ void Sdl3Ui::ProcessWindowEvent(SDL_Event &evnt) {
 	}
 #endif
 	if (state == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || state == SDL_EVENT_WINDOW_RESIZED) {
-		window.width = evnt.window.data1;
-		window.height = evnt.window.data2;
+		SDL_GetWindowSizeInPixels(sdl_window, &window.width, &window.height);
 
 		window.size_changed = true;
 	}

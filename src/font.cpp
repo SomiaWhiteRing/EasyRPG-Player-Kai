@@ -280,28 +280,51 @@ BitmapFont::BitmapFont(std::string_view name, function_type func)
 {}
 
 Rect BitmapFont::vGetSize(char32_t glyph) const {
-	auto bm_glyph = func(glyph);
-	size_t units = bm_glyph->is_full ? 2 : 1;
-	return {0, 0, static_cast<int>(units * HALF_WIDTH), HEIGHT};
+	const int height = current_style.size > 0 ? current_style.size : HEIGHT;
+	const int half = std::max(1, height / 2);
+	if ((glyph >= 0x200b && glyph <= 0x200f) || (glyph >= 0x202a && glyph <= 0x202e)
+			|| glyph == 0x2060 || (glyph >= 0x2066 && glyph <= 0x2069)
+			|| glyph == 0xfeff || (glyph >= 0xfe00 && glyph <= 0xfe0f)) {
+		return {};
+	}
+	int width;
+	switch (glyph) {
+		case 0x20: case 0xa0: case 0x2000: case 0x2002: width = half; break;
+		case 0x2001: case 0x2003: case 0x3000: width = height; break;
+		case 0x2004: width = (height + 1) / 3; break;
+		case 0x2005: width = (height + 2) / 4; break;
+		case 0x2006: width = (height + 3) / 6; break;
+		case 0x2007: width = func(U'0')->is_full ? height : half; break;
+		case 0x2008: width = func(U'.')->is_full ? height : half; break;
+		case 0x2009: case 0x202f: width = (height + 2) / 5; break;
+		case 0x200a: width = (height + 5) / 10; break;
+		case 0x205f: width = (height * 2 + 4) / 9; break;
+		default: width = func(glyph)->is_full ? height : half; break;
+	}
+	return {0, 0, std::max(1, width), height};
 }
 
 Font::GlyphRet BitmapFont::vRender(char32_t glyph) const {
-	std::vector<Font::GlyphRet> glyphs;
-
-	if (EP_UNLIKELY(!glyph_bm)) {
-		glyph_bm = Bitmap::Create(nullptr, FULL_WIDTH, HEIGHT, 0, DynamicFormat(8, 8, 0, 8, 0, 8, 0, 8, 0, PF::Alpha));
+	const auto size = vGetSize(glyph);
+	if (size.width == 0) return {};
+	if (!glyph_bm || glyph_bm->width() != size.width || glyph_bm->height() != size.height) {
+		glyph_bm = Bitmap::Create(nullptr, size.width, size.height, 0,
+			DynamicFormat(8, 8, 0, 8, 0, 8, 0, 8, 0, PF::Alpha));
 	}
-	auto bm_glyph = func(glyph);
-	auto width = bm_glyph->is_full ? FULL_WIDTH : HALF_WIDTH;
-
 	glyph_bm->Clear();
-	uint8_t* data = reinterpret_cast<uint8_t*>(glyph_bm->pixels());
-	int pitch = glyph_bm->pitch();
-	for (size_t y_ = 0; y_ < HEIGHT; ++y_)
-		for (size_t x_ = 0; x_ < width; ++x_)
-			data[y_ * pitch + x_] = (bm_glyph->data[y_] & (0x1 << x_)) ? 255 : 0;
-
-	return { glyph_bm, {width, 0}, {0, 0} };
+	if (glyph != 0x20 && glyph != 0xa0 && !(glyph >= 0x2000 && glyph <= 0x200a)
+			&& glyph != 0x202f && glyph != 0x205f && glyph != 0x3000) {
+		const auto* native = func(glyph);
+		const int width = native->is_full ? FULL_WIDTH : HALF_WIDTH;
+		auto* pixels = static_cast<uint8_t*>(glyph_bm->pixels());
+		for (int y = 0; y < size.height; ++y) {
+			auto bits = native->data[y * HEIGHT / size.height];
+			for (int x = 0; x < size.width; ++x) {
+				if (bits & (1u << (x * width / size.width))) pixels[y * glyph_bm->pitch() + x] = 255;
+			}
+		}
+	}
+	return {glyph_bm, {size.width, 0}, {0, 0}};
 }
 
 #ifdef HAVE_FREETYPE
@@ -446,6 +469,7 @@ Rect FTFont::vGetSize(char32_t glyph) const {
 
 	if (glyph_index == 0) {
 		if (fallback_font) {
+			auto guard = fallback_font->ApplyStyle(current_style);
 			return fallback_font->vGetSize(glyph);
 		} else {
 			return {0, 0, 0, current_style.size};
@@ -473,6 +497,7 @@ Rect FTFont::vGetSize(char32_t glyph) const {
 	} else {
 		if (!load_glyph(FT_LOAD_MONOCHROME | FT_LOAD_TARGET_MONO | FT_LOAD_NO_AUTOHINT)) {
 			if (fallback_font) {
+				auto guard = fallback_font->ApplyStyle(current_style);
 				return fallback_font->vGetSize(glyph);
 			} else {
 				return {0, 0, 0, current_style.size};
@@ -500,6 +525,7 @@ Font::GlyphRet FTFont::vRender(char32_t glyph) const {
 
 	if (glyph_index == 0) {
 		if (fallback_font) {
+			auto guard = fallback_font->ApplyStyle(current_style);
 			return fallback_font->vRender(glyph);
 		} else {
 			return { {}, {0, current_style.size}, {0, 0}, false };
@@ -512,6 +538,7 @@ Font::GlyphRet FTFont::vRender(char32_t glyph) const {
 Font::GlyphRet FTFont::vRenderShaped(char32_t glyph) const {
 	if (glyph == 0) {
 		if (fallback_font) {
+			auto guard = fallback_font->ApplyStyle(current_style);
 			return fallback_font->vRender(glyph);
 		} else {
 			return { {}, {0, current_style.size}, {0, 0}, false };
@@ -546,6 +573,7 @@ Font::GlyphRet FTFont::vRenderShaped(char32_t glyph) const {
 	} else {
 		if (!render_glyph(FT_LOAD_MONOCHROME | FT_LOAD_TARGET_MONO | FT_LOAD_NO_AUTOHINT, FT_RENDER_MODE_MONO)) {
 			if (fallback_font) {
+				auto guard = fallback_font->ApplyStyle(current_style);
 				return fallback_font->vRender(glyph);
 			} else {
 				return { {}, {0, current_style.size}, {0, 0}, false };
@@ -881,6 +909,7 @@ Rect Font::GetSize(char32_t glyph) const {
 	}
 
 	Rect size = vGetSize(glyph);
+	if (size.width == 0 && size.height == 0) return size;
 	size.width += current_style.letter_spacing;
 	size.height = current_style.size;
 
