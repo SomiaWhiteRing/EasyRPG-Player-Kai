@@ -19,9 +19,11 @@
 
 #include <cstring>
 #include <cassert>
+#include <cmath>
 #include <memory>
 #include "audio_generic.h"
 #include "output.h"
+#include "player.h"
 
 GenericAudio::GenericAudio(const Game_ConfigAudio& cfg) : AudioInterface(cfg) {
 	int i = 0;
@@ -45,6 +47,10 @@ GenericAudio::GenericAudio(const Game_ConfigAudio& cfg) : AudioInterface(cfg) {
 }
 
 void GenericAudio::BGM_Play(Filesystem_Stream::InputStream stream, int volume, int pitch, int fadein, int balance) {
+	PlayBgm(std::move(stream), volume, pitch, fadein, balance, Player::IsPatchManiac());
+}
+
+void GenericAudio::PlayBgm(Filesystem_Stream::InputStream stream, int volume, int pitch, int fadein, int balance, bool maniac) {
 	if (!stream) {
 		Output::Warning("Couldn't play BGM {}: File not readable", stream.GetName());
 		return;
@@ -57,7 +63,7 @@ void GenericAudio::BGM_Play(Filesystem_Stream::InputStream stream, int volume, i
 			LockMutex();
 			BGM_PlayedOnceIndicator = false;
 			UnlockMutex();
-			PlayOnChannel(BGM_Channel, std::move(stream), volume, pitch, fadein, balance);
+			PlayOnChannel(BGM_Channel, std::move(stream), volume, pitch, fadein, balance, maniac);
 			return;
 		}
 	}
@@ -225,7 +231,7 @@ void GenericAudio::SetFormat(int frequency, AudioDecoder::Format format, int cha
 	output_format.channels = channels;
 }
 
-bool GenericAudio::PlayOnChannel(BgmChannel& chan, Filesystem_Stream::InputStream filestream, int volume, int pitch, int fadein, int balance) {
+bool GenericAudio::PlayOnChannel(BgmChannel& chan, Filesystem_Stream::InputStream filestream, int volume, int pitch, int fadein, int balance, bool maniac) {
 	chan.paused = true; // Pause channel so the audio thread doesn't work on it
 	chan.stopped = false; // Unstop channel so the audio thread doesn't delete it
 
@@ -275,8 +281,17 @@ bool GenericAudio::PlayOnChannel(BgmChannel& chan, Filesystem_Stream::InputStrea
 	if (chan.decoder && chan.decoder->Open(std::move(filestream))) {
 		chan.decoder->SetPitch(pitch);
 		chan.decoder->SetFormat(output_format.frequency, output_format.format, output_format.channels);
-		chan.decoder->SetVolume(0);
-		chan.decoder->SetFade(volume, std::chrono::milliseconds(fadein));
+		chan.maniac_ogg_volume = -1;
+		if (maniac && chan.decoder->GetType() == "ogg") {
+			chan.maniac_ogg_volume = std::clamp(volume, 0, 100);
+			chan.fade_elapsed = {};
+			chan.fade_duration = std::chrono::milliseconds(std::max(0, fadein));
+			chan.fading_out = false;
+			chan.decoder->SetVolume(100);
+		} else {
+			chan.decoder->SetVolume(0);
+			chan.decoder->SetFade(volume, std::chrono::milliseconds(fadein));
+		}
 		chan.decoder->SetLooping(true);
 		chan.decoder->SetBalance(balance);
 		chan.paused = false; // Unpause channel -> Play it.
@@ -306,6 +321,8 @@ void GenericAudio::Decode(uint8_t* output_buffer, int buffer_length) {
 	bool channel_active = false;
 	float total_volume = 0;
 	int samples_per_frame = buffer_length / output_format.channels / 2;
+	const auto buffer_duration = std::chrono::microseconds(
+		static_cast<int64_t>(samples_per_frame) * 1'000'000 / output_format.frequency);
 
 	assert(buffer_length > 0);
 
@@ -341,11 +358,14 @@ void GenericAudio::Decode(uint8_t* output_buffer, int buffer_length) {
 				if (currently_mixed_channel.stopped) {
 					currently_mixed_channel.decoder.reset();
 				} else {
-					StereoVolume volume = currently_mixed_channel.decoder->GetVolume();
+					currently_mixed_channel.decoder->GetFormat(frequency, sampleformat, channels);
+					const auto volume = currently_mixed_channel.maniac_ogg_volume >= 0
+						? currently_mixed_channel.AdvanceGain(buffer_duration)
+						: currently_mixed_channel.decoder->GetVolume();
+					if (currently_mixed_channel.maniac_ogg_volume < 0)
+						currently_mixed_channel.decoder->Update(std::chrono::milliseconds(samples_per_frame * 1000 / frequency));
 					vleft = volume.left_volume / 100.0f * current_master_volume;
 					vright = volume.right_volume / 100.0f * current_master_volume;
-					currently_mixed_channel.decoder->GetFormat(frequency, sampleformat, channels);
-					currently_mixed_channel.decoder->Update(std::chrono::milliseconds(samples_per_frame * 1000 / frequency));
 					samplesize = AudioDecoder::GetSamplesizeForFormat(sampleformat);
 
 					total_volume += std::max(vleft, vright);
@@ -493,10 +513,36 @@ void GenericAudio::Decode(uint8_t* output_buffer, int buffer_length) {
 			}
 		}
 
+#ifndef _WIN32
+		const float gain = GetManiacOutputGain();
+		if (gain != 1.0f) {
+			for (int i = 0; i < buffer_length / 2; ++i)
+				sample_buffer[i] = static_cast<int16_t>(sample_buffer[i] * gain);
+		}
+#endif
 		memcpy(output_buffer, sample_buffer.data(), buffer_length);
 	} else {
 		memset(output_buffer, '\0', buffer_length);
 	}
+}
+
+bool GenericAudio::SetManiacVolume(int volume) {
+#ifdef _WIN32
+	return AudioInterface::SetManiacVolume(volume);
+#else
+	const float gain = static_cast<float>(std::clamp(volume, 0, 1000) * 0.01);
+	if (gain > 1.0f) return false;
+	maniac_output_gain.store(gain);
+	return true;
+#endif
+}
+
+int GenericAudio::GetManiacVolume() const {
+#ifdef _WIN32
+	return AudioInterface::GetManiacVolume();
+#else
+	return static_cast<int>(static_cast<double>(GetManiacOutputGain()) * 100);
+#endif
 }
 
 void GenericAudio::BgmChannel::Stop() {
@@ -530,11 +576,31 @@ int GenericAudio::BgmChannel::GetTicks() const {
 	return -1;
 }
 
+StereoVolume GenericAudio::BgmChannel::AdvanceGain(std::chrono::microseconds delta) {
+	int progress = 100;
+	if (fade_elapsed < fade_duration) {
+		fade_elapsed = std::min(fade_elapsed + delta, fade_duration);
+		// RPG_RT rounds the fade percentage first, then truncates the effective volume.
+		progress = static_cast<int>((fade_elapsed.count() * 100 + fade_duration.count() / 2) / fade_duration.count());
+	}
+	const int fade_percent = fading_out ? 100 - progress : progress;
+	const int effective_volume = maniac_ogg_volume * fade_percent / 100;
+	const float gain = effective_volume == 0 ? 0.0f : std::pow(10.0f, (effective_volume - 100) * 23.0f / 2000.0f);
+	auto volume = decoder->GetVolume();
+	return {volume.left_volume * gain, volume.right_volume * gain};
+}
+
 void GenericAudio::BgmChannel::SetFade(int fade) {
 	if (midi_out_used) {
 		instance->midi_thread->GetMidiOut().SetFade(0, std::chrono::milliseconds(fade));
 	} else if (decoder) {
-		decoder->SetFade(0, std::chrono::milliseconds(fade));
+		if (maniac_ogg_volume < 0) {
+			decoder->SetFade(0, std::chrono::milliseconds(fade));
+		} else if (!fading_out) {
+			fade_elapsed = {};
+			fade_duration = std::chrono::milliseconds(std::max(0, fade));
+			fading_out = true;
+		}
 	}
 }
 
@@ -542,7 +608,11 @@ void GenericAudio::BgmChannel::SetVolume(int volume) {
 	if (midi_out_used) {
 		instance->midi_thread->GetMidiOut().SetVolume(volume);
 	} else if (decoder) {
-		decoder->SetVolume(volume);
+		if (maniac_ogg_volume < 0) {
+			decoder->SetVolume(volume);
+		} else {
+			maniac_ogg_volume = std::clamp(volume, 0, 100);
+		}
 	}
 }
 

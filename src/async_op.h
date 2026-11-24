@@ -73,10 +73,13 @@ class AsyncOp {
 		static AsyncOp MakeTerminateBattle(int result);
 
 		/** @return a Save async operation */
-		static AsyncOp MakeSave(int save_slot, int save_result_var);
+		static AsyncOp MakeSave(int save_slot, int save_result_var,
+			int self_scope = 0, int self_map_id = 0, int self_event_id = 0,
+			bool result_enabled = true);
 
 		/** @return a Load async operation */
-		static AsyncOp MakeLoad(int save_slot);
+		static AsyncOp MakeLoad(int save_slot, int presentation = 0);
+		int GetLoadPresentation() const;
 
 		/** @return a Yield for one frame to e.g. fetch an important asset */
 		static AsyncOp MakeYield();
@@ -137,6 +140,10 @@ class AsyncOp {
 		 * @pre If GetType() is not eSave, the return value is undefined.
 		 **/
 		int GetSaveResultVar() const;
+		bool IsSaveResultEnabled() const;
+		int GetSaveSelfScope() const;
+		int GetSaveSelfMapId() const;
+		int GetSaveSelfEventId() const;
 
 		/**
 		 * @return the event id of the event being cloned
@@ -178,6 +185,7 @@ class AsyncOp {
 		Type _type = eNone;
 		int _args[5] = {};
 		std::string _str_arg;
+		bool _save_result_enabled = false;
 
 		template <typename... Args>
 		explicit AsyncOp(Type type, Args&&... args);
@@ -227,6 +235,26 @@ inline int AsyncOp::GetSaveSlot() const {
 inline int AsyncOp::GetSaveResultVar() const {
 	assert(GetType() == eSave);
 	return _args[1];
+}
+
+inline bool AsyncOp::IsSaveResultEnabled() const {
+	assert(GetType() == eSave);
+	return _save_result_enabled;
+}
+
+inline int AsyncOp::GetSaveSelfScope() const {
+	assert(GetType() == eSave);
+	return _args[2];
+}
+
+inline int AsyncOp::GetSaveSelfMapId() const {
+	assert(GetType() == eSave);
+	return _args[3];
+}
+
+inline int AsyncOp::GetSaveSelfEventId() const {
+	assert(GetType() == eSave);
+	return _args[4];
 }
 
 inline int AsyncOp::GetSourceEventId() const {
@@ -297,12 +325,20 @@ inline AsyncOp AsyncOp::MakeTerminateBattle(int transition_type) {
 	return AsyncOp(eTerminateBattle, transition_type);
 }
 
-inline AsyncOp AsyncOp::MakeSave(int save_slot, int save_result_var) {
-	return AsyncOp(eSave, save_slot, save_result_var);
+inline AsyncOp AsyncOp::MakeSave(int save_slot, int save_result_var,
+	int self_scope, int self_map_id, int self_event_id, bool result_enabled) {
+	auto operation = AsyncOp(eSave, save_slot, save_result_var, self_scope, self_map_id, self_event_id);
+	operation._save_result_enabled = result_enabled;
+	return operation;
 }
 
-inline AsyncOp AsyncOp::MakeLoad(int save_slot) {
-	return AsyncOp(eLoad, save_slot);
+inline int AsyncOp::GetLoadPresentation() const {
+	assert(GetType() == eLoad);
+	return _args[1];
+}
+
+inline AsyncOp AsyncOp::MakeLoad(int save_slot, int presentation) {
+	return AsyncOp(eLoad, save_slot, presentation);
 }
 
 inline AsyncOp AsyncOp::MakeYield() {

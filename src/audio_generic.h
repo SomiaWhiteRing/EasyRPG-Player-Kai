@@ -44,6 +44,7 @@ public:
 	virtual ~GenericAudio() = default;
 
 	void BGM_Play(Filesystem_Stream::InputStream stream, int volume, int pitch, int fadein, int balance) override;
+	void PlayBgm(Filesystem_Stream::InputStream stream, int volume, int pitch, int fadein, int balance, bool maniac);
 	void BGM_Pause() override;
 	void BGM_Resume() override;
 	void BGM_Stop() override;
@@ -58,6 +59,8 @@ public:
 
 	void SE_Play(std::unique_ptr<AudioSeCache> se, int volume, int pitch, int balance) override;
 	void SE_Stop() override;
+	bool SetManiacVolume(int volume) override;
+	int GetManiacVolume() const override;
 	virtual void Update() override;
 
 	void vGetConfig(Game_ConfigAudio&) const override {}
@@ -79,9 +82,14 @@ private:
 		bool paused;
 		bool stopped;
 		bool midi_out_used = false;
+		int maniac_ogg_volume = -1;
+		std::chrono::microseconds fade_elapsed{};
+		std::chrono::microseconds fade_duration{};
+		bool fading_out = false;
 		void Stop();
 		void SetPaused(bool newPaused);
 		int GetTicks() const;
+		StereoVolume AdvanceGain(std::chrono::microseconds delta);
 		void SetFade(int fade);
 		void SetVolume(int volume);
 		void SetPitch(int pitch);
@@ -102,7 +110,7 @@ private:
 	};
 	Format output_format = {};
 
-	bool PlayOnChannel(BgmChannel& chan, Filesystem_Stream::InputStream stream, int volume, int pitch, int fadein, int balance);
+	bool PlayOnChannel(BgmChannel& chan, Filesystem_Stream::InputStream stream, int volume, int pitch, int fadein, int balance, bool maniac);
 	bool PlayOnChannel(SeChannel& chan, std::unique_ptr<AudioSeCache> se, int volume, int pitch, int balance);
 
 	static constexpr unsigned nr_of_se_channels = 31;

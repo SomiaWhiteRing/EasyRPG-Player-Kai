@@ -287,6 +287,7 @@ namespace Player {
 	 * @return True when the Maniac Patch is active
 	 */
 	bool IsPatchManiac();
+	bool IsManiacPf();
 
 	/**
 	 * @return True when Ineluki Key Patch is active
@@ -336,11 +337,21 @@ namespace Player {
 	/** Reset flag, if true will restart game on next Player::Update. */
 	extern bool reset_flag;
 
-	/** Debug flag, if true will run game in debug mode. */
-	extern bool debug_flag;
+	/** Debug flag byte; Maniac selectors preserve q-1 rather than normalizing to bool. */
+	extern uint8_t debug_flag;
+	extern uint8_t maniac_testplay_selector;
+	extern bool maniac_rshift_message;
+
+	/** Debug flag requested by the startup configuration. */
+	extern bool startup_debug_flag;
+
+	/** Recomputes the effective debug flag from startup and player settings. */
+	void UpdateDebugFlag();
 
 	/** Hide Title flag, if true title scene will run without image and music. */
 	extern bool hide_title_flag;
+
+	/** Skip startup logos without changing game or debug settings. */
 	extern bool skip_logo_flag;
 
 	/** The width of the screen */
@@ -530,6 +541,10 @@ inline bool Player::IsPatchManiac() {
 		return *f;
 #endif
 	return game_config.patch_maniac.Get() > 0;
+}
+
+inline bool Player::IsManiacPf() {
+	return IsPatchManiac() && game_config.maniac_pf;
 }
 
 inline bool Player::IsPatchKeyPatch() {

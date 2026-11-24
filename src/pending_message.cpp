@@ -20,6 +20,7 @@
 #include "game_strings.h"
 #include "game_actors.h"
 #include "game_message.h"
+#include "game_maniac_js.h"
 #include "game_switches.h"
 #include <lcf/data.h>
 #include "output.h"
@@ -69,6 +70,7 @@ int PendingMessage::PushNumInput(int variable_id, int num_digits) {
 	assert(!HasNumberInput());
 	num_input_variable = variable_id;
 	num_input_digits = num_digits;
+	num_input_initial_value = Game_ManiacJs::TakeNumberInputInitialValue();
 	return NumLines();
 }
 
@@ -107,6 +109,11 @@ std::string PendingMessage::ApplyTextInsertingCommands(std::string input, uint32
 	const char* start_copy = iter;
 	while (iter != end) {
 		auto ret = Utils::UTF8Next(iter, end);
+		if (Player::IsPatchManiac() && *iter == '$') {
+			// Keep the numeric icon token intact until the glyph consumer reads its caller bank.
+			iter = Game_Message::ManiacIconEnd(iter, end);
+			continue;
+		}
 		if (ret.ch != escape_char) {
 			iter = ret.next;
 			continue;

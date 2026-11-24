@@ -38,6 +38,7 @@
 #include "cmdline_parser.h"
 #include "game_dynrpg.h"
 #include "filefinder.h"
+#include "font.h"
 #include "filefinder_rtp.h"
 #include "fileext_guesser.h"
 #include "filesystem_hook.h"
@@ -55,6 +56,10 @@
 #include "game_system.h"
 #include "game_variables.h"
 #include "game_strings.h"
+#include "game_maniac_self_variables.h"
+#include "game_netplay.h"
+#include "maniac_original_save.h"
+#include "maniac_patch.h"
 #include "game_targets.h"
 #include "game_windows.h"
 #include "graphics.h"
@@ -107,9 +112,12 @@ namespace Player {
 	int exit_code = EXIT_SUCCESS;
 	bool exit_flag = false;
 	bool reset_flag = false;
-	bool debug_flag;
-	bool skip_logo_flag;
+	uint8_t debug_flag;
+	uint8_t maniac_testplay_selector = 0;
+	bool maniac_rshift_message = false;
+	bool startup_debug_flag;
 	bool hide_title_flag;
+	bool skip_logo_flag;
 	int load_game_id;
 	int party_x_position;
 	int party_y_position;
@@ -207,6 +215,7 @@ void Player::Init(std::vector<std::string> args) {
 	Input::AddRecordingData(Input::RecordingData::CommandLine, command_line);
 
 	player_config = std::move(cfg.player);
+	UpdateDebugFlag();
 
 	last_auto_screenshot = Game_Clock::now();
 }
@@ -233,6 +242,9 @@ void Player::Run() {
 }
 
 void Player::MainLoop() {
+	static uint32_t maniac_draw_counter = 0;
+	static bool maniac_skip_draw = false;
+	if (!IsPatchManiac() || !Main_Data::game_system) maniac_skip_draw = false;
 	Instrumentation::FrameScope iframe;
 
 	const auto frame_time = Game_Clock::now();
@@ -246,6 +258,8 @@ void Player::MainLoop() {
 		return;
 	}
 
+	if (DisplayUi->IsFocusPaused()) return;
+
 	int num_updates = 0;
 	while (Game_Clock::NextGameTimeStep()) {
 		if (num_updates > 0) {
@@ -258,10 +272,21 @@ void Player::MainLoop() {
 			}
 		}
 
+		if (DisplayUi->IsFocusPaused()) break;
+
 		Scene::old_instances.clear();
 		Scene::instance->MainFunction();
 
 		Graphics::GetMessageOverlay().Update();
+
+		// Advance after each logical frame; extra host refreshes retain this decision.
+		if (IsPatchManiac() && Main_Data::game_system) {
+			maniac_skip_draw = (maniac_draw_counter & Main_Data::game_system->GetManiacFrameSkipMask()) != 0;
+			if (maniac_skip_draw) maniac_draw_counter = 0;
+			else ++maniac_draw_counter;
+		} else {
+			maniac_skip_draw = false;
+		}
 
 		++num_updates;
 	}
@@ -270,7 +295,12 @@ void Player::MainLoop() {
 		Input::UpdateSystem();
 	}
 
-	Player::Draw();
+	Cache::UpdatePicturePreload();
+#ifdef PLAYER_WEB
+	if (!maniac_skip_draw && !EM_ASM_INT({ return Number(!!Module.replayCheckpoint); })) Player::Draw();
+#else
+	if (!maniac_skip_draw) Player::Draw();
+#endif
 
 	Scene::old_instances.clear();
 
@@ -330,14 +360,14 @@ void Player::UpdateInput() {
 	if (Input::IsSystemTriggered(Input::TOGGLE_ZOOM)) {
 		DisplayUi->ToggleZoom();
 	}
-	float speed = 1.0;
+	auto speed = 1.0f;
 	if (Input::IsSystemPressed(Input::FAST_FORWARD_A)) {
-		speed = Input::GetInputSource()->GetConfig().speed_modifier_a.Get();
+		speed = static_cast<float>(Input::GetInputSource()->GetConfig().speed_modifier_a.Get());
 	}
 	if (Input::IsSystemPressed(Input::FAST_FORWARD_B)) {
-		speed = Input::GetInputSource()->GetConfig().speed_modifier_b.Get();
+		speed = static_cast<float>(Input::GetInputSource()->GetConfig().speed_modifier_b.Get());
 	}
-	Game_Clock::SetGameSpeedFactor(speed);
+	Game_Clock::SetGameSpeedFactor(Game_Netplay::InMatch() ? 1.0f : speed);
 
 	if (Main_Data::game_quit) {
 		reset_flag |= Main_Data::game_quit->ShouldQuit();
@@ -366,10 +396,14 @@ void Player::Update(bool update_scene) {
 
 	Audio().Update();
 	Input::Update();
+	if (Scene::instance->type == Scene::Map) {
+		static_cast<Scene_Map*>(Scene::instance.get())->UpdateManiacLoadDelay();
+	}
 
 	// Game events can query full screen status and change their behavior, so this needs to
 	// be a game key and not a system key.
-	if (Input::IsTriggered(Input::TOGGLE_FULLSCREEN)) {
+	if (Input::IsTriggered(Input::TOGGLE_FULLSCREEN)
+			&& (!Main_Data::game_system || !Main_Data::game_system->IsManiacFeatureDisabled(8))) {
 		DisplayUi->ToggleFullscreen();
 	}
 
@@ -425,6 +459,8 @@ int Player::GetFrames() {
 void Player::Exit() {
 	Player::exit_flag = true;
 
+	if (DisplayUi && IsPatchManiac())
+		DisplayUi->SaveManiacVideoDefaults();
 	if (player_config.settings_autosave.Get()) {
 		Scene_Settings::SaveConfig(true);
 	}
@@ -450,8 +486,12 @@ void Player::Exit() {
 
 Game_Config Player::ParseCommandLine() {
 	debug_flag = false;
-	skip_logo_flag = false;
+	maniac_testplay_selector = 0;
+	maniac_rshift_message = false;
+	Game_Clock::SetTargetGameFps(DEFAULT_FPS);
+	startup_debug_flag = false;
 	hide_title_flag = false;
+	skip_logo_flag = false;
 	exit_flag = false;
 	reset_flag = false;
 	load_game_id = -1;
@@ -525,7 +565,7 @@ Game_Config Player::ParseCommandLine() {
 		}
 		if (cp.ParseNext(arg, 0, {"testplay", "--test-play"})) {
 			// Legacy RPG_RT argument - testplay
-			debug_flag = true;
+			startup_debug_flag = true;
 			continue;
 		}
 		if (cp.ParseNext(arg, 0, "--skip-logo")) {
@@ -717,6 +757,15 @@ Game_Config Player::ParseCommandLine() {
 	return cfg;
 }
 
+void Player::UpdateDebugFlag() {
+	debug_flag = IsPatchManiac() && maniac_testplay_selector > 0
+		? maniac_testplay_selector - 1 : startup_debug_flag;
+}
+
+void Player::SetTargetFps(int fps) {
+	if (DisplayUi) DisplayUi->SetFrameLimit(fps);
+}
+
 void Player::CreateGameObjects() {
 	// Parse game specific settings
 	CmdlineParser cp(arguments);
@@ -765,6 +814,8 @@ void Player::CreateGameObjects() {
 
 	bool no_rtp_warning_flag = false;
 	Player::has_custom_resolution = false;
+	game_config.maniac_pf = false;
+	game_config.maniac_steps_per_frame = 0;
 	{ // Scope lifetime of variables for ini parsing
 		std::string ini_file = FileFinder::Game().FindFile(INI_NAME);
 
@@ -775,6 +826,19 @@ void Player::CreateGameObjects() {
 				auto title = ini.Get("RPG_RT", "GameTitle", GAME_TITLE);
 				game_title = lcf::ReaderUtil::Recode(title, encoding);
 				no_rtp_warning_flag = ini.Get("RPG_RT", "FullPackageFlag", "0") == "1" ? true : no_rtp_flag;
+				// Windows long is signed 32-bit. Read the full profile UINT
+				// range before interpreting StepsPerFrame as a signed int32.
+				const auto runtime_integer = [&](const char* key) {
+					const std::string value(ini.Get("RPG_RT", key, "0"));
+					std::string_view digits(value);
+					if (!digits.empty() && (digits.front() == '+' || digits.front() == '-')) digits.remove_prefix(1);
+					const int base = digits.size() >= 2 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X') ? 16 : 10;
+					return static_cast<uint32_t>(std::strtoull(value.c_str(), nullptr, base));
+				};
+				game_config.maniac_pf = runtime_integer("pf") != 0;
+				const uint32_t steps = runtime_integer("StepsPerFrame");
+				static_assert(sizeof(steps) == sizeof(game_config.maniac_steps_per_frame));
+				std::memcpy(&game_config.maniac_steps_per_frame, &steps, sizeof(steps));
 				if (ini.HasValue("RPG_RT", "WinW") || ini.HasValue("RPG_RT", "WinH")) {
 					Player::screen_width = ini.GetInteger("RPG_RT", "WinW", SCREEN_TARGET_WIDTH);
 					Player::screen_height = ini.GetInteger("RPG_RT", "WinH", SCREEN_TARGET_HEIGHT);
@@ -888,6 +952,14 @@ void Player::CreateGameObjects() {
 	}
 
 	game_config.PrintActivePatches();
+	if (IsPatchManiac()) {
+		int fullscreen_override = -1;
+		for (const auto& arg : arguments) {
+			if (arg == "--window" || arg == "Window") fullscreen_override = 0;
+			else if (arg == "--fullscreen" || arg == "FullScreen") fullscreen_override = 1;
+		}
+		DisplayUi->LoadManiacVideoDefaults(fullscreen_override);
+	}
 
 	ResetGameObjects();
 
@@ -966,7 +1038,9 @@ void Player::RestoreBaseResolution() {
 
 void Player::ResetGameObjects() {
 	// The init order is important
-	ManiacPatch::GlobalSave::Save(true);
+	if (!ManiacPatch::GlobalSave::Save(true)) {
+		ManiacPatch::GlobalSave::Close();
+	}
 
 	Main_Data::Cleanup();
 
@@ -981,8 +1055,8 @@ void Player::ResetGameObjects() {
 	Main_Data::game_variables->SetLowerLimit(lcf::Data::variables.size());
 
 	Main_Data::game_strings = std::make_unique<Game_Strings>();
+	Main_Data::game_maniac_self_variables = std::make_unique<Game_ManiacSelfVariables>();
 
-	// 清空消息历史记录
 	Game_Message::ClearMessageHistory();
 
 	// Prevent a crash when Game_Map wants to reset the screen content
@@ -1003,6 +1077,7 @@ void Player::ResetGameObjects() {
 	Main_Data::game_quit = std::make_unique<Game_Quit>();
 	Main_Data::game_switches_global = std::make_unique<Game_Switches>();
 	Main_Data::game_variables_global = std::make_unique<Game_Variables>(min_var, max_var);
+	Main_Data::game_strings_global = std::make_unique<Game_Strings>();
 	Main_Data::game_dynrpg = std::make_unique<Game_DynRpg>();
 	Main_Data::game_ineluki = std::make_unique<Game_Ineluki>();
 	Main_Data::game_destiny = std::make_unique<Game_Destiny>();
@@ -1210,7 +1285,7 @@ void Player::LoadSavegame(const std::string& save_name, int save_id) {
 		return;
 	}
 
-	std::unique_ptr<lcf::rpg::Save> save = lcf::LSD_Reader::Load(save_stream, encoding);
+	std::unique_ptr<lcf::rpg::Save> save = lcf::LSD_Reader::Load(save_stream, encoding, Player::IsPatchManiac());
 
 	if (!save.get()) {
 		Output::ErrorStr(lcf::LcfReader::GetError());
@@ -1249,15 +1324,73 @@ void Player::LoadSavegame(const std::string& save_name, int save_id) {
 		save->airship_location.animation_type = Game_Character::AnimType::AnimType_non_continuous;
 	}
 
+	if (Player::IsPatchManiac()) {
+		if (ver > 0 && ver <= 810) {
+			// Older Player saves mislabeled native chunk 0x87 as an FPS request.
+			// Native saves have version 0 and must never take this migration.
+			save->system.maniac_fps_request = save->system.maniac_disabled_features;
+			save->system.maniac_disabled_features =
+				(save->system.save_allowed ? 0 : 1) | (save->system.menu_allowed ? 0 : 4);
+		}
+		if (!ManiacOriginalSave::ImportObservedGlobalScalars(*save)) {
+			Output::Error("Invalid Player Maniac global numeric/switch state in {}", save_name);
+			return;
+		}
+		if (!ManiacOriginalSave::ImportObservedGlobals(*save)) {
+			Output::Error("Unsupported Maniac original global string data in {}", save_name);
+			return;
+		}
+		if (!ManiacOriginalSave::ImportObservedBanks(*save)) {
+			Output::Error("Unsupported Maniac original self-bank data in {}", save_name);
+			return;
+		}
+	}
+
 	if (!load_on_map) {
 		Scene::PopUntil(Scene::Title);
+	}
+	if (Player::IsPatchManiac()) {
+		// Retire the old message consumer before replacing its banks and
+		// pictures. In particular, a suspended hook must not read new state.
+		if (auto* message = Game_Message::GetWindow()) message->FinishMessageProcessing(false);
+		Game_Map::GetInterpreter().Clear();
+	}
+
+	// Direct startup loads can skip Scene_Title::Start, which applies the INI size.
+	if (Player::IsPatchManiac()
+			&& Player::has_custom_resolution) {
+		Player::ChangeResolution(Player::screen_width, Player::screen_height);
 	}
 
 	Main_Data::game_switches->SetLowerLimit(lcf::Data::switches.size());
 	Main_Data::game_switches->SetData(std::move(save->system.switches));
+	Main_Data::game_switches->SetManiacRawSaveData(save->easyrpg_data.maniac_global_switch_raw);
 	Main_Data::game_variables->SetLowerLimit(lcf::Data::variables.size());
 	Main_Data::game_variables->SetData(std::move(save->system.variables));
+	*Main_Data::game_variables->GetManiacWritable(0) = save->easyrpg_data.maniac_global_variable_zero;
+	if (!save->easyrpg_data.maniac_global_string_raw_bytes.empty()) {
+		std::vector<lcf::DBString> strings;
+		if (!ManiacStringStorage::Decode(save->easyrpg_data.maniac_global_string_raw_bytes, strings) || strings.empty()) {
+			Output::Error("Invalid Player Maniac global string data in {}", save_name);
+		}
+		save->easyrpg_data.maniac_global_string_zero = strings.front();
+		strings.erase(strings.begin());
+		save->system.maniac_strings = std::move(strings);
+	}
 	Main_Data::game_strings->SetData(std::move(save->system.maniac_strings));
+	Main_Data::game_strings->SetManiacEmptySlotSaveData(save->easyrpg_data.maniac_global_string_empty_slots);
+	Main_Data::game_strings->SetManiacVectorSize(save->easyrpg_data.maniac_global_string_vector_size);
+	Main_Data::game_strings->SetManiacZeroSaveData(
+		save->easyrpg_data.maniac_global_string_zero_present
+			? std::vector<lcf::DBString>{save->easyrpg_data.maniac_global_string_zero}
+			: std::vector<lcf::DBString>{});
+	if (!Main_Data::game_maniac_self_variables->SetSaveData(std::move(save->easyrpg_data.maniac_self_variable_banks))) {
+		Output::Error("Invalid Player Maniac self string data in {}", save_name);
+	}
+	if (save->easyrpg_data.version > 0) {
+		ManiacPatch::SetGeneratedCommonNameCache(save->easyrpg_data.maniac_generated_common_name_cache);
+	}
+	Main_Data::maniac_random_seed = save->easyrpg_data.maniac_random_seed;
 	Main_Data::game_system->SetupFromSave(std::move(save->system));
 	Main_Data::game_actors->SetSaveData(std::move(save->actors));
 	Main_Data::game_party->SetupFromSave(std::move(save->inventory));
@@ -1322,7 +1455,8 @@ void Player::SetupNewGame() {
 		static_cast<Scene_Title*>(title.get())->OnGameStart();
 	}
 
-	Main_Data::game_system->SetAtbMode(static_cast<Game_System::AtbMode>(lcf::Data::battlecommands.easyrpg_default_atb_mode));
+	Main_Data::game_system->SetAtbMode(IsPatchManiac() ? lcf::rpg::SaveSystem::AtbMode_atb_wait
+		: static_cast<Game_System::AtbMode>(lcf::Data::battlecommands.easyrpg_default_atb_mode));
 
 	Main_Data::game_party->SetupNewGame();
 	SetupPlayerSpawn();
@@ -1519,8 +1653,8 @@ Engine options:
  --log-file FILE      Path to the logfile. The Player will write diagnostic
                       messages to this file.
  --new-game           Skip the title scene and start a new game directly.
- --skip-logo          Skip startup logos without enabling TestPlay mode.
  --no-log-color       Disable colors in terminal log.
+ --skip-logo          Skip startup logos without enabling TestPlay mode.
  --no-rtp             Disable support for the Runtime Package (RTP).
  --patch-antilag-switch SWITCH
                       Disables event page refreshing when the switch SWITCH is

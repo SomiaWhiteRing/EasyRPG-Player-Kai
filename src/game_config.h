@@ -83,11 +83,20 @@ namespace ConfigEnum {
 #endif
 
 struct Game_ConfigPlayer {
+#if defined(__ANDROID__)
+	static constexpr bool kDefaultExtraMouseSupport = false;
+#else
+	static constexpr bool kDefaultExtraMouseSupport = true;
+#endif
+
 	StringConfigParam autobattle_algo{ "", "", "", "", "" };
 	StringConfigParam enemyai_algo{ "", "", "", "", "" };
 	BoolConfigParam settings_autosave{ "Save settings on exit", "Automatically save the settings on exit", "Player", "SettingsAutosave", false };
 	BoolConfigParam settings_in_title{ "Show settings on title screen", "Display settings menu item on the title screen", "Player", "SettingsInTitle", false };
 	BoolConfigParam settings_in_menu{ "Show settings in menu", "Display settings menu item on the menu screen", "Player", "SettingsInMenu", false };
+	BoolConfigParam extra_message_history{ "Dialogue history", "", "Player", "ExtraMessageHistory", true };
+	BoolConfigParam extra_mouse_support{ "Mouse shortcuts", "", "Player", "ExtraMouseSupport", kDefaultExtraMouseSupport };
+	BoolConfigParam extra_movie_playback{ "Event movies", "", "Player", "ExtraMoviePlayback", true };
 	EnumConfigParam<ConfigEnum::StartupLogos, 3> show_startup_logos{
 		"Startup Logos", "Logos that are displayed on startup", "Player", "StartupLogos", ConfigEnum::StartupLogos::Custom,
 		Utils::MakeSvArray("None", "Custom", "All"),
@@ -131,6 +140,7 @@ struct Game_ConfigVideo {
 		Utils::MakeSvArray("Scale to screen size (Causes scaling artifacts)", "Scale to multiple of the game resolution", "Like Nearest, but output is blurred to avoid artifacts")};
 	BoolConfigParam stretch{ "Stretch", "Stretch to the width of the window/screen", "Video", "Stretch", false };
 	BoolConfigParam pause_when_focus_lost{ "Pause when focus lost", "Pause the program when it is in the background", "Video", "PauseWhenFocusLost", true };
+	bool pause_when_focus_lost_configured = false;
 	BoolConfigParam touch_ui{ "Touch Ui", "Display the touch ui", "Video", "TouchUi", true };
 	EnumConfigParam<ConfigEnum::GameResolution, 3> game_resolution{ "Resolution", "Game resolution. Changes require a restart.", "Video", "GameResolution", ConfigEnum::GameResolution::Original,
 		Utils::MakeSvArray("Original (Recommended)", "Widescreen (Experimental)", "Ultrawide (Experimental)"),

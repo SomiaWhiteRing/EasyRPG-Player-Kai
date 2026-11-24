@@ -96,10 +96,18 @@ Sdl2Audio::Sdl2Audio(const Game_ConfigAudio& cfg) :
 	want.format = AUDIO_S16SYS;
 	want.channels = 2;
 	want.samples = 2048;
+	int allowed_changes = SDL_AUDIO_ALLOW_FREQUENCY_CHANGE;
+#ifdef _WIN32
+	if (const auto* driver = SDL_GetCurrentAudioDriver(); driver && SDL_strcmp(driver, "wasapi") == 0) {
+		want.samples = 1024;
+		// Use the endpoint fragment size so SDL doesn't queue partial callback blocks.
+		allowed_changes |= SDL_AUDIO_ALLOW_SAMPLES_CHANGE;
+	}
+#endif
 	want.callback = sdl_audio_callback;
 	want.userdata = this;
 
-	audio_dev_id = SDL_OpenAudioDevice(nullptr, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+	audio_dev_id = SDL_OpenAudioDevice(nullptr, 0, &want, &have, allowed_changes);
 	bool init_success = audio_dev_id > 0;
 
 	if (!init_success) {

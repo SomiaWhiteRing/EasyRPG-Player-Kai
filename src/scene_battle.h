@@ -73,6 +73,7 @@ constexpr int battle_menu_offset_x = MENU_WIDTH + option_command_mov;
 class Scene_Battle : public Scene {
 
 public:
+	bool HandleManiacHookOperation(AsyncOp operation);
 	static std::shared_ptr<Scene_Battle> Create(const BattleArgs& args);
 
 	~Scene_Battle() override;
@@ -80,6 +81,8 @@ public:
 	void Start() override;
 
 	void CreateOptions();
+	void SetManiacBattleCommands(bool row_disabled, int options);
+	bool IsManiacRowDisabled() const { return maniac_row_disabled; }
 
 	/** @return whether the battle allows escape, as set by the Enemy Encounter command */
 	bool IsEscapeAllowed() const;
@@ -88,6 +91,8 @@ public:
 	void UpdateBattlers();
 	void UpdateUi();
 	bool UpdateEvents();
+	bool UpdateManiacCommonEvents();
+	bool HandleEventOperation(AsyncOp operation);
 	bool UpdateTimers();
 	void UpdateGraphics() override;
 
@@ -144,6 +149,8 @@ protected:
 	virtual void SetState(Scene_Battle::State new_state) = 0;
 
 	bool IsWindowMoving();
+	virtual bool IsEscapeAllowedFromOptionWindow() const { return IsEscapeAllowed(); }
+	bool IsManiacPartyCancelSuppressed() const;
 
 	virtual Game_Enemy* EnemySelected();
 	virtual Game_Actor* AllySelected();
@@ -161,6 +168,7 @@ protected:
 	 * @param for_battler Battler whose action was selected.
 	 */
 	virtual void ActionSelectedCallback(Game_Battler* for_battler);
+	void RecordManiacActingActorContext(Game_Actor& actor, bool automatic = false);
 
 	void PrepareBattleAction(Game_Battler* battler);
 
@@ -172,15 +180,19 @@ protected:
 
 	void InitEscapeChance();
 	bool TryEscape();
+	void UpdateManiacForceFlee();
 
 	// Variables
 	State state = State_Start;
 	State previous_state = State_Start;
+	bool maniac_row_disabled = false;
+	int maniac_party_options = 0;
 	int cycle = 0;
 	int troop_id = 0;
 	int escape_chance = 0;
 	bool allow_escape = false;
 	bool first_strike = false;
+	bool maniac_force_flee_accepted = false;
 
 	Game_Actor* active_actor = nullptr;
 

@@ -206,7 +206,8 @@ public class ButtonMappingActivity extends BaseActivity implements NavigationVie
                 ctx.getString(R.string.menu),
                 ctx.getString(R.string.key_fast_forward),
                 ctx.getString(R.string.key_debug_menu),
-                ctx.getString(R.string.key_debug_walk_through_walls)
+                ctx.getString(R.string.key_debug_walk_through_walls),
+                ctx.getString(R.string.key_history)
         };
         AlertDialog.Builder builder = new AlertDialog.Builder(this);
         builder.setTitle(getResources().getString(R.string.add_a_button));
@@ -230,7 +231,7 @@ public class ButtonMappingActivity extends BaseActivity implements NavigationVie
         int[] reserved = {
                 KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SPACE,
                 KeyEvent.KEYCODE_Z, KeyEvent.KEYCODE_X, KeyEvent.KEYCODE_B,
-                KeyEvent.KEYCODE_E, KeyEvent.KEYCODE_F, KeyEvent.KEYCODE_GRAVE,
+                KeyEvent.KEYCODE_F, VirtualButton.KEY_HISTORY,
                 KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT,
                 KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT,
                 KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
@@ -323,6 +324,8 @@ public class ButtonMappingActivity extends BaseActivity implements NavigationVie
             keyCode = KeyEvent.KEYCODE_F9;
         } else if (s.equals(ctx.getString(R.string.key_debug_walk_through_walls))) {
             keyCode = KeyEvent.KEYCODE_CTRL_LEFT;
+        } else if (s.equals(ctx.getString(R.string.key_history))) {
+            keyCode = VirtualButton.KEY_HISTORY;
         }
 
         VirtualButton vb = null;

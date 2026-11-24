@@ -87,6 +87,7 @@ using namespace Game_Interpreter_Shared;
 void Game_Interpreter_Map::SetState(const lcf::rpg::SaveEventExecState& save) {
 	Clear();
 	_state = save;
+	for (auto& frame : _state.stack) NormalizeSerializedManiacText(frame.commands);
 	_keyinput.fromSave(save);
 }
 
@@ -188,6 +189,11 @@ bool Game_Interpreter_Map::ExecuteCommand(lcf::rpg::EventCommand const& com) {
 		case Cmd::RecallToLocation:
 			return CmdSetup<&Game_Interpreter_Map::CommandRecallToLocation, 3>(com);
 		case Cmd::EnemyEncounter:
+			// Maniac uses the original argument count to distinguish historical
+			// short records. CmdSetup would erase that distinction by padding them.
+			if (Player::IsPatchManiac()) {
+				return CmdSetup<&Game_Interpreter_Map::CommandEnemyEncounter, 0>(com);
+			}
 			if (Player::IsRPG2k()) {
 				return CmdSetup<&Game_Interpreter_Map::CommandEnemyEncounter, 6>(com);
 			} else {
@@ -288,13 +294,26 @@ bool Game_Interpreter_Map::CommandEnemyEncounter(lcf::rpg::EventCommand const& c
 	if (Game_Message::IsMessageActive()) {
 		return false;
 	}
+	const bool maniac = Player::IsPatchManiac();
+	const auto param = [&com](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	// In the 250921 runtime both fields default to one only when the
+	// original record has at most seven arguments. At eight arguments the
+	// ninth field defaults to zero, unlike a uniformly padded record.
+	const int placement = maniac && com.parameters.size() <= 7 ? 1 : param(7);
+	const int terrain = maniac && com.parameters.size() <= 7 ? 1 : param(8);
 
 	auto& frame = GetFrame();
 	auto& index = frame.current_command;
 
 	BattleArgs args;
 
-	args.troop_id = ValueOrVariable(com.parameters[0], com.parameters[1]);
+	const int maniac_troop_selector = param(0) & 0xf;
+	const int troop_mode = maniac
+		? (maniac_troop_selector == 0 ? 0 : maniac_troop_selector == 1 ? 1 : 2)
+		: param(0);
+	args.troop_id = ValueOrVariable(troop_mode, param(1));
 
 	if (!lcf::ReaderUtil::GetElement(lcf::Data::troops, args.troop_id)) {
 		Output::Warning("EnemyEncounter: Invalid Monster Party ID {}", args.troop_id);
@@ -302,7 +321,7 @@ bool Game_Interpreter_Map::CommandEnemyEncounter(lcf::rpg::EventCommand const& c
 		return true;
 	}
 
-	switch (com.parameters[2]) {
+	switch (param(2)) {
 	case 0:
 		Game_Map::SetupBattle(args);
 		break;
@@ -310,27 +329,27 @@ bool Game_Interpreter_Map::CommandEnemyEncounter(lcf::rpg::EventCommand const& c
 		args.background = ToString(com.string);
 
 		if (Player::IsRPG2k3()) {
-			args.formation = static_cast<lcf::rpg::System::BattleFormation>(com.parameters[7]);
+			args.formation = static_cast<lcf::rpg::System::BattleFormation>(placement);
 		}
 		break;
 	case 2:
-		args.terrain_id = com.parameters[8];
+		args.terrain_id = terrain;
 		break;
 	default:
 		return false;
 	}
-	auto escape_mode = com.parameters[3]; // 0 disallow, 1 end event processing, 2 victory/escape custom handler
-	auto defeat_mode = com.parameters[4]; // 0 game over, 1 victory/defeat custom handler
+	auto escape_mode = param(3); // 0 disallow, 1 end event processing, 2 victory/escape custom handler
+	auto defeat_mode = param(4); // 0 game over, 1 victory/defeat custom handler
 
 	if (escape_mode == 1) {
 		_state.abort_on_escape = true;
 	}
 
-	args.allow_escape = (escape_mode != 0);
-	args.first_strike = com.parameters[5] != 0;
+	args.allow_escape = maniac ? escape_mode > 0 : escape_mode != 0;
+	args.first_strike = maniac ? (param(5) & 0xff) != 0 : param(5) != 0;
 
 	if (Player::IsRPG2k3()) {
-		args.condition = static_cast<lcf::rpg::System::BattleCondition>(com.parameters[6]);
+		args.condition = static_cast<lcf::rpg::System::BattleCondition>(param(6));
 	}
 
 	auto indent = com.indent;
@@ -475,7 +494,7 @@ bool Game_Interpreter_Map::CommandShowInn(lcf::rpg::EventCommand const& com) { /
 		return false;
 	}
 
-	PendingMessage pm(Game_Message::CommandCodeInserter);
+	PendingMessage pm(Game_Message::MakeCommandCodeInserter(*this));
 	pm.SetFromForegroundInterpreter(main_flag);
 
 	std::string_view greeting_1, greeting_2, greeting_3, accept, cancel;
@@ -535,7 +554,7 @@ bool Game_Interpreter_Map::CommandShowInn(lcf::rpg::EventCommand const& com) { /
 	// save game compatibility with RPG_RT
 	ReserveSubcommandIndex(com.indent);
 
-	Game_Message::SetPendingMessage(std::move(pm));
+	_async_op = Game_Message::SetPendingMessage(std::move(pm), this);
 	_state.show_message = true;
 
 	return true;
@@ -708,6 +727,62 @@ bool Game_Interpreter_Map::CommandShowBattleAnimation(lcf::rpg::EventCommand con
 	int evt_id = com.parameters[1];
 	bool waiting_battle_anim = com.parameters[2] > 0;
 	bool global = com.parameters[3] > 0;
+	bool invert = false;
+
+	if (Player::IsPatchManiac()) {
+		const unsigned flags = com.parameters.size() > 4 ? com.parameters[4] : 0;
+		auto operand = [&](size_t index) {
+			return com.parameters.size() > index ? com.parameters[index] : 0;
+		};
+		auto value_mode = [&](int slot) { return (flags >> (slot * 4)) & 0xF; };
+		auto value = [&](size_t index, int slot) {
+			return ValueOrVariable(value_mode(slot), operand(index));
+		};
+		ManiacAnimationParams p;
+		p.animation_id = value(0, 0);
+		p.mode = operand(3);
+		p.keep = (operand(2) & 2) != 0;
+		p.invert = value(8, 5) != 0;
+		const int buffer = value(5, 2);
+		if (p.mode < 0 || p.mode > 4) {
+			Output::Warning("ShowBattleAnimation: Invalid Maniac position mode {}", p.mode);
+			return true;
+		}
+		if (p.mode <= 2) {
+			p.target_id = value(1, 1);
+			if (p.animation_id != 0 && p.mode <= 1) {
+				if (!GetCharacter(p.target_id, "ShowBattleAnimation")) {
+					return true;
+				}
+				if (p.target_id == Game_Character::CharThisEvent) {
+					p.target_id = GetThisEventId();
+				}
+			} else if (p.animation_id != 0 && p.mode == 2 && p.target_id <= 0) {
+				Output::Warning("ShowBattleAnimation: Invalid picture ID {}", p.target_id);
+				return true;
+			}
+		} else if (p.mode == 3) {
+			p.x = value(6, 3);
+			p.y = value(7, 4);
+		} else {
+			// Native stores the selected variable address, not the selector.
+			// Resolve an indirect selector once, then read that address each frame.
+			p.x = value(6, 3);
+			p.y = value(7, 4);
+			if (p.x < 0 || p.y < 0) {
+				if (const auto* frame = GetFramePtr()) {
+					p.self_scope = frame->easyrpg_self_scope;
+					p.self_map_id = frame->easyrpg_self_map_id;
+					p.self_event_id = frame->easyrpg_self_event_id;
+				}
+			}
+		}
+		const int frames = Main_Data::game_screen->ShowManiacBattleAnimation(buffer, p);
+		if ((operand(2) & 1) != 0) {
+			_state.wait_time = frames;
+		}
+		return true;
+	}
 
 	Game_Character* chara = GetCharacter(evt_id, "ShowBattleAnimation");
 	if (chara == NULL)
@@ -716,7 +791,7 @@ bool Game_Interpreter_Map::CommandShowBattleAnimation(lcf::rpg::EventCommand con
 	if (evt_id == Game_Character::CharThisEvent)
 		evt_id = GetThisEventId();
 
-	int frames = Main_Data::game_screen->ShowBattleAnimation(animation_id, evt_id, global);
+	int frames = Main_Data::game_screen->ShowBattleAnimation(animation_id, evt_id, global, 0, invert);
 
 	if (waiting_battle_anim) {
 		_state.wait_time = frames;

@@ -67,7 +67,8 @@ extern "C" void movie_audio(const uint8_t* data, int count, int rate, double tim
 			output->audio_rate = rate;
 			if (!output->audio || !SDL_ResumeAudioStreamDevice(output->audio)) output->failed = true;
 		}
-		if (output->audio && !SDL_PutAudioStreamData(output->audio, data, count * 2 * sizeof(float))) output->failed = true;
+		if (output->audio && (!SDL_SetAudioStreamGain(output->audio, Audio().GetManiacOutputGain())
+			|| !SDL_PutAudioStreamData(output->audio, data, count * 2 * sizeof(float)))) output->failed = true;
 	}
 	output->end_time = std::max(output->end_time, time + static_cast<double>(count) / rate);
 	output->audio_frames += count;

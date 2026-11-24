@@ -142,6 +142,12 @@ static SDL_PixelFormat SelectFormat(const SDL_PixelFormat* formats, bool print_a
 	return current_fmt;
 }
 
+#ifdef __ANDROID__
+static bool ShouldTopAlignAndroidViewport(int window_width, int window_height) {
+	return window_height > window_width;
+}
+#endif
+
 #ifdef _WIN32
 HWND GetWindowHandle(SDL_Window* window) {
 	return (HWND)SDL_GetPointerProperty(
@@ -499,6 +505,81 @@ void Sdl3Ui::ToggleFullscreen() {
 	EndDisplayModeChange();
 }
 
+bool Sdl3Ui::SetManiacWindowZoom(int zoom) {
+#if defined(SUPPORT_ZOOM) && defined(_WIN32)
+	SDL_Rect bounds;
+	if (!SDL_GetDisplayBounds(SDL_GetDisplayForWindow(sdl_window), &bounds)) return false;
+	const int effective_zoom = ManiacWindowZoomForBounds(zoom, bounds.w, bounds.h);
+	const bool same_zoom = current_display_mode.zoom == effective_zoom;
+	if (!IsFullscreen() && (SDL_GetWindowFlags(sdl_window) & SDL_WINDOW_MAXIMIZED))
+		SDL_RestoreWindow(sdl_window);
+	BeginDisplayModeChange();
+	current_display_mode.zoom = effective_zoom;
+	EndDisplayModeChange();
+	// An explicit option request also resizes a manually resized window.
+	if (same_zoom && !IsFullscreen())
+		SDL_SetWindowSize(sdl_window, main_surface->width() * effective_zoom, main_surface->height() * effective_zoom);
+	maniac_window_zoom = zoom;
+	vcfg.window_zoom.Set(current_display_mode.zoom);
+	return current_display_mode.zoom == effective_zoom;
+#elif defined(__ANDROID__)
+	// The Activity retains its physical size; zoom requests resize the game viewport.
+	maniac_window_zoom = zoom;
+	window.size_changed = true;
+	return true;
+#else
+	return false;
+#endif
+}
+
+bool Sdl3Ui::SetManiacWindowFit(bool enabled) {
+	const bool previous = maniac_window_fit;
+	const int requested = maniac_window_zoom;
+	maniac_window_fit = enabled;
+	if (!SetManiacWindowZoom(std::clamp(requested, 1, 4))) {
+		maniac_window_fit = previous;
+		return false;
+	}
+	maniac_window_zoom = requested;
+	maniac_window_fit_requested = true;
+#if defined(SUPPORT_ZOOM) && defined(_WIN32)
+	if (!IsFullscreen()) {
+		SDL_Rect bounds;
+		int top = 0, left = 0, bottom = 0, right = 0, width, height;
+		SDL_GetDisplayBounds(SDL_GetDisplayForWindow(sdl_window), &bounds);
+		SDL_GetWindowBordersSize(sdl_window, &top, &left, &bottom, &right);
+		SDL_GetWindowSize(sdl_window, &width, &height);
+		SDL_SetWindowPosition(sdl_window, bounds.x + (bounds.w - width - left - right) / 2 + left,
+			bounds.y + (bounds.h - height - top - bottom) / 2 + top);
+	}
+#endif
+	return true;
+}
+
+bool Sdl3Ui::SetManiacScreenMode(bool fullscreen) {
+#if defined(__ANDROID__)
+	// The Activity stays full screen; the requested mode selects its game viewport.
+	ApplyManiacScreenMode(fullscreen);
+	window.size_changed = true;
+	return true;
+#else
+	if (IsFullscreen() != fullscreen) ToggleFullscreen();
+	if (IsFullscreen() != fullscreen) return false;
+	ApplyManiacScreenMode(fullscreen);
+	window.size_changed = true;
+	if (!fullscreen) return SetManiacWindowFit(maniac_window_fit);
+	return true;
+#endif
+}
+
+bool Sdl3Ui::SetManiacWindowInterpolation(bool enabled) {
+	if (!SDL_SetTextureScaleMode(sdl_texture_game, enabled ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST))
+		return false;
+	maniac_window_interpolation = enabled;
+	maniac_window_interpolation_requested = true;
+	return true;
+}
+
 void Sdl3Ui::ToggleZoom() {
 #ifdef SUPPORT_ZOOM
 	BeginDisplayModeChange();
@@ -530,6 +611,40 @@ void Sdl3Ui::ToggleZoom() {
 #endif
 }
 
+bool Sdl3Ui::HasInputFocus() const {
+	return sdl_window && (SDL_GetWindowFlags(sdl_window) & SDL_WINDOW_INPUT_FOCUS);
+}
+
+bool Sdl3Ui::IsJoystickAvailable() const {
+#if defined(USE_JOYSTICK) && defined(SUPPORT_JOYSTICK)
+	int count = 0;
+	auto* ids = SDL_GetJoysticks(&count);
+	bool available = false;
+	for (int i = 0; i < count && !available; ++i) {
+		auto* joystick = SDL_OpenJoystick(ids[i]);
+		available = joystick && SDL_JoystickConnected(joystick);
+		if (joystick) SDL_CloseJoystick(joystick);
+	}
+	SDL_free(ids);
+	return available;
+#else
+	return false;
+#endif
+}
+
+bool Sdl3Ui::ConfirmManiacFileOutput() {
+	const SDL_MessageBoxButtonData buttons[] = {
+		{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Yes"},
+		{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "No"}
+	};
+	const SDL_MessageBoxData box = {SDL_MESSAGEBOX_WARNING, sdl_window, "RPG Maker 2003",
+		"Outputting multiple files in a short time. Do you want to continue? (Select No to exit).",
+		2, buttons, nullptr};
+	int answer = 0;
+	if (!SDL_ShowMessageBox(&box, &answer)) Output::Error("File output confirmation failed: {}", SDL_GetError());
+	return answer == 1;
+}
+
 bool Sdl3Ui::ProcessEvents() {
 #if defined(__WIIU__)
 		if (!WiiU_ProcessProcUI()) {
@@ -551,6 +666,13 @@ bool Sdl3Ui::ProcessEvents() {
 
 		if (Player::exit_flag)
 			break;
+	}
+
+	// The command can disable inactive execution after the focus-lost event.
+	// Only wait here: audio suspension belongs to the original focus event.
+	if (Player::IsPatchManiac() && !Player::exit_flag && ShouldPauseWhenFocusLost()
+			&& !(SDL_GetWindowFlags(sdl_window) & SDL_WINDOW_INPUT_FOCUS)) {
+		WaitForFocus();
 	}
 
 	return true;
@@ -587,6 +709,12 @@ void Sdl3Ui::SetScreenScale(int scale) {
 }
 
 void Sdl3Ui::UpdateDisplay() {
+	if (maniac_window_interpolation_requested) {
+		const auto scale_mode = UseManiacWindowInterpolation()
+			? (maniac_window_interpolation ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST)
+			: (vcfg.scaling_mode.Get() == ConfigEnum::ScalingMode::Bilinear ? SDL_SCALEMODE_PIXELART : SDL_SCALEMODE_NEAREST);
+		SDL_SetTextureScaleMode(sdl_texture_game, scale_mode);
+	}
 	if (window.size_changed && window.width > 0 && window.height > 0) {
 		// Based on SDL2 function UpdateLogicalSize
 		window.size_changed = false;
@@ -610,6 +738,24 @@ void Sdl3Ui::UpdateDisplay() {
 			}
 		};
 
+		if (maniac_screen_mode_requested && maniac_screen_mode) {
+			const Rect rect = ManiacFullscreenRect(win_width, win_height);
+			viewport = {rect.x + border_x, rect.y + border_y, rect.width, rect.height};
+			window.scale = static_cast<float>(rect.width) / main_surface->width();
+			SDL_SetRenderViewport(sdl_renderer, &viewport);
+		} else
+#ifdef __ANDROID__
+		if (maniac_window_zoom > 0 || maniac_window_fit_requested || maniac_screen_mode_requested) {
+			window.scale = ManiacWindowZoomForBounds(std::clamp(maniac_window_zoom, 1, 4),
+				win_width, win_height);
+			viewport.w = static_cast<int>(ceilf(main_surface->width() * window.scale));
+			viewport.h = static_cast<int>(ceilf(main_surface->height() * window.scale));
+			viewport.x = (win_width - viewport.w) / 2 + border_x;
+			viewport.y = (win_height - viewport.h) / 2 + border_y;
+			if (ShouldTopAlignAndroidViewport(window.width, window.height)) viewport.y = border_y;
+			SDL_SetRenderViewport(sdl_renderer, &viewport);
+		} else
+#endif
 		if (vcfg.scaling_mode.Get() == ConfigEnum::ScalingMode::Integer) {
 			// Integer division on purpose
 			if (want_aspect > real_aspect) {
@@ -622,6 +768,11 @@ void Sdl3Ui::UpdateDisplay() {
 			viewport.x = (win_width - viewport.w) / 2 + border_x;
 			viewport.h = static_cast<int>(ceilf(main_surface->height() * window.scale));
 			viewport.y = (win_height - viewport.h) / 2 + border_y;
+#ifdef __ANDROID__
+			if (ShouldTopAlignAndroidViewport(window.width, window.height)) {
+				viewport.y = border_y;
+			}
+#endif
 			do_stretch();
 
 			SDL_SetRenderViewport(sdl_renderer, &viewport);
@@ -631,12 +782,11 @@ void Sdl3Ui::UpdateDisplay() {
 			viewport.x = border_x;
 			viewport.w = win_width;
 			viewport.h = static_cast<int>(ceilf(main_surface->height() * window.scale));
-#ifdef __ANDROID__
-			// Top align in Portrait mode
-			// This is less fragile than computing the bounding box on the Java side
-			viewport.y = 0;
-#else
 			viewport.y = (win_height - viewport.h) / 2 + border_y;
+#ifdef __ANDROID__
+			if (ShouldTopAlignAndroidViewport(window.width, window.height)) {
+				viewport.y = border_y;
+			}
 #endif
 			do_stretch();
 			SDL_SetRenderViewport(sdl_renderer, &viewport);
@@ -683,8 +833,8 @@ bool Sdl3Ui::HandleErrorOutput(const std::string &message) {
 		SDL_SetWindowSize(sdl_window, 0, 0);
 	}
 
-	if(SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(),
-		message.c_str(), sdl_window) != 0) {
+	if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(),
+		message.c_str(), sdl_window)) {
 		return false;
 	}
 
@@ -770,38 +920,42 @@ void Sdl3Ui::ProcessEvent(SDL_Event &evnt) {
 	}
 }
 
+void Sdl3Ui::WaitForFocus() {
+	bool last = ShowCursor(true);
+
+	// Filter SDL events until focus is regained
+	SDL_Event wait_event;
+
+	while (SDL_WaitEvent(&wait_event)) {
+		if (wait_event.type >= SDL_EVENT_WINDOW_FIRST && wait_event.type <= SDL_EVENT_WINDOW_LAST && wait_event.type != SDL_EVENT_WINDOW_FOCUS_LOST) {
+			// Process size change etc. events
+			ProcessWindowEvent(wait_event);
+		}
+
+		if (FilterUntilFocus(&wait_event)) {
+			break;
+		}
+	}
+
+	ShowCursor(last);
+
+	Player::Resume();
+	ResetKeys();
+
+}
+
 void Sdl3Ui::ProcessWindowEvent(SDL_Event &evnt) {
 	int state = evnt.type;
 
 	if (state == SDL_EVENT_WINDOW_FOCUS_LOST) {
-		auto cfg = vcfg;
-		vGetConfig(cfg);
-		if (!cfg.pause_when_focus_lost.Get()) {
+		if (!ShouldPauseWhenFocusLost()) {
+			ResetKeys();
 			return;
 		}
 
 		Player::Pause();
 
-		bool last = ShowCursor(true);
-
-		// Filter SDL events until focus is regained
-		SDL_Event wait_event;
-
-		while (SDL_WaitEvent(&wait_event)) {
-			if (wait_event.type >= SDL_EVENT_WINDOW_FIRST && wait_event.type <= SDL_EVENT_WINDOW_LAST && wait_event.type != SDL_EVENT_WINDOW_FOCUS_LOST) {
-				// Process size change etc. events
-				ProcessWindowEvent(wait_event);
-			}
-
-			if (FilterUntilFocus(&wait_event)) {
-				break;
-			}
-		}
-
-		ShowCursor(last);
-
-		Player::Resume();
-		ResetKeys();
+		WaitForFocus();
 
 		return;
 	}
@@ -835,7 +989,8 @@ void Sdl3Ui::ProcessKeyDownEvent(SDL_Event &evnt) {
 	}
 
 	// Update key state
-	keys[SdlKey2InputKey(evnt.key.scancode)] = true;
+	const auto key = SdlKey2InputKey(evnt.key.scancode);
+	if (key != Input::Keys::NONE) keys.set(key, true);
 #else
 	/* unused */
 	(void) evnt;
@@ -844,7 +999,8 @@ void Sdl3Ui::ProcessKeyDownEvent(SDL_Event &evnt) {
 
 void Sdl3Ui::ProcessKeyUpEvent(SDL_Event &evnt) {
 #if defined(USE_KEYBOARD) && defined(SUPPORT_KEYBOARD)
-	keys[SdlKey2InputKey(evnt.key.scancode)] = false;
+	const auto key = SdlKey2InputKey(evnt.key.scancode);
+	if (key != Input::Keys::NONE) keys.set(key, false);
 #else
 	/* unused */
 	(void) evnt;
@@ -867,8 +1023,12 @@ void Sdl3Ui::ProcessMouseMotionEvent(SDL_Event& evnt) {
 		mouse_pos.x = evnt.motion.x * main_surface->width() / xw;
 		mouse_pos.y = evnt.motion.y * main_surface->height() / yh;
 	} else {
-		mouse_pos.x = (evnt.motion.x - viewport.x) * main_surface->width() / xw;
-		mouse_pos.y = (evnt.motion.y - viewport.y) * main_surface->height() / yh;
+		int width, height;
+		if (!SDL_GetWindowSize(sdl_window, &width, &height) || width <= 0 || height <= 0) return;
+		const float x = evnt.motion.x * window.width / width;
+		const float y = evnt.motion.y * window.height / height;
+		mouse_pos.x = (x - viewport.x) * main_surface->width() / xw;
+		mouse_pos.y = (y - viewport.y) * main_surface->height() / yh;
 	}
 #else
 	/* unused */
@@ -1001,8 +1161,9 @@ void Sdl3Ui::ProcessFingerEvent(SDL_Event& evnt) {
 			return;
 		}
 
-		int x = (evnt.tfinger.x - viewport.x) * main_surface->width() / xw;
-		int y = (evnt.tfinger.y - viewport.y) * main_surface->height() / yh;
+		// SDL reports touch positions relative to the whole window, on a 0–1 scale.
+		int x = (evnt.tfinger.x * window.width - viewport.x) * main_surface->width() / xw;
+		int y = (evnt.tfinger.y * window.height - viewport.y) * main_surface->height() / yh;
 
 		fi->Down(evnt.tfinger.fingerID, x, y);
 	} else if (evnt.type == SDL_EVENT_FINGER_UP) {
@@ -1189,6 +1350,8 @@ Input::Keys::InputKey SdlKey2InputKey(SDL_Keycode sdlkey) {
 		case SDL_SCANCODE_SEMICOLON		: return Input::Keys::SEMICOLON;
 		case SDL_SCANCODE_APOSTROPHE	: return Input::Keys::APOSTROPH;
 		case SDL_SCANCODE_GRAVE			: return Input::Keys::BACKTICK;
+		case SDL_SCANCODE_EQUALS		: return Input::Keys::EQUALS;
+		case SDL_SCANCODE_MINUS			: return Input::Keys::MINUS;
 
 		default							: return Input::Keys::NONE;
 	}

@@ -123,9 +123,9 @@ public:
 private:
 	struct Data {
 		time_point frame_time;
-		duration frame_accumulator;
+		std::chrono::duration<double> frame_accumulator;
+		int target_game_fps = DEFAULT_FPS;
 		duration max_frame_accumulator = std::chrono::duration_cast<duration>(std::chrono::milliseconds(200));
-		int target_fps = DEFAULT_FPS;
 		float speed = 1.0;
 		float fps = 0.0;
 		int frame = 0;
@@ -138,17 +138,15 @@ inline Game_Clock::time_point Game_Clock::now() {
 }
 
 inline int Game_Clock::GetTargetGameFps() {
-	return data.target_fps;
+	return data.target_game_fps;
 }
 
 inline void Game_Clock::SetTargetGameFps(int fps) {
-	// Prevent game from becoming unplayable
-	fps = std::clamp<int>(fps, 10, 500);
-	data.target_fps = fps;
+	if (fps > 0) data.target_game_fps = fps;
 }
 
 inline Game_Clock::duration Game_Clock::GetTargetGameTimeStep() {
-	return TimeStepFromFps(GetTargetGameFps());
+	return std::max(duration(1), TimeStepFromFps(GetTargetGameFps()));
 }
 
 inline Game_Clock::duration Game_Clock::TimeStepFromFps(int fps) {
@@ -178,7 +176,7 @@ inline float Game_Clock::GetFPS() {
 }
 
 inline bool Game_Clock::NextGameTimeStep() {
-	auto dt = GetTargetGameTimeStep();
+	const std::chrono::duration<double> dt(1.0 / GetTargetGameFps());
 	if (data.frame_accumulator < dt) {
 		return false;
 	}

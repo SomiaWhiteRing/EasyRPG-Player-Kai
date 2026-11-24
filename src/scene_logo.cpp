@@ -17,6 +17,9 @@
 
 // Headers
 #include "scene_logo.h"
+#ifdef PLAYER_WEB
+#  include <emscripten.h>
+#endif
 #include "async_handler.h"
 #include "bitmap.h"
 #include "exe_reader.h"
@@ -135,6 +138,12 @@ bool Scene_Logo::DetectGame() {
 
 #ifdef __EMSCRIPTEN__
 	static bool once = true;
+#ifdef PLAYER_WEB
+	if (EM_ASM_INT({ return !!Module.directoryMounted; })) {
+		async_ready = true;
+		once = false;
+	}
+#endif
 	if (once) {
 		FileRequestAsync* index = AsyncHandler::RequestFile("index.json");
 		index->SetImportantFile(true);
@@ -152,6 +161,9 @@ bool Scene_Logo::DetectGame() {
 		FileFinder::SetGameFilesystem(fs);
 		Player::CreateGameObjects();
 		detected_game = true;
+#ifdef PLAYER_WEB
+		EM_ASM({ Module.gameReady = true; });
+#endif
 	}
 
 	return true;

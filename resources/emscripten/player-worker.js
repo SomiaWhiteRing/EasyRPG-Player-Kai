@@ -1,0 +1,1801 @@
+/* global createEasyRpgEngine */
+let engine;
+let joystickAvailable = false;
+let firstFrame = true;
+let forwardedSoundfont = '';
+let consoleInputId = 0;
+let consoleInput;
+let fileOutputConfirmation;
+let fileOutputConfirmationId = 0;
+let consoleOwned = false;
+let consoleGeneration = 0;
+let consoleForeground = 7, consoleBackground = 0;
+function consoleCommand(command) {
+  if (command.op === 'close') {
+    if (!consoleOwned) return true;
+    consoleOwned = false;
+    consoleGeneration++;
+    finishConsoleInput(null);
+  } else {
+    if (engine?.stopping || engine?.stopped) return false;
+    if (command.op === 'open') {
+      if (consoleOwned && !command.options) return true;
+      if (!consoleOwned) {
+        consoleOwned = true;
+        consoleGeneration++;
+        consoleForeground = 7; consoleBackground = 0;
+      }
+    } else if (!consoleOwned) return false;
+    if (command.op === 'color') {
+      if (command.options & 8) consoleForeground = command.foreground & 15;
+      if (command.options & 16) consoleBackground = command.background & 15;
+    }
+  }
+  postMessage({type: 'console-command', ...command, generation: consoleGeneration,
+    foreground: consoleForeground, background: consoleBackground});
+  return true;
+}
+
+function finishConsoleInput(value) {
+  const request = consoleInput;
+  consoleInput = undefined;
+  request?.resolve(typeof value === 'string' ? value : null);
+}
+
+function readConsoleLine(title) {
+  if (!consoleOwned || engine?.stopping || engine?.stopped || consoleInput) return Promise.resolve(null);
+  return new Promise(resolve => {
+    consoleInput = {id: ++consoleInputId, resolve};
+    postMessage({type: 'console-input', id: consoleInput.id, title, generation: consoleGeneration});
+  });
+}
+
+function finishFileOutputConfirmation(answer) {
+  const request = fileOutputConfirmation;
+  fileOutputConfirmation = undefined;
+  request?.resolve(answer === true);
+}
+
+function confirmFileOutput() {
+  if (engine?.stopping || engine?.stopped || fileOutputConfirmation) return Promise.resolve(false);
+  return new Promise(resolve => {
+    fileOutputConfirmation = {id: ++fileOutputConfirmationId, resolve};
+    postMessage({type: 'file-output-confirmation', id: fileOutputConfirmation.id});
+  });
+}
+
+function report(error) {
+  postMessage({type: 'error', message: error?.stack || String(error)});
+}
+self.addEventListener('unhandledrejection', event => report(event.reason));
+self.addEventListener('error', event => report(event.error || event.message));
+
+function createPixelRenderer(canvas, scale = 1, preserveDrawingBuffer = false) {
+  const gl = canvas.getContext('webgl2', {alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer});
+  if (!gl) return;
+  const shader = (type, source) => {
+    const value = gl.createShader(type);
+    gl.shaderSource(value, source);
+    gl.compileShader(value);
+    if (!gl.getShaderParameter(value, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(value));
+    return value;
+  };
+  let width = 0, height = 0;
+  const initialize = () => {
+    const program = gl.createProgram();
+    gl.attachShader(program, shader(gl.VERTEX_SHADER, `#version 300 es
+      out vec2 uv;
+      void main() {
+        vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+        uv = vec2(p.x, 1.0-p.y);
+        gl_Position = vec4(p*2.0-1.0, 0.0, 1.0);
+      }`));
+    gl.attachShader(program, shader(gl.FRAGMENT_SHADER, `#version 300 es
+      precision mediump float;
+      in vec2 uv;
+      uniform sampler2D pixels;
+      out vec4 color;
+      void main() { color = vec4(texture(pixels, uv).bgr, 1.0); }`));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+    gl.useProgram(program);
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    width = height = 0;
+  };
+  initialize();
+  canvas.addEventListener('webglcontextlost', event => event.preventDefault());
+  canvas.addEventListener('webglcontextrestored', initialize);
+  return (buffer, w, h, pitch) => {
+    if (gl.isContextLost()) return;
+    if (width !== w || height !== h) {
+      width = w;
+      height = h;
+      canvas.width = w * scale;
+      canvas.height = h * scale;
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, pitch / 4);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buffer);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
+}
+
+function createRenderer(canvas) {
+  let draw = createPixelRenderer(canvas);
+  if (!draw) {
+    const context = canvas.getContext('2d', {alpha: false});
+    if (!context) throw new Error('This browser cannot display the game in a Worker.');
+    let image;
+    draw = (buffer, width, height, pitch) => {
+      if (!image || image.width !== width || image.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+        image = context.createImageData(width, height);
+      }
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const from = y * pitch + x * 4;
+          const to = (y * width + x) * 4;
+          image.data[to] = buffer[from + 2];
+          image.data[to + 1] = buffer[from + 1];
+          image.data[to + 2] = buffer[from];
+          image.data[to + 3] = 255;
+        }
+      }
+      context.putImageData(image, 0, 0);
+    };
+  }
+  let width = 0, height = 0;
+  return (pointer, w, h, pitch) => {
+    draw(engine.HEAPU8.subarray(pointer, pointer + pitch * h), w, h, pitch);
+    if (width !== w || height !== h) {
+      width = w;
+      height = h;
+      postMessage({type: 'size', width: w, height: h});
+    }
+    if (firstFrame && engine.gameReady) {
+      firstFrame = false;
+      postMessage({type: 'ready', keys: engine.keyNames, width: w, height: h});
+    }
+  };
+}
+
+function closeNetplayPort(port) {
+  port?.postMessage({type: 'close'});
+  port?.close();
+}
+
+// Like GGPO/Slippi, repeat unacknowledged inputs in new packets. The game still
+// receives each frame exactly once, in order; only the wire is unreliable.
+function createNetplayInputTransport(send, deliver, disconnect) {
+  const marker = 0x31504e49; // INP1
+  const limit = 256;
+  let match = 0, localNext = 1, acknowledged = 0, receivedThrough = 0, delivered = 0;
+  let ready = false, lastSent = 0;
+  const pending = [], incoming = new Map();
+  let packetsSent = 0, packetsReceived = 0, repeatedFrames = 0, highestSent = 0;
+  let lastPacketAt = 0, lastAckAt = 0;
+  const transmit = (ackOnly = false) => {
+    if (!match) return;
+    const count = ackOnly ? 0 : pending.length;
+    const packet = new DataView(new ArrayBuffer(16 + count));
+    packet.setUint32(0, marker, true);
+    packet.setInt32(4, match, true);
+    packet.setInt32(8, receivedThrough, true);
+    packet.setInt32(12, count ? acknowledged + 1 : 0, true);
+    for (let i = 0; i < count; ++i) packet.setUint8(16 + i, pending[i]);
+    repeatedFrames += Math.max(0, Math.min(highestSent, acknowledged + count) - acknowledged);
+    highestSent = Math.max(highestSent, acknowledged + count);
+    ++packetsSent;
+    if (!ackOnly) lastSent = performance.now();
+    send(packet.buffer);
+  };
+  const flush = () => {
+    while (ready && delivered < receivedThrough) {
+      const frame = ++delivered, [input, at, path] = incoming.get(frame);
+      incoming.delete(frame);
+      deliver(match, frame, input, at, path);
+    }
+  };
+  // This continues even when prediction has reached its limit and no new game
+  // frames are produced, including when the last input or its ACK was lost.
+  const timer = setInterval(() => {
+    if (pending.length && performance.now() - lastSent >= 50) transmit();
+  }, 50);
+  return {
+    close: () => clearInterval(timer),
+    stats(now) {
+      return {
+        inputSentPackets: packetsSent, inputReceivedPackets: packetsReceived, inputRepeatedFrames: repeatedFrames,
+        inputPending: pending.length, inputIncoming: incoming.size, inputAcknowledged: acknowledged,
+        inputReceivedThrough: receivedThrough, inputDelivered: delivered, inputLocalNext: localNext,
+        inputPacketAgeMs: lastPacketAt ? Math.round(now - lastPacketAt) : -1,
+        inputAckAgeMs: lastAckAt ? Math.round(now - lastAckAt) : -1,
+      };
+    },
+    start(id, remoteReady) {
+      match = id;
+      localNext = 1;
+      acknowledged = receivedThrough = delivered = 0;
+      ready = remoteReady;
+      pending.length = 0;
+      incoming.clear();
+      packetsSent = packetsReceived = repeatedFrames = highestSent = lastPacketAt = lastAckAt = 0;
+    },
+    ready(id) {
+      if (id !== match) return;
+      ready = true;
+      flush();
+    },
+    repair(id, first, masks, path) {
+      if (id !== match || first + masks.length - 1 > delivered + limit) return;
+      const at = performance.now();
+      for (let index = 0; index < masks.length; index++) {
+        const frame = first + index;
+        if (frame > delivered && !incoming.has(frame)) incoming.set(frame, [masks[index], at, path]);
+      }
+      while (incoming.has(receivedThrough + 1)) ++receivedThrough;
+      flush();
+      transmit(true);
+    },
+    discard(id) {
+      if (id !== match) return;
+      pending.length = 0;
+      incoming.clear();
+      ready = false;
+    },
+    send(id, frame, input) {
+      if (id !== match || frame !== localNext || pending.length === limit) {
+        disconnect(pending.length === limit ? 'input_backlog' : 'input_sequence');
+        return;
+      }
+      pending.push(input);
+      ++localNext;
+      transmit();
+    },
+    receive(data, path) {
+      const count = data.byteLength - 16;
+      if (count < 0 || count > limit) return disconnect('input_packet_size');
+      const packet = new DataView(data);
+      if (packet.getUint32(0, true) !== marker) return disconnect('input_packet_marker');
+      if (packet.getInt32(4, true) !== match || !match) return;
+      ++packetsReceived;
+      lastPacketAt = performance.now();
+      const ack = packet.getInt32(8, true), first = packet.getInt32(12, true);
+      if (ack < 0 || ack >= localNext || (count ? first < 1 || first + count - 1 > delivered + limit : first !== 0)) {
+        disconnect('input_ack_range');
+        return;
+      }
+      if (ack > acknowledged) {
+        pending.splice(0, ack - acknowledged);
+        acknowledged = ack;
+        lastAckAt = performance.now();
+      }
+      for (let i = 0; i < count; ++i) {
+        const frame = first + i;
+        if (frame > delivered) {
+          const arrival = incoming.get(frame);
+          const input = packet.getUint8(16 + i);
+          if (arrival) arrival[0] = input;
+          else incoming.set(frame, [input, lastPacketAt, path]);
+        }
+      }
+      while (incoming.has(receivedThrough + 1)) ++receivedThrough;
+      flush();
+      if (count) transmit(true);
+    },
+  };
+}
+
+function createNetplayRouteSelection({round, paths, offer, inputProtocol, diagnostics = false}, {sendControl, sendSocket, socketReady, receive, activate, disconnect, transportStats, reportFailure}) {
+  const candidates = new Map();
+  let selected, active, backup;
+  const send = (type, path, fields) => sendControl({type, round, path, ...fields});
+  const sendData = (candidate, data) => {
+    if (candidate.port) candidate.port.postMessage({type: 'data', data}, [data]);
+    else sendSocket(data);
+  };
+  const stopProbe = candidate => {
+    clearInterval(candidate.interval);
+    clearTimeout(candidate.deadline);
+  };
+  const dispose = (candidate, reason = 'selection_closed') => {
+    stopProbe(candidate);
+    candidates.delete(candidate.id);
+    if (candidate.port && diagnostics) {
+      candidate.port.postMessage({type: 'finish-diagnostics', reason});
+      setTimeout(() => candidate.port.close(), 500);
+    } else closeNetplayPort(candidate.port);
+  };
+  const isOpen = candidate => candidate?.id === 'websocket' ? socketReady() : candidate?.open;
+  const receiveProbe = (candidate, data) => {
+    if (!(data instanceof ArrayBuffer) || data.byteLength !== 10) return false;
+    if (!candidate || active) return true;
+    const packet = new DataView(data);
+    const kind = packet.getUint8(0), sequence = packet.getUint8(1);
+    if (packet.getFloat64(2, true) !== round) return true;
+    if (kind === 128) {
+      packet.setUint8(0, 129);
+      sendData(candidate, data);
+    } else if (kind === 129 && candidate.sentAt?.[sequence] !== undefined && candidate.rtts[sequence] === null) {
+      const now = performance.now();
+      if (now > candidate.probeUntil) return true;
+      candidate.rtts[sequence] = Math.round(now - candidate.sentAt[sequence]);
+      if (candidate.lastReply !== undefined) candidate.longestGap = Math.max(candidate.longestGap, now - candidate.lastReply);
+      candidate.lastReply = now;
+    }
+    return true;
+  };
+
+  for (const {id, iceServers, relayOnly} of paths) {
+    const candidate = {id, open: id === 'websocket', early: []};
+    candidates.set(id, candidate);
+    if (id === 'websocket') {
+      send('ready', id);
+      continue;
+    }
+    const {port1, port2} = new MessageChannel();
+    candidate.port = port1;
+    port1.onmessage = ({data}) => {
+      // A discarded candidate can finish getStats after the selected route starts playing.
+      if (diagnostics && data.type === 'ice-stats') {
+        send('ice-stats', id, {snapshot: {...data.snapshot, negotiationStartedAt: round}});
+        return;
+      }
+      if (candidates.get(id) !== candidate) return;
+      if (data.type === 'open') {
+        candidate.open = true;
+        send('ready', id);
+      } else if (data.type === 'signal') {
+        send('signal', id, {value: data.value});
+      } else if (data.type === 'data') {
+        if (receiveProbe(candidate, data.data)) return;
+        if (active === candidate || backup === candidate) receive(data.data, candidate.id);
+        else if (selected === candidate && candidate.early.length < 256) candidate.early.push(data.data);
+      } else if (data.type === 'closed') {
+        if (active === candidate) reportFailure(data.reason || 'peer_closed');
+        const backupClosed = backup === candidate;
+        if (backupClosed) backup = undefined;
+        send('failed', id, {reason: data.reason, connectionId: data.connectionId});
+        dispose(candidate);
+        if (!socketReady() && (active === candidate || backupClosed)) disconnect();
+      } else if (data.type === 'ice-pair' && data.final && (active === candidate || backup === candidate)) {
+        send('ice-pair', id, {value: data.value});
+      } else if (data.type === 'transport-stats' && (active === candidate || backup === candidate)) {
+        transportStats(data.value);
+      }
+    };
+    postMessage({type: 'netplay-rtc', path: id, port: port2, iceServers, offer, diagnostics, relayOnly, inputProtocol, compareRelay: false}, [port2]);
+  }
+
+  return {
+    round,
+    hasBackup: () => Boolean(backup),
+    sendFinish(data) {
+      const port = active?.port ?? backup?.port;
+      port?.postMessage({type: 'data', data}, [data]);
+    },
+    requestBackupStats: () => backup?.port.postMessage({type: 'transport-stats'}),
+    close(reason = 'selection_closed') {
+      for (const candidate of candidates.values()) dispose(candidate, reason);
+    },
+    receiveSocket(data) {
+      return receiveProbe(candidates.get('websocket'), data);
+    },
+    receive(message) {
+      const {type, path} = message;
+      if (message.round !== round || active) return;
+      const candidate = candidates.get(path);
+      if (type === 'signal') {
+        candidate?.port?.postMessage({type: 'signal', value: message.value});
+      } else if (type === 'probe' && isOpen(candidate) && !candidate.rtts) {
+        const {samples, intervalMs, durationMs} = message;
+        if (!Number.isSafeInteger(samples) || samples < 1 || samples > 32 ||
+            !Number.isSafeInteger(intervalMs) || intervalMs < 1 ||
+            !Number.isSafeInteger(durationMs) || durationMs < samples * intervalMs || durationMs > 5_000) return;
+        candidate.sentAt = [];
+        candidate.probeUntil = performance.now() + durationMs;
+        candidate.rtts = Array(samples).fill(null);
+        candidate.longestGap = 0;
+        const sendSample = () => {
+          const index = candidate.sentAt.length;
+          const packet = new DataView(new ArrayBuffer(10));
+          packet.setUint8(0, 128);
+          packet.setUint8(1, index);
+          packet.setFloat64(2, round, true);
+          candidate.sentAt.push(performance.now());
+          sendData(candidate, packet.buffer);
+          if (candidate.sentAt.length === samples) clearInterval(candidate.interval);
+        };
+        candidate.interval = setInterval(sendSample, intervalMs);
+        candidate.deadline = setTimeout(() => {
+          stopProbe(candidate);
+          candidate.sentAt = undefined;
+          send('measurement', path, {rtts: candidate.rtts, longestGapMs: Math.round(candidate.longestGap)});
+        }, durationMs);
+        sendSample();
+      } else if (type === 'select') {
+        if (selected) selected.early.length = 0;
+        selected = candidate;
+        send(isOpen(candidate) ? 'accept' : 'failed', path);
+      } else if (type === 'commit' && selected === candidate && candidate) {
+        if (!isOpen(candidate)) {
+          send('failed', path);
+          if (!socketReady()) disconnect();
+          return;
+        }
+        active = candidate;
+        const mirror = message.backup === 'turn';
+        const backupCandidate = mirror ? candidates.get('turn') : undefined;
+        if (isOpen(backupCandidate)) backup = backupCandidate;
+        for (const other of candidates.values()) {
+          if (other === active || other === backup) stopProbe(other);
+          else dispose(other, 'route_not_selected');
+        }
+        const sendMirroredInput = mirror ? data => {
+          sendSocket(data);
+          backup?.port.postMessage({type: 'input', data}, [data]);
+        } : undefined;
+        activate(active.port, round, inputProtocol, sendMirroredInput);
+        for (const packet of active.early) receive(packet);
+        active.early.length = 0;
+        active.port?.postMessage({type: 'ice-pair'});
+        backup?.port.postMessage({type: 'ice-pair'});
+      }
+    },
+  };
+}
+
+function createNetplayDiagnostics(send, snapshot, requestStats) {
+  let match = 0, startedAt = 0, lastTick = 0, lastPoll = 0, lastSample = 0, lastRequest = 0;
+  let timer, wait, frame = {}, sequence = 0, droppedEvents = 0;
+  let waitCount = 0, waitTotalMs = 0, waitMaxMs = 0, workerGapMs = 0, gameTickGapMs = 0, hostGapMs = 0;
+  let runtime = {visible: 1, focused: 1}, hostAt = 0;
+  const queued = [];
+  const timestamp = now => Math.round(performance.timeOrigin + now);
+  const flush = () => {
+    while (queued.length && send(queued[0])) queued.shift();
+  };
+  const emit = (kind, details = {}) => {
+    if (!match) return;
+    const now = performance.now();
+    const report = {
+      v: 1, kind, sequence: ++sequence, atMs: timestamp(now), match, matchStartedAtMs: timestamp(startedAt),
+      ...frame, ...runtime, waitCount, waitTotalMs: Math.round(waitTotalMs), waitMaxMs: Math.round(waitMaxMs),
+      workerGapMs, gameTickGapMs, hostGapMs, gameTickAgeMs: Math.round(now - lastTick),
+      hostAgeMs: hostAt ? Math.round(now - hostAt) : -1, ...snapshot(now), ...details,
+    };
+    if (queued.length === 32) { queued.shift(); ++droppedEvents; }
+    queued.push({...report, droppedEvents});
+    flush();
+  };
+  const reportWait = now => {
+    if (!wait || wait.reported || now - wait.at < 100) return;
+    wait.reported = true;
+    emit('wait_start', {waitId: wait.id, waitStartedAtMs: timestamp(wait.at),
+      durationMs: Math.round(now - wait.at), waitFrame: wait.frame});
+  };
+  const finishWait = (now, reason) => {
+    if (!wait) return;
+    const duration = now - wait.at;
+    waitTotalMs += duration;
+    waitMaxMs = Math.max(waitMaxMs, duration);
+    reportWait(now);
+    if (wait.reported) emit('wait_end', {reason, waitId: wait.id, waitStartedAtMs: timestamp(wait.at),
+      durationMs: Math.round(duration), waitFrame: wait.frame});
+    wait = undefined;
+  };
+  const end = reason => {
+    if (!match) return;
+    finishWait(performance.now(), reason);
+    emit('end', {reason});
+    clearInterval(timer);
+    timer = undefined;
+    match = 0;
+  };
+  return {
+    flush,
+    end,
+    reset() {
+      end('session_close');
+      queued.length = 0;
+      droppedEvents = 0;
+    },
+    failure(reason) { emit('input_failure', {reason}); },
+    runtime(data) {
+      const previous = runtime;
+      runtime = {visible: Number(data.visible !== false), focused: Number(data.focused !== false)};
+      hostAt = performance.now();
+      hostGapMs = Math.max(hostGapMs, data.gapMs ?? 0);
+      if (previous.visible !== runtime.visible || previous.focused !== runtime.focused) emit('lifecycle');
+      if (data.gapMs >= 250) emit('runtime_gap', {reason: 'host', durationMs: data.gapMs});
+    },
+    progress(id, simulated, confirmed, received, waiting, presentationQueue, peerReady, replayFrame) {
+      const now = performance.now();
+      const starting = id !== match;
+      if (id !== match) {
+        end('match_changed');
+        match = id;
+        startedAt = lastTick = lastPoll = lastSample = lastRequest = now;
+        waitCount = waitTotalMs = waitMaxMs = workerGapMs = gameTickGapMs = hostGapMs = 0;
+        timer = setInterval(() => {
+          const current = performance.now(), gap = Math.max(0, Math.round(current - lastPoll - 250));
+          lastPoll = current;
+          workerGapMs = Math.max(workerGapMs, gap);
+          if (gap >= 250) emit('runtime_gap', {reason: 'worker', durationMs: gap});
+          reportWait(current);
+          if (current - lastRequest >= 1000) { lastRequest = current; requestStats(); }
+          if (current - lastSample >= 5000) {
+            lastSample = current;
+            emit('sample', wait ? {waitId: wait.id, durationMs: Math.round(current - wait.at)} : {});
+          }
+          flush();
+        }, 250);
+      }
+      const tickGap = Math.max(0, Math.round(now - lastTick));
+      gameTickGapMs = Math.max(gameTickGapMs, tickGap);
+      lastTick = now;
+      frame = {frame: simulated, confirmedFrame: confirmed, receivedFrame: received,
+        waiting: Number(waiting), presentationQueue, peerReady: Number(peerReady), replayFrame};
+      if (starting) emit('start');
+      if (tickGap >= 250) emit('runtime_gap', {reason: 'game_tick', durationMs: tickGap});
+      if (waiting) {
+        wait ??= {id: ++waitCount, at: now, frame: simulated, reported: false};
+        reportWait(now);
+      } else finishWait(now, 'input_resumed');
+    },
+  };
+}
+
+function createNetplayRecordingOutbox(endpoint) {
+  if (!endpoint || !self.indexedDB || !navigator.locks) return;
+  const writers = new Set();
+  const range = id => IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER]);
+  const result = request => new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const committed = transaction => new Promise((resolve, reject) => {
+    transaction.oncomplete = resolve;
+    transaction.onabort = () => reject(transaction.error);
+  });
+  let database, uploading, controller, nextUpload = 0;
+  const open = () => {
+    if (!database) {
+      const request = indexedDB.open('easyrpg-netplay-recording', 1);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore('outbox', {keyPath: 'id'});
+        request.result.createObjectStore('segments', {keyPath: ['id', 'seq']});
+      };
+      database = result(request).catch(error => {
+        database = undefined;
+        throw error;
+      });
+    }
+    return database;
+  };
+
+  const save = record => {
+    if (record.saving) return record.saving;
+    if (!record.events.length && record.grant === record.savedGrant && !record.ended) return;
+    const events = record.events.slice();
+    const closed = record.ended;
+    const grant = record.grant;
+    record.saving = (async () => {
+      await record.lock;
+      const db = await open();
+      const tx = db.transaction(['outbox', 'segments'], 'readwrite');
+      const done = committed(tx);
+      tx.objectStore('outbox').put({
+        id: record.id, endpoint, grant, closed,
+        elapsed: Math.round(performance.now() - record.at), dropped: record.dropped,
+      });
+      if (events.length) tx.objectStore('segments').put({id: record.id, seq: record.seq, events});
+      await done;
+      record.events.splice(0, events.length);
+      if (events.length) ++record.seq;
+      record.savedGrant = grant;
+      if (closed && !record.events.length && grant === record.grant) {
+        if (writers.delete(record)) record.release();
+        nextUpload = 0;
+      }
+    })().catch(error => console.warn('netplay recording local save', error)).finally(() => { record.saving = undefined; });
+    return record.saving;
+  };
+
+  const upload = async (db, record) => {
+    const segments = await result(db.transaction('segments').objectStore('segments').getAll(range(record.id)));
+    const events = segments.flatMap(segment => segment.events);
+    if (!record.closed) events.push(['end', 'interrupted', record.elapsed, record.dropped]);
+    const encoder = new TextEncoder();
+    let seq = 0, index = 0;
+    while (index < events.length) {
+      if (writers.size) return;
+      const batch = [];
+      let size = 0;
+      while (index < events.length) {
+        const text = JSON.stringify(events[index]);
+        const bytes = encoder.encode(text).byteLength + 1;
+        if (batch.length && size + bytes > 240_000) break;
+        batch.push(text);
+        size += bytes;
+        ++index;
+      }
+      if (seq >= (record.uploaded ?? 0)) {
+        controller = new AbortController();
+        const timeout = setTimeout(() => controller?.abort(), 15_000);
+        try {
+          const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-Netplay-Recording-Grant': record.grant},
+            body: `{"seq":${seq},"events":[${batch.join(',')}]}`,
+            signal: controller.signal,
+          });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        } finally {
+          clearTimeout(timeout);
+          controller = undefined;
+        }
+        record.uploaded = seq + 1;
+        const tx = db.transaction('outbox', 'readwrite');
+        const done = committed(tx);
+        tx.objectStore('outbox').put(record);
+        await done;
+      }
+      ++seq;
+    }
+    const tx = db.transaction(['outbox', 'segments'], 'readwrite');
+    const done = committed(tx);
+    tx.objectStore('outbox').delete(record.id);
+    tx.objectStore('segments').delete(range(record.id));
+    await done;
+  };
+
+  const tick = () => {
+    for (const record of writers) {
+      if (!record.ended && !record.grant) record.requestGrant();
+      save(record);
+    }
+    if (writers.size || uploading || !navigator.onLine || performance.now() < nextUpload) return;
+    nextUpload = performance.now() + 5000;
+    uploading = (async () => {
+      const db = await open();
+      const records = await result(db.transaction('outbox').objectStore('outbox').getAll());
+      for (const record of records) {
+        if (writers.size) return;
+        if (record.endpoint !== endpoint || !record.grant) continue;
+        await navigator.locks.request('netplay-recording:' + record.id, {ifAvailable: true}, async lock => {
+          if (!lock || writers.size) return;
+          // The outbox entry may have changed while another tab held the lock.
+          const latest = await result(db.transaction('outbox').objectStore('outbox').get(record.id));
+          if (latest) await upload(db, latest);
+        });
+      }
+    })().catch(() => {}).finally(() => { uploading = undefined; });
+  };
+  setInterval(tick, 1000);
+  return {
+    start(record) {
+      record.id = crypto.randomUUID();
+      record.seq = 0;
+      const hold = new Promise(resolve => { record.release = resolve; });
+      record.lock = new Promise((resolve, reject) => {
+        navigator.locks.request('netplay-recording:' + record.id, async () => {
+          resolve();
+          await hold;
+        }).catch(reject);
+      });
+      writers.add(record);
+      controller?.abort();
+      tick();
+    },
+    save,
+    async flush() {
+      for (const record of writers) {
+        await record.saving;
+        if (writers.has(record)) await save(record);
+      }
+    },
+  };
+}
+
+let netplayRecordingOutbox;
+
+function createAvatarReader(paths, origin) {
+  const avatars = new Map();
+  return (path, pointer, size) => {
+    if (!paths.has(path)) return 0;
+    if (!avatars.has(path)) {
+      const source = new URL(path, origin);
+      if (source.origin !== new URL(origin).origin) return 0;
+      avatars.set(path, null);
+      fetch(source).then(response => response.blob()).then(createImageBitmap).then(image => {
+        const canvas = new OffscreenCanvas(size, size);
+        const ctx = canvas.getContext('2d');
+        const crop = Math.min(image.width, image.height);
+        ctx.drawImage(image, (image.width - crop) / 2, (image.height - crop) / 2, crop, crop, 0, 0, size, size);
+        image.close();
+        avatars.set(path, ctx.getImageData(0, 0, size, size).data);
+      }).catch(() => {});
+    }
+    const bytes = avatars.get(path);
+    if (!bytes) return 0;
+    engine.HEAPU8.set(bytes, pointer);
+    return 1;
+  };
+}
+
+function createNetplay(endpoint, rtcSupported, runtimeBase) {
+  if (!endpoint) return;
+  const service = new URL(endpoint);
+  if (!service.pathname.endsWith('/')) service.pathname += '/';
+  const base = rtcSupported ? new URL('rtc/', service) : service;
+  if (base.protocol === 'https:') base.protocol = 'wss:';
+  else if (base.protocol === 'http:') base.protocol = 'ws:';
+  else if (base.protocol !== 'wss:' && base.protocol !== 'ws:') return;
+  const directory = new URL('rooms', base);
+  const guest = crypto.getRandomValues(new Uint16Array(1))[0].toString(16).padStart(4, '0');
+  directory.searchParams.set('guest', guest);
+  const directoryHttp = new URL(directory);
+  directoryHttp.protocol = base.protocol === 'wss:' ? 'https:' : 'http:';
+  let socket, state = 0, joinResult = 0, routeEnded = false;
+  let rtcPort, rtcRound, rtcSelected = false, routeSelection, inputTransport, peerMatch, pendingReady;
+  const directoryTimeout = 5000;
+  let subscription, directoryDeadline = 0, nextProbe = 0, retry = 0;
+  let fallback = false, nextPoll = 0, poll;
+  let rooms, identity, roomSettings, online = -1;
+  let probe = 0, probeSent = 0, latency = -1;
+  let resumeToken, resumeTimer, controlTimer, resumeDeadline = 0;
+  let inputMatch, lastInputAt = 0, inputs = 0, peakInputGap = 0;
+  let sentMatch = 0, sentFrame = -1;
+  const avatarPaths = new Set();
+  const inbox = [], frames = [];
+  const finishMarker = 0x314e4946;
+  let finishCapable = false, finishOptIn = false, finish, finishTimer;
+  let repairPlainInputs;
+  let diagnosticsAccepted = false, rtcStats = {}, rtcStatsAt = 0;
+  const client = new URL(runtimeBase).pathname.split('/').filter(Boolean).at(-1) || 'unknown';
+  let recordingEnabled = false, recording;
+  const recordingsAwaitingGrant = new Map();
+  const recordEvent = event => {
+    if (!recording || recording.ended) return;
+    // Bound the unsaved tail when the device cannot commit a checkpoint.
+    if (recording.events.length < 4096) recording.events.push(event);
+    else recording.dropped++;
+  };
+  const finishRecord = reason => {
+    if (recording?.started && !recording.ended) {
+      recording.events.push(['end', reason, Math.round(performance.now() - recording.at), recording.dropped]);
+      recording.ended = true;
+      netplayRecordingOutbox.save(recording);
+    }
+  };
+  const sendFinish = (packet, peer = false) => {
+    const text = JSON.stringify(packet);
+    if (socket?.readyState === WebSocket.OPEN) socket.send('room:finish:' + text);
+    if (peer && (rtcSelected || routeSelection?.hasBackup())) {
+      const payload = new TextEncoder().encode(text);
+      const data = new Uint8Array(4 + payload.length);
+      new DataView(data.buffer).setUint32(0, finishMarker, true);
+      data.set(payload, 4);
+      if (routeSelection) routeSelection.sendFinish(data.buffer);
+      else rtcPort?.postMessage({type: 'data', data: data.buffer}, [data.buffer]);
+    }
+  };
+  const applyFinishDecision = (status, reason) => {
+    if (!finish || finish.status) return;
+    finish.status = status;
+    clearTimeout(finishTimer);
+    if (status < 0) {
+      inputTransport?.discard(finish.match);
+      finish.incoming.clear();
+      diagnostics.end(reason);
+      finishRecord(reason);
+    }
+  };
+  const expireFinish = () => {
+    if (!finish || finish.status || finish.mode === 'legacy') return;
+    sendFinish({type: 'abort', match: finish.match});
+    applyFinishDecision(-1, 'finish_timeout');
+  };
+  const announceFinish = () => {
+    if (!finishCapable || !finish) return;
+    sendFinish({type: 'start', match: finish.match, enabled: finish.enabled});
+    if (finish.status < 0) sendFinish({type: 'abort', match: finish.match});
+    else if (finish.terminal && !finish.status && finish.mode !== 'legacy') sendFinish(finish.terminal, true);
+  };
+  const retryFinish = () => {
+    if (!finish?.terminal || finish.status || finish.mode === 'legacy') return;
+    const remaining = finish.deadline - performance.now();
+    if (remaining <= 0) return expireFinish();
+    if (finish.mode === 'pending') sendFinish({type: 'start', match: finish.match, enabled: finish.enabled});
+    sendFinish(finish.terminal, true);
+    finishTimer = setTimeout(retryFinish, Math.min(1000, remaining));
+  };
+  const receiveFinish = (text, path, server) => {
+    let packet;
+    if (!finish || text.length > 1024) return;
+    try { packet = JSON.parse(text); } catch { return; }
+    if (packet?.match !== finish.match) return;
+    if (server && packet.type === 'ready') {
+      finish.mode = packet.enabled ? 'sync' : 'legacy';
+      if (finish.mode === 'legacy') clearTimeout(finishTimer);
+      return;
+    }
+    if (server && packet.type === 'decision') {
+      if (packet.status === -1) applyFinishDecision(-1, packet.reason);
+      else if (packet.status === 1 && finish.terminal && ['frame', 'first', 'second'].every(key => finish.terminal[key] === packet[key])) {
+        applyFinishDecision(1);
+      }
+      return;
+    }
+    if (packet.type !== 'terminal' || !finish.enabled || finish.mode === 'legacy' || finish.status || finish.terminal ||
+        !Number.isSafeInteger(packet.frame) || packet.frame < 1 || packet.frame > 0x7fffffff ||
+        !Array.isArray(packet.inputs) || packet.inputs.length > Math.min(192, packet.frame) ||
+        !packet.inputs.every(mask => Number.isInteger(mask) && mask >= 0 && mask <= 255)) return;
+    const first = packet.frame - packet.inputs.length + 1;
+    if (inputTransport) inputTransport.repair(finish.match, first, packet.inputs, path);
+    else repairPlainInputs?.(finish.match, first, packet.inputs, path);
+  };
+  const transportStats = value => { rtcStats = value; rtcStatsAt = performance.now(); };
+  const diagnostics = createNetplayDiagnostics(
+    report => {
+      if (recording?.match === report.match) recordEvent(['diagnostic', report]);
+      if (!diagnosticsAccepted || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 16_384) return false;
+      socket.send('room:diagnostic:' + JSON.stringify({...report, client}));
+      return true;
+    },
+    now => ({
+      peerRttMs: latency, socketState: socket?.readyState ?? 3, socketBufferedBytes: socket?.bufferedAmount ?? 0,
+      queuedFrames: frames.length, deliveredInputs: inputs, paused: Number(Boolean(engine?.paused)),
+      ...inputTransport?.stats(now), ...rtcStats, rtcStatsAgeMs: rtcStatsAt ? Math.round(now - rtcStatsAt) : -1,
+    }),
+    () => {
+      rtcPort?.postMessage({type: 'transport-stats'});
+      routeSelection?.requestBackupStats();
+    },
+  );
+  const isIdentity = person => typeof person?.name === 'string' && typeof person.avatar === 'string';
+  const updateDirectory = (list, local, count) => {
+    if (!Array.isArray(list) || !list.every(room => Number.isSafeInteger(room?.id) &&
+        Array.isArray(room.players) && room.players.every(isIdentity) &&
+        (room.locked === undefined || typeof room.locked === 'boolean'))) return;
+    avatarPaths.clear();
+    for (const {players} of list) for (const {avatar} of players) avatarPaths.add(avatar);
+    if (local) avatarPaths.add(local.avatar);
+    rooms = JSON.stringify(list);
+    if (local) identity = JSON.stringify(local);
+    online = Number.isInteger(count) && count >= 0 && count <= 0x7fffffff ? count : -1;
+    return true;
+  };
+  const endDirectory = connection => {
+    if (subscription !== connection) return;
+    subscription = undefined;
+    if (!fallback) {
+      rooms = '';
+      online = -1;
+    }
+    fallback = true;
+    retry = performance.now() + 2000;
+    connection.close();
+  };
+  const subscribe = () => {
+    const connection = subscription = new WebSocket(directory);
+    directoryDeadline = performance.now() + directoryTimeout;
+    nextProbe = 0;
+    connection.onerror = connection.onclose = () => endDirectory(connection);
+    connection.onmessage = ({data}) => {
+      if (subscription !== connection || typeof data !== 'string') return;
+      if (data === 'directory:pong') {
+        if (nextProbe) {
+          directoryDeadline = 0;
+          nextProbe = performance.now() + directoryTimeout;
+        }
+        return;
+      }
+      let snapshot;
+      try { snapshot = JSON.parse(data); } catch { return; }
+      if (!isIdentity(snapshot?.identity) || !updateDirectory(snapshot.rooms, snapshot.identity, snapshot.online)) return;
+      fallback = false;
+      directoryDeadline = 0;
+      nextProbe = performance.now() + directoryTimeout;
+      poll?.abort();
+    };
+  };
+  const stopDirectory = () => {
+    const previous = subscription;
+    subscription = undefined;
+    poll?.abort();
+    poll = undefined;
+    fallback = false;
+    retry = 0;
+    nextPoll = 0;
+    rooms = identity = undefined;
+    online = -1;
+    previous?.close();
+  };
+  const refreshDirectory = () => {
+    stopDirectory();
+    rooms = '';
+    fallback = true;
+  };
+  const clear = () => {
+    inbox.length = 0;
+    frames.length = 0;
+    latency = -1;
+    inputMatch = undefined;
+    lastInputAt = inputs = peakInputGap = 0;
+    sentMatch = 0;
+    sentFrame = -1;
+    peerMatch = undefined;
+    pendingReady = undefined;
+  };
+  const closeRtc = (reason = 'connection_replaced') => {
+    inputTransport?.close();
+    inputTransport = undefined;
+    if (routeSelection) routeSelection.close(reason);
+    else closeNetplayPort(rtcPort);
+    routeSelection = undefined;
+    rtcPort = undefined;
+    rtcRound = undefined;
+    rtcSelected = false;
+    rtcStats = {};
+    rtcStatsAt = 0;
+  };
+  const close = (reason = 'local_leave') => {
+    // Send on the existing ordered control socket before closing RTC or the socket.
+    // This is diagnostic evidence, not an acknowledgement or a new leave handshake.
+    if (diagnosticsAccepted && socket?.readyState === WebSocket.OPEN)
+      socket.send(`room:leaving:${reason}:${routeSelection?.round ?? rtcRound ?? 0}`);
+    finishRecord('closed');
+    recording = undefined;
+    recordingsAwaitingGrant.clear();
+    recordingEnabled = false;
+    clearTimeout(finishTimer);
+    finishCapable = finishOptIn = false;
+    finish = undefined;
+    diagnostics.reset();
+    diagnosticsAccepted = false;
+    clearTimeout(resumeTimer);
+    clearTimeout(controlTimer);
+    resumeToken = undefined;
+    resumeDeadline = 0;
+    const old = socket;
+    socket = undefined;
+    clear();
+    state = joinResult = 0;
+    routeEnded = false;
+    roomSettings = '';
+    closeRtc(reason);
+    old?.close(1000);
+  };
+  const send = (...values) => {
+    if (state < 3) return;
+    const direct = rtcSelected && (values.length > 1 || resumeToken);
+    if (values.length === 3) {
+      [sentMatch, sentFrame] = values;
+      if (sentFrame === -1) {
+        clearTimeout(finishTimer);
+        finish = finishCapable ? {
+          match: sentMatch, enabled: finishOptIn, mode: finishOptIn ? 'pending' : 'legacy',
+          status: 0, history: new Map(), incoming: new Map(), received: 0,
+          waitAt: 0, waitFrame: -1,
+        } : undefined;
+        announceFinish();
+      } else if (finish?.enabled && finish.mode !== 'legacy') {
+        finish.history.set(sentFrame, values[2]);
+        finish.history.delete(sentFrame - 256);
+      }
+      if (recordingEnabled && sentFrame === -1) {
+        finishRecord('next_match');
+        recording = {match: sentMatch, at: performance.now(), events: [], dropped: 0};
+      }
+      if (recording?.match === sentMatch && sentFrame >= 0) recordEvent(['local', sentFrame, values[2]]);
+      if (inputTransport) {
+        if (sentFrame >= 0) {
+          inputTransport.send(...values);
+          return;
+        }
+        inputTransport.start(sentMatch, peerMatch === sentMatch);
+      }
+    }
+    const bytes = new DataView(new ArrayBuffer(values.length * 4));
+    values.forEach((value, index) => bytes.setInt32(index * 4, value, true));
+    if (direct) {
+      rtcPort?.postMessage({type: 'data', data: bytes.buffer}, [bytes.buffer]);
+    } else if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(bytes.buffer);
+    } else if (values.length === 3 && sentFrame === -1 && routeSelection?.hasBackup()) {
+      pendingReady = bytes.buffer;
+    }
+  };
+  return {
+    close,
+    send,
+    progress(match, frame, confirmed, received, waiting, pending, ready, replay) {
+      if (routeEnded) return true;
+      diagnostics.progress(match, frame, confirmed, received, waiting, pending, ready, replay);
+      if (finish?.match !== match) return false;
+      if (finish.status < 0) return true;
+      if (finish.mode !== 'sync' || !waiting) {
+        finish.waitAt = 0;
+      } else {
+        const now = performance.now();
+        if (!finish.waitAt || finish.waitFrame !== received) {
+          finish.waitAt = now;
+          finish.waitFrame = received;
+        } else if (now - finish.waitAt >= 10_000) {
+          expireFinish();
+        }
+      }
+      return finish.status < 0;
+    },
+    setFinishSync: enabled => { finishOptIn = enabled; },
+    finishStatus: () => routeEnded ? -1 : !finish || finish.mode === 'legacy' ? 1 : finish.status,
+    takeRouteEnded() {
+      const ended = routeEnded;
+      routeEnded = false;
+      return ended;
+    },
+    endMatch(reason) {
+      diagnostics.end(reason);
+      if (recording?.terminal && reason === 'match_end') {
+        recordEvent(['cleanup', Math.round(performance.now() - recording.at)]);
+      } else {
+        finishRecord(reason);
+      }
+    },
+    recording: () => recordingEnabled,
+    recordStart(match, seed, map, first, second, rounds, maniacSeed, rng, blind) {
+      if (recording?.match !== match || recording.started) return;
+      recording.events.unshift(['start', {client, seed, map, fighters: [first, second], rounds, maniacSeed, rng, blind}]);
+      recording.started = true;
+      recordingsAwaitingGrant.set(match, recording);
+      let requestedAt = -Infinity;
+      recording.requestGrant = () => {
+        const now = performance.now();
+        if (socket?.readyState !== WebSocket.OPEN || now - requestedAt < 3000) return;
+        requestedAt = now;
+        socket.send('room:record:open:' + match);
+      };
+      netplayRecordingOutbox.start(recording);
+    },
+    recordCheckpoint(frame, digest) {
+      recordEvent(['checkpoint', frame, digest]);
+    },
+    recordTerminal(frame, first, second) {
+      if (finish?.enabled && finish.mode !== 'legacy' && !finish.status && first >= 0 && second >= 0) {
+        const inputs = [];
+        for (let index = frame; index > 0 && inputs.length < 192 && finish.history.has(index); index--) {
+          inputs.push(finish.history.get(index));
+        }
+        finish.terminal = {type: 'terminal', match: finish.match, frame, first, second, inputs: inputs.reverse()};
+        finish.deadline = performance.now() + 16_000;
+        clearTimeout(finishTimer);
+        retryFinish();
+      }
+      if (!recording) return;
+      recording.terminal = true;
+      recordEvent(['terminal', frame, first, second, Math.round(performance.now() - recording.at)]);
+    },
+    recordResult() {
+      if (!recording?.terminal) return;
+      recordEvent(['result', Math.round(performance.now() - recording.at)]);
+      finishRecord('settled');
+    },
+    runtime: diagnostics.runtime,
+    stopDirectory,
+    refreshDirectory,
+    state: () => state,
+    joinResult: () => joinResult,
+    roomSettings() {
+      const snapshot = roomSettings;
+      roomSettings = undefined;
+      return snapshot;
+    },
+    setPassword(enabled, code) {
+      if ((state === 2 || state === 3) && socket?.readyState === WebSocket.OPEN) {
+        socket.send('room:password:' + JSON.stringify({enabled, code}));
+      }
+    },
+    rooms() {
+      const now = performance.now();
+      if (subscription && directoryDeadline && now >= directoryDeadline) endDirectory(subscription);
+      if (subscription?.readyState === WebSocket.OPEN && !directoryDeadline && now >= nextProbe) {
+        directoryDeadline = now + directoryTimeout;
+        subscription.send('directory:ping');
+      }
+      if (!subscription && now >= retry) subscribe();
+      if (fallback && !poll && now >= nextPoll) {
+        const request = poll = new AbortController();
+        const deadline = setTimeout(() => request.abort(), directoryTimeout);
+        nextPoll = now + 1200;
+        fetch(directoryHttp, {credentials: 'same-origin', cache: 'no-store', signal: request.signal}).then(async response => {
+          const list = response.ok ? await response.json() : undefined;
+          if (poll === request && fallback && !updateDirectory(list)) {
+            rooms = '';
+            online = -1;
+          }
+        }).catch(() => {
+          if (poll === request && fallback) {
+            rooms = '';
+            online = -1;
+          }
+        }).finally(() => {
+          clearTimeout(deadline);
+          if (poll === request) poll = undefined;
+        });
+      }
+      const snapshot = rooms;
+      rooms = undefined;
+      return snapshot;
+    },
+    identity() {
+      const snapshot = identity;
+      identity = undefined;
+      return snapshot;
+    },
+    online: () => online,
+    peerLatency(poll, reset) {
+      if (reset) latency = -1;
+      if (poll && state >= 3) {
+        probe = (probe + 1) | 0;
+        probeSent = performance.now();
+        send(0, probe);
+      }
+      return latency;
+    },
+    avatar: createAvatarReader(avatarPaths, directoryHttp),
+    open(room, mode, password = null) {
+      if (room < 1 || room > 999999) return;
+      close('room_replaced');
+      const address = new URL(String(room), base);
+      address.searchParams.set('guest', guest);
+      address.searchParams.set('roomAccess', '1');
+      if (mode) address.searchParams.set('mode', mode);
+      if (rtcSupported) {
+        address.searchParams.set('rtc', '1');
+        address.searchParams.set('rtcProbe', '2');
+      }
+      address.searchParams.set('heartbeat', '1');
+      address.searchParams.set('inputStats', '1');
+      address.searchParams.set('diagnostics', '1');
+      address.searchParams.set('routeIceDiagnostics', '1');
+      if (netplayRecordingOutbox) address.searchParams.set('recording', '2');
+      address.searchParams.set('finishSync', '1');
+      address.searchParams.set('routeSelection', '1');
+      if (rtcSupported) address.searchParams.set('routeInputMirror', '1');
+      address.searchParams.set('inputProtocol', '1');
+      if (rtcSupported) address.searchParams.set('rtcResume', '1');
+      const sendRtc = value => {
+        if (socket?.readyState === WebSocket.OPEN) {
+          socket.send(rtcRound === undefined ? 'rtc:' + value : `rtc:round:${rtcRound}:${value}`);
+        }
+      };
+      state = 1;
+      const ended = (result = 0) => {
+        const inRoom = state >= 2;
+        close('transport_ended');
+        state = -1;
+        joinResult = result;
+        if (inRoom || (result && result !== 4 && result !== 5)) refreshDirectory();
+      };
+      const receiveInput = (match, frame, input, at = performance.now(), path = 'websocket') => {
+        const settled = finish?.match === match && (finish.status < 0 || finish.terminal);
+        if (!settled && frames.length >= 256) {
+          diagnostics.failure('gameplay_queue');
+          return ended();
+        }
+        const now = performance.now();
+        if (inputMatch === match && lastInputAt) peakInputGap = Math.max(peakInputGap, now - lastInputAt);
+        inputMatch = match;
+        lastInputAt = now;
+        inputs++;
+        if (recording?.match === match) recordEvent(['remote', frame, input, Math.round(at - recording.at), path]);
+        if (!settled) frames.push([match, frame, input]);
+      };
+      repairPlainInputs = (match, first, masks, path, at = performance.now()) => {
+        if (finish?.match !== match || finish.status < 0 || first + masks.length - 1 > finish.received + 256) return;
+        for (let i = 0; i < masks.length; i++) {
+          const frame = first + i;
+          if (frame > finish.received && !finish.incoming.has(frame)) finish.incoming.set(frame, [masks[i], at, path]);
+        }
+        while (finish?.match === match && finish.incoming.has(finish.received + 1)) {
+          const frame = ++finish.received;
+          const input = finish.incoming.get(frame);
+          finish.incoming.delete(frame);
+          receiveInput(match, frame, ...input);
+        }
+      };
+      const enableInputTransport = (protocol, sendInput = data => rtcPort?.postMessage({type: 'input', data}, [data])) => {
+        if (protocol !== 1) return;
+        inputTransport = createNetplayInputTransport(
+          sendInput, receiveInput,
+          reason => { diagnostics.failure(reason); ended(); });
+      };
+      const receiveMatchData = (data, path = 'websocket') => {
+        if (finishCapable && data instanceof ArrayBuffer && data.byteLength > 16 && data.byteLength <= 1028 &&
+            new DataView(data).getUint32(0, true) === finishMarker) {
+          receiveFinish(new TextDecoder().decode(new Uint8Array(data, 4)), 'finish_' + path, false);
+        } else if (inputTransport && data instanceof ArrayBuffer && data.byteLength >= 16) {
+          if (!(finish?.status < 0 && new DataView(data).getInt32(4, true) === finish.match)) inputTransport.receive(data, path);
+        } else if (data instanceof ArrayBuffer && data.byteLength === 8) {
+          const packet = new DataView(data), kind = packet.getInt32(0, true), number = packet.getInt32(4, true);
+          if (kind === 0) send(1, number);
+          else if (kind === 1 && number === probe) latency = Math.trunc(performance.now() - probeSent);
+        } else if (data instanceof ArrayBuffer && data.byteLength === 12 && frames.length < 256) {
+          const packet = new DataView(data);
+          const match = packet.getInt32(0, true), frame = packet.getInt32(4, true);
+          if (frame >= 0) {
+            const input = packet.getInt32(8, true);
+            if (finish?.enabled && finish.match === match && finish.mode !== 'legacy' && frame > 0) repairPlainInputs(match, frame, [input], path);
+            else receiveInput(match, frame, input, performance.now(), path);
+          } else {
+            frames.push([match, frame, packet.getInt32(8, true)]);
+            peerMatch = match;
+            inputTransport?.ready(match);
+          }
+        } else if (data instanceof ArrayBuffer && data.byteLength === 4 && inbox.length < 256) {
+          inbox.push(new DataView(data).getInt32(0, true));
+        } else {
+          ended();
+        }
+      };
+      const sendRouteControl = message => {
+        if (socket?.readyState === WebSocket.OPEN) socket.send('route:' + JSON.stringify(message));
+      };
+      const watchControl = connection => {
+        clearTimeout(controlTimer);
+        if (!resumeToken) return;
+        controlTimer = setTimeout(() => {
+          if (socket === connection && resumeToken) reconnect(connection);
+        }, 10_000);
+      };
+      const receiveRoomMessage = ({data, target: connection}) => {
+        if (socket !== connection) return;
+        if (data === 'room:finish:1') {
+          finishCapable = true;
+          return;
+        }
+        if (typeof data === 'string' && data.startsWith('room:finish:')) {
+          receiveFinish(data.slice(12), 'finish_websocket', true);
+          return;
+        }
+        if (data === 'room:record:2') {
+          recordingEnabled = !!netplayRecordingOutbox;
+          return;
+        }
+        if (typeof data === 'string' && data.startsWith('room:record:grant:')) {
+          const [, , , match, grant] = data.split(':');
+          const pending = recordingsAwaitingGrant.get(Number(match));
+          if (pending) {
+            recordingsAwaitingGrant.delete(Number(match));
+            pending.grant = grant;
+            netplayRecordingOutbox.save(pending);
+          }
+          return;
+        }
+        if (typeof data === 'string' && data.startsWith('room:settings:')) {
+          let settings;
+          try { settings = JSON.parse(data.slice(14)); } catch { return; }
+          if (typeof settings?.enabled === 'boolean' && typeof settings.code === 'string' && settings.code.length <= 64) {
+            roomSettings = JSON.stringify({enabled: settings.enabled, code: settings.code});
+          }
+          return;
+        }
+        if (typeof data === 'string' && data.startsWith('room:rejected:')) {
+          const reasons = {full: 1, closed: 2, password_required: 4, password_incorrect: 5};
+          const reason = data.slice(14);
+          ended(Object.hasOwn(reasons, reason) ? reasons[reason] : 0);
+          return;
+        }
+        if (data === 'room:diagnostics:1') {
+          diagnosticsAccepted = true;
+          diagnostics.flush();
+          return;
+        }
+        if (data instanceof ArrayBuffer && data.byteLength === 10) {
+          routeSelection?.receiveSocket(data);
+          return;
+        }
+        if (data === 'room:ping' || data === 'room:ping:stats') {
+          connection.send('room:pong');
+          watchControl(connection);
+          if (data === 'room:ping:stats' && inputs) {
+            connection.send(`room:input:${inputs}:${Math.round(peakInputGap)}:${latency}`);
+          }
+        } else if (typeof data === 'string' && data.startsWith('route:')) {
+          let message;
+          try { message = JSON.parse(data.slice(6)); } catch { return; }
+          if (message?.type === 'rejected') {
+            if (state === 1 && (message.round === undefined || message.round === routeSelection?.round)) {
+              const reasons = {full: 1, closed: 2, transport: 3};
+              ended(Object.hasOwn(reasons, message.reason) ? reasons[message.reason] : 0);
+            }
+          } else if (message?.type === 'start' && (state === 1 || state === 2)) {
+            if (!Number.isSafeInteger(message.round) || !Array.isArray(message.paths) || message.paths.length > 3 ||
+                !message.paths.every(path => ['websocket', 'direct', 'turn'].includes(path?.id))) return;
+            closeRtc();
+            routeSelection = createNetplayRouteSelection(message, {
+              sendControl: sendRouteControl, socketReady: () => socket?.readyState === WebSocket.OPEN,
+              sendSocket: bytes => { if (socket?.readyState === WebSocket.OPEN) socket.send(bytes); },
+              receive: receiveMatchData, transportStats, disconnect: ended,
+              reportFailure: reason => { diagnostics.failure(reason); diagnostics.end(reason); },
+              activate(port, round, protocol, sendMirroredInput) {
+                rtcPort = port; rtcRound = round; rtcSelected = Boolean(port);
+                if (port || sendMirroredInput) enableInputTransport(protocol, sendMirroredInput);
+              },
+            });
+          } else if (message) routeSelection?.receive(message);
+        } else if (typeof data === 'string' && /^room:resume:[A-Za-z0-9_-]{32}$/.test(data)) {
+          resumeToken = data.slice('room:resume:'.length);
+          watchControl(connection);
+        } else if (data === 'room:route-ended') {
+          routeEnded = true;
+          diagnostics.end('route_closed');
+          finishRecord('route_closed');
+          if (finish && !finish.status) applyFinishDecision(-1, 'route_closed');
+          finishCapable = false;
+          finish = undefined;
+          clear();
+          resumeToken = undefined;
+          closeRtc('route_ended');
+        } else if (data === '2' || data === '3' || data === '4') {
+          if (data === '2') {
+            routeEnded = false;
+            diagnostics.end('peer_left');
+            finishRecord('peer_left');
+            if (finish && finish.mode !== 'legacy' && !finish.status) applyFinishDecision(-1, 'peer_left');
+            finishCapable = false;
+            clear();
+            resumeToken = undefined;
+            closeRtc('peer_left');
+          }
+          state = Number(data);
+          resumeDeadline = 0;
+          nextPoll = 0;
+          if (pendingReady) {
+            connection.send(pendingReady);
+            pendingReady = undefined;
+          }
+          if (state >= 3) {
+            watchControl(connection);
+            announceFinish();
+          }
+        } else if (data === 'rtc:webrtc') {
+          rtcSelected = true;
+          rtcPort?.postMessage({type: 'ice-pair'});
+        } else if (data === 'rtc:websocket') {
+          inputTransport?.close();
+          inputTransport = undefined;
+          const port = rtcPort;
+          rtcPort = undefined;
+          rtcRound = undefined;
+          rtcSelected = false;
+          port?.postMessage({type: 'fallback'});
+          if (port) setTimeout(() => port.close(), 500);
+        } else if (typeof data === 'string' && /^rtc:probe:(ping|pong):[01]$/.test(data)) {
+          const [, , kind, sample] = data.split(':');
+          if (kind === 'ping') sendRtc('probe:pong:' + sample);
+          else rtcPort?.postMessage({type: 'socket-probe-pong', sample: Number(sample)});
+        } else if (typeof data === 'string' && data.startsWith('rtc:start:')) {
+          const {port1, port2} = new MessageChannel();
+          const {iceServers, offer, negotiationStartedAt, scoped, relayOnly, compareRelay, inputProtocol} = JSON.parse(data.slice('rtc:start:'.length));
+          const iceDiagnostics = Number.isSafeInteger(negotiationStartedAt);
+          closeRtc();
+          rtcPort = port1;
+          enableInputTransport(inputProtocol);
+          rtcRound = iceDiagnostics && scoped ? negotiationStartedAt : undefined;
+          port1.onmessage = ({data}) => {
+            if (socket !== connection && rtcPort !== port1) return;
+            if (data.type === 'ice-stats') {
+              if (iceDiagnostics && socket?.readyState === WebSocket.OPEN) {
+                socket.send('rtc:ice-stats:' + JSON.stringify({...data.snapshot, negotiationStartedAt}));
+              }
+              if (data.snapshot.phase === 'fallback' || data.snapshot.phase === 'failure') port1.close();
+              return;
+            }
+            if (rtcPort !== port1) return;
+            if (data.type === 'data') receiveMatchData(data.data, 'rtc');
+            else if (data.type === 'transport-stats') transportStats(data.value);
+            else if (data.type === 'signal') sendRtc('signal:' + JSON.stringify(data.value));
+            else if (data.type === 'diagnostic') {
+              sendRtc('diag:' + data.milestone);
+            }
+            else if (data.type === 'ice-pair' && data.final === rtcSelected) {
+              sendRtc(`ice-pair:${data.final ? 'webrtc' : 'pending'}:${data.value}`);
+            }
+            else if (data.type === 'socket-probe') sendRtc('probe:ping:' + data.sample);
+            else if (data.type === 'open') sendRtc('ready');
+            else if (data.type === 'closed') {
+              diagnostics.failure(data.reason || 'peer_closed');
+              diagnostics.end(data.reason || 'peer_closed');
+              rtcPort = undefined;
+              if (data.diagnosticsPending) setTimeout(() => port1.close(), 500);
+              else port1.close();
+              sendRtc('fail');
+              if (rtcSelected && socket?.readyState !== WebSocket.OPEN) ended();
+            }
+          };
+          postMessage({type: 'netplay-rtc', port: port2, iceServers, offer, diagnostics: iceDiagnostics, relayOnly, compareRelay, inputProtocol}, [port2]);
+        } else if (typeof data === 'string' && data.startsWith('rtc:signal:')) {
+          try {
+            rtcPort?.postMessage({type: 'signal', value: JSON.parse(data.slice('rtc:signal:'.length))});
+          } catch {
+            sendRtc('diag:invalid_signal');
+            sendRtc('fail');
+          }
+        } else if (data instanceof ArrayBuffer && data.byteLength === 4 && inbox.length < 256) {
+          inbox.push(new DataView(data).getInt32(0, true));
+        } else if (!rtcSelected) {
+          receiveMatchData(data);
+        }
+      };
+      const reconnect = connection => {
+        if (socket !== connection) return;
+        clearTimeout(controlTimer);
+        if (!resumeToken || !(rtcSelected || routeSelection?.hasBackup())) return ended();
+        diagnostics.failure('control_disconnected');
+        socket = undefined;
+        diagnosticsAccepted = false;
+        connection.close(4000);
+        if (!resumeDeadline) {
+          resumeDeadline = performance.now() + 15_000;
+          connect();
+        } else if (performance.now() < resumeDeadline) {
+          resumeTimer = setTimeout(connect, 1000);
+        } else {
+          ended();
+        }
+      };
+      const connect = () => {
+        const url = new URL(address);
+        if (resumeToken) {
+          url.searchParams.delete('mode');
+          url.searchParams.set('resume', resumeToken);
+        }
+        const connection = socket = new WebSocket(url);
+        connection.binaryType = 'arraybuffer';
+        connection.onopen = () => {
+          if (socket === connection && !resumeToken) connection.send('room:join:' + JSON.stringify({code: password}));
+        };
+        connection.onmessage = receiveRoomMessage;
+        connection.onclose = connection.onerror = () => reconnect(connection);
+        if (resumeDeadline) {
+          // A stalled upgrade may produce neither an error nor a close event.
+          controlTimer = setTimeout(() => reconnect(connection), Math.min(5000, Math.max(0, resumeDeadline - performance.now())));
+        }
+      };
+      connect();
+    },
+    receive: () => inbox.shift(),
+    receiveFrame() {
+      const next = frames[0];
+      // A faster peer can reach the rollback window before this browser's next tick.
+      if (next?.[0] === sentMatch && next[1] > sentFrame + 1) return;
+      return frames.shift();
+    },
+  };
+}
+
+let observe;
+let checkpointWorker, videoExportService;
+
+function createBackgroundPlayer(start) {
+  return new Worker(new URL('player-worker.js', start.runtimeBase));
+}
+
+function createReplayCheckpoints(start) {
+  let worker;
+  const checkpoints = new Map();
+  const close = () => {
+    worker?.terminate();
+    worker = undefined;
+    checkpoints.clear();
+  };
+  return {
+    start(payload) {
+      close();
+      if (typeof Worker !== 'function' || typeof OffscreenCanvas !== 'function') return;
+      try { worker = createBackgroundPlayer(start); }
+      catch { return; }
+      const active = worker;
+      worker.onmessage = ({data}) => {
+        if (worker !== active) return;
+        if (data.type === 'replay-checkpoint') {
+          checkpoints.set(data.frame, data.bytes);
+          if (start.observe) postMessage({type: 'player-event', event: {type: 'replay-checkpoint', frame: data.frame, bytes: data.bytes.length}});
+        } else if (data.type === 'replay-checkpoint-done') {
+          worker.terminate();
+          worker = undefined;
+        } else if (data.type === 'error') {
+          if (start.observe) postMessage({type: 'log', level: 'warn', message: `Replay Worker: ${data.message}`});
+          worker.terminate();
+          worker = undefined;
+        }
+      };
+      worker.onerror = () => { active.terminate(); if (worker === active) worker = undefined; };
+      worker.postMessage({
+        type: 'replay-precompute', payload, game: start.game,
+        arguments: start.arguments, runtimeBase: start.runtimeBase,
+        wasmModule: start.wasmModule, engineName: start.engineName,
+      });
+    },
+    close,
+    find(index, minimum) {
+      let best = -1;
+      for (const frame of checkpoints.keys()) if (frame <= index && frame >= minimum && frame > best) best = frame;
+      if (best >= 0 && start.observe)
+        postMessage({type: 'player-event', event: {type: 'replay-checkpoint-used', target: index, frame: best}});
+      return best;
+    },
+    size: frame => checkpoints.get(frame)?.length ?? 0,
+    copy: (frame, address) => engine.HEAPU8.set(checkpoints.get(frame), address),
+  };
+}
+
+function createVideoExportService(start) {
+  let active, status, filename;
+  const close = () => {
+    active?.terminate();
+    active = undefined;
+  };
+  return {
+    request(name, json) {
+      if (name === 'video.capture') return 0;
+      if (name !== 'video.export') return 0;
+      const {operation, payload} = JSON.parse(json);
+      if (operation === 'cancel' && !filename) {
+        close();
+        return 0;
+      }
+      if ((operation === 'prepare' || operation === 'start') && !active) {
+        const fail = message => {
+          filename = undefined;
+          status = {error: true};
+          postMessage({type: 'log', level: 'warn', message: `Video export: ${message}`});
+          close();
+        };
+        let worker;
+        try { worker = createBackgroundPlayer(start); }
+        catch (error) { fail(String(error)); return 0; }
+        active = worker;
+        worker.onerror = event => fail(event.message || 'Background Player could not load its script');
+        worker.onmessage = ({data}) => {
+          if (active !== worker) return;
+          if (data.type === 'video-export-progress') status = {progress: data.progress};
+          else if (data.type === 'video-export-ready') {
+            status = {progress: 99};
+            postMessage({type: 'download', bytes: data.bytes, filename, mimeType: 'video/mp4', videoExport: true}, [data.bytes]);
+            close();
+          } else if (data.type === 'error') fail(data.message);
+        };
+        const {game, arguments: args, runtimeBase, wasmModule, engineName} = start;
+        worker.postMessage({type: 'video-export-prepare', game, arguments: args,
+          runtimeBase, wasmModule, engineName});
+      }
+      if (operation !== 'start') return 0;
+      if (!active) return 0;
+      status = undefined;
+      filename = payload.filename;
+      active.postMessage({type: 'video-export-start', payload});
+      return -1;
+    },
+    take(id) {
+      if (id !== -1) return;
+      return JSON.stringify(status ?? {progress: 0});
+    },
+    saved: error => {
+      filename = undefined;
+      status = error ? {error: true} : {progress: 100, done: true};
+    },
+    close,
+  };
+}
+
+let preparedExport;
+
+self.onmessage = async ({data}) => {
+  try {
+    if (data.type === 'video-export-saved') {
+      videoExportService?.saved(data.error);
+      return;
+    }
+    if (data.type === 'joystick-availability') {
+      joystickAvailable = data.available === true;
+      return;
+    }
+    if (data.type === 'video-export-start') {
+      const start = await preparedExport;
+      await start(data.payload);
+      return;
+    }
+    if (data.type === 'replay-precompute' || data.type === 'video-export-prepare') {
+      const {runtimeBase, engineName} = data;
+      self.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 0);
+      importScripts(new URL('player-files.js', runtimeBase).href, new URL(`${engineName}.js`, runtimeBase).href);
+      const argumentsForReplay = (data.arguments ?? []).filter((arg, index, args) =>
+        !['--start-map-id', '--start-position', '--load-game-id', '--skip-logo', '--new-game'].includes(arg) &&
+        !['--start-map-id', '--start-position', '--load-game-id'].includes(args[index - 1]) &&
+        args[index - 2] !== '--start-position');
+      const options = {
+        game: data.game,
+        instantiateWasm: (imports, receiveInstance) => {
+          const instance = new WebAssembly.Instance(data.wasmModule, imports);
+          receiveInstance(instance, data.wasmModule);
+          return instance.exports;
+        },
+        print: () => {}, printErr: () => {},
+        onAbort: message => report(new Error(message)),
+      };
+      const start = async (payload, mode) => {
+        engine = await createEasyRpgEngine({
+          ...options, ...mode, canvas: new OffscreenCanvas(1, 1), sampleRate: 48000, keyNames: {},
+          gameArguments: [...argumentsForReplay, '--skip-logo', '--new-game', '--start-map-id', String(payload.map),
+            '--start-position', String(payload.x), String(payload.y)],
+          replayInput: JSON.stringify(payload.data),
+          getJoystickAvailable: () => false, consoleCommand: () => {}, getConsoleGeneration: () => 0,
+        });
+        engine.initApi();
+      };
+      if (data.type === 'video-export-prepare') {
+        importScripts(new URL('player-video-export.js', runtimeBase).href);
+        preparedExport = self.prepareVideoExport(options, runtimeBase, createPixelRenderer, report).then(createCapture =>
+          async payload => {
+            const capture = await createCapture(payload.scale ?? 2);
+            self.requestAnimationFrame = capture.schedule;
+            return start(payload, {
+              videoExportTick: 0, audioCapabilities: capture.capabilities, audioCommand: capture.command,
+              gameServices: {request: capture.service},
+              present: (pointer, width, height, pitch) =>
+                capture.present(engine.HEAPU8.subarray(pointer, pointer + pitch * height), width, height, pitch),
+              captureVideoFrame: () => capture.capture(engine),
+            });
+          }, error => () => { throw error; });
+      } else {
+        await start(data.payload, {
+          audioCapabilities: {fluidsynth: false, fluidStatus: ''}, audioCommand: () => {}, present: () => {},
+          replayCheckpoint: (frame, bytes) => postMessage({type: 'replay-checkpoint', frame, bytes}, [bytes.buffer]),
+          replayCheckpointDone: () => postMessage({type: 'replay-checkpoint-done'}),
+        });
+      }
+      return;
+    }
+    if (data.type === 'start') {
+      if (engine) throw new Error('Player already started');
+      joystickAvailable = data.joystickAvailable === true;
+      const present = createRenderer(data.canvas);
+      const engineName = data.engineName;
+      importScripts(new URL('player-files.js', data.runtimeBase).href,
+        new URL(`${engineName}.js`, data.runtimeBase).href);
+      checkpointWorker = createReplayCheckpoints(data);
+      videoExportService = createVideoExportService(data);
+      observe = data.observe;
+      netplayRecordingOutbox = createNetplayRecordingOutbox(data.recordingUploadUrl);
+      let generation = 0;
+      const audioPort = data.audioPort;
+      audioPort.onmessage = ({data: state}) => {
+        if (engine && state.generation === generation) engine.audioState = state;
+      };
+      engine = await createEasyRpgEngine({
+        canvas: data.canvas, game: data.game, sampleRate: data.sampleRate,
+        audioCapabilities: data.audioCapabilities,
+        gameArguments: data.arguments, keyNames: {},
+        replayInput: data.replayInput,
+        netplay: createNetplay(data.netplayEndpoint, data.netplayRtc, data.runtimeBase),
+        gameServices: videoExportService,
+        observeInputCheckpoint: observe ? (frame, digest) =>
+          postMessage({type: 'player-event', event: {type: 'input-checkpoint', frame, digest}}) : undefined,
+        startReplayPrecompute: payload => checkpointWorker.start(JSON.parse(payload)),
+        closeReplayPrecompute: () => checkpointWorker.close(),
+        findReplayCheckpoint: checkpointWorker.find,
+        replayCheckpointSize: checkpointWorker.size,
+        copyReplayCheckpoint: checkpointWorker.copy,
+        audioCommand: command => {
+          if (command.op === 'config' && command.soundfont?.startsWith('/') && engine && command.soundfont !== forwardedSoundfont) {
+            try {
+              command.file = {path: command.soundfont, bytes: engine.FS.readFile(command.soundfont)};
+              forwardedSoundfont = command.soundfont;
+            } catch (error) { console.warn(`Soundfont could not be forwarded: ${error}`); }
+          }
+          if (command.op === 'bgm' || command.op === 'stop') {
+            generation++;
+            if (engine) engine.audioState = {playing: command.op === 'bgm', playedOnce: false, ticks: 0};
+          }
+          if (observe) postMessage({type: 'player-event', event: {type: 'audio', op: command.op, path: command.path}});
+          audioPort.postMessage({...command, generation}, command.file ? [command.file.bytes.buffer] : []);
+        },
+        instantiateWasm: (imports, receiveInstance) => {
+          const instance = new WebAssembly.Instance(data.wasmModule, imports);
+          receiveInstance(instance, data.wasmModule);
+          return instance.exports;
+        },
+        setStatus: () => postMessage({type: 'startup-progress'}),
+        readConsoleLine,
+        confirmFileOutput,
+        getJoystickAvailable: () => joystickAvailable,
+        consoleCommand,
+        getConsoleGeneration: () => consoleGeneration,
+        present,
+        print: (...values) => postMessage({type: 'log', level: 'info', message: values.join(' ')}),
+        printErr: (...values) => postMessage({type: 'log', level: 'error', message: values.join(' ')}),
+        onAbort: message => report(new Error(message)),
+      });
+      engine.initApi();
+    } else if (engine) {
+      if (data.type === 'console-input-result') {
+        if (consoleInput?.id === data.id) finishConsoleInput(data.value);
+      }
+      else if (data.type === 'file-output-confirmation-result') {
+        if (fileOutputConfirmation?.id === data.id) finishFileOutputConfirmation(data.answer);
+      }
+      else if (data.type === 'console-closed') {
+        if (consoleOwned && data.generation === consoleGeneration) consoleCommand({op: 'close'});
+      }
+      else if (data.type === 'key') engine._web_key(data.key, data.pressed ? 1 : 0);
+      else if (data.type === 'mouse') engine._web_mouse(data.x, data.y, data.focus ? 1 : 0);
+      else if (data.type === 'touch') engine._web_touch(data.id, data.x, data.y, data.pressed ? 1 : 0);
+      else if (data.type === 'gamepad') engine._web_gamepad(...data.axes, ...data.triggers);
+      else if (data.type === 'netplay-network-change') engine.netplay?.refreshDirectory();
+      else if (data.type === 'netplay-runtime') engine.netplay?.runtime(data);
+      else if (data.type === 'focus') {
+        engine._web_focus(data.focused ? 1 : 0, data.fullscreen ? 1 : 0);
+        if (observe) postMessage({type: 'player-event', event: {type: 'focus', focused: data.focused, paused: Boolean(engine.paused)}});
+        engine.netplay?.runtime(data);
+      } else if (data.type === 'capture') engine._web_capture();
+      else if (data.type === 'stop') {
+        videoExportService?.close();
+        checkpointWorker?.close();
+        engine.stopping = true;
+        engine.netplay?.stopDirectory();
+        engine.netplay?.endMatch('closed');
+        consoleCommand({op: 'close'});
+        finishConsoleInput(null);
+        finishFileOutputConfirmation(false);
+        await netplayRecordingOutbox?.flush();
+        if (engine.stopped) engine.syncSaves().then(() => postMessage({type: 'stopped'})).catch(() => {});
+        else engine._web_stop();
+      }
+      else if (data.type === 'movie-state') {
+        if (engine.webMovie?.id === data.id) Object.assign(engine.webMovie, data.state);
+      }
+      else if (data.type === 'save-slots') {
+        const slots = {};
+        const path = 'Save';
+        for (const entry of engine.FS.readdir(path)) {
+          const match = /^Save(\d{2})\.lsd$/i.exec(entry);
+          if (match) slots[Number(match[1])] = engine.FS.stat(`${path}/${entry}`).mtime.getTime();
+        }
+        postMessage({type: 'save-response', id: data.id, value: {slots, count: engine.api.getMaxSaveFiles()}});
+      }
+      else if (data.type === 'save-download') engine.api.downloadSavegame(data.slot);
+      else if (data.type === 'upload') {
+        // A file picker can finish after exit, including while a save flush is being retried.
+        if (engine.stopping || engine.stopped) {
+          if (data.id) postMessage({type: 'save-response', id: data.id, value: false});
+          return;
+        }
+        const bytes = new Uint8Array(data.bytes);
+        const pointer = engine._malloc(bytes.length);
+        try {
+          engine.HEAPU8.set(bytes, pointer);
+          let success;
+          if (data.kind === 'save') success = engine.api_private.uploadSavegameStep2(data.slot, pointer, bytes.length);
+          else if (data.kind === 'soundfont') {
+            engine.api_private.uploadSoundfontStep2(data.name, pointer, bytes.length);
+            forwardedSoundfont = '';
+          }
+          else if (data.kind === 'font') engine.api_private.uploadFontStep2(data.name, pointer, bytes.length);
+          if (success || data.kind !== 'save') engine.api.refreshScene();
+          if (data.id) postMessage({type: 'save-response', id: data.id, value: success});
+        } finally { engine._free(pointer); }
+      }
+    }
+  } catch (error) { report(error); }
+};

@@ -18,7 +18,7 @@
 #ifndef EP_SYSTEM_H
 #define EP_SYSTEM_H
 
-#if !(defined(USE_SDL) || defined(PLAYER_UI))
+#if !(defined(USE_SDL) || defined(PLAYER_UI) || defined(PLAYER_WEB))
 #  error "This build doesn't target a backend"
 #endif
 
@@ -99,7 +99,7 @@
 #  define SYSTEM_DESKTOP_LINUX_BSD_MACOS
 #endif
 
-#ifdef USE_SDL
+#if defined(USE_SDL) || defined(PLAYER_WEB)
 #  define SUPPORT_KEYBOARD
 #endif
 

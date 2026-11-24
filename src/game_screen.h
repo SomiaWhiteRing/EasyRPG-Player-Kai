@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <vector>
+#include <map>
 #include <cassert>
 #include "system.h"
 #include "options.h"
@@ -27,6 +28,7 @@
 #include "game_character.h"
 #include "battle_animation.h"
 #include "flash.h"
+#include "rect.h"
 #include <lcf/rpg/savescreen.h>
 #include <player.h>
 
@@ -56,11 +58,14 @@ public:
 	void ShakeBegin(int power, int speed);
 	void ShakeEnd();
 	void SetWeatherEffect(int type, int strength);
+	int ZoomScreen(int x, int y, int scale, int frames, int layer);
+	void DrawZoom(Bitmap& dst);
+	Rect GetZoomSourceRect(const Bitmap& dst) const;
 	bool PlayMovie(std::string filename,
 			int pos_x, int pos_y, int res_x, int res_y);
 	bool IsMoviePlaying() const;
-	void DrawMovie(Bitmap& dst);
 	bool ConsumeMovieFinished();
+	void DrawMovie(Bitmap& dst);
 	void Update();
 
 	/**
@@ -125,7 +130,13 @@ public:
 	 *
 	 * @return the number of frames the animation will run.
 	 */
-	int ShowBattleAnimation(int animation_id, int target_id, bool global, int start_frame = 0);
+	int ShowBattleAnimation(int animation_id, int target_id, bool global, int start_frame = 0, bool invert = false);
+
+	/** Start or replace one Maniac buffer; other buffers remain active. */
+	int ShowManiacBattleAnimation(int buffer, const ManiacAnimationParams& params, int start_frame = 0);
+
+	/** Resize the Maniac buffer pool, releasing removed animations. */
+	void SetManiacAnimationBufferCount(int count);
 
 	/**
 	 * Update the currently running battle animation by 1 frame.
@@ -184,10 +195,15 @@ public:
 
 private:
 	std::unique_ptr<BattleAnimationMap> animation;
+	std::map<int, std::unique_ptr<BattleAnimationMap>> maniac_animations;
+	void SaveManiacAnimations();
+	void RestoreManiacAnimations();
 	std::unique_ptr<Weather> weather;
 	std::unique_ptr<MoviePlayer> movie_player;
 
 	lcf::rpg::SaveScreen data;
+	bool zoom_initialized = false;
+	BitmapRef zoom_buffer;
 	int flash_sat;		// RPGMaker bug: this isn't saved
 	int flash_period;	// RPGMaker bug: this isn't saved
 
@@ -197,6 +213,9 @@ private:
 	int movie_res_x;
 	int movie_res_y;
 	bool movie_finished = false;
+#ifdef EMSCRIPTEN
+	bool movie_pending = false;
+#endif
 
 protected:
 	std::vector<Particle> particles;
@@ -212,6 +231,7 @@ protected:
 	void UpdateFog(int dx, int dy);
 	void OnWeatherChanged();
 	void StopMovie(bool finished);
+	bool OpenMovie(std::string movie_path);
 	Rect GetMovieOutputRect() const;
 
 	void InitParticles(int n);
@@ -269,7 +289,15 @@ inline const std::vector<Game_Screen::Particle>& Game_Screen::GetParticles() {
 }
 
 inline bool Game_Screen::IsBattleAnimationWaiting() {
-	return (bool)animation;
+	if (animation) {
+		return true;
+	}
+	for (const auto& entry : maniac_animations) {
+		if (!entry.second->IsDone()) {
+			return true;
+		}
+	}
+	return false;
 }
 
 inline const lcf::rpg::SaveScreen& Game_Screen::GetSaveData() const {

@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <algorithm>
 #include <iostream>
 #include <unordered_map>
@@ -68,6 +69,26 @@ BitmapRef Bitmap::Create(const uint8_t* data, unsigned bytes, bool transparent, 
 
 BitmapRef Bitmap::Create(Bitmap const& source, Rect const& src_rect, bool transparent) {
 	return std::make_shared<Bitmap>(source, src_rect, transparent);
+}
+
+BitmapRef Bitmap::CreateReadOnlyView(const BitmapRef& source, Rect const& src_rect) {
+	Rect rect = src_rect;
+	rect.Adjust(source->GetRect());
+	if (rect.IsEmpty()) {
+		return {};
+	}
+	auto* pixels = static_cast<uint8_t*>(source->pixels())
+		+ static_cast<size_t>(rect.y) * source->pitch()
+		+ static_cast<size_t>(rect.x) * source->format.bytes;
+	auto view = Create(pixels, rect.width, rect.height, source->pitch(), source->format);
+	view->pixel_owner = source;
+	view->maniac_view_origin = {rect.x, rect.y};
+	view->read_only = true;
+	view->image_opacity = source->GetImageOpacity();
+	view->original_bpp = source->original_bpp;
+	view->SetId(fmt::format("{}:view:{}:{},{},{},{}", source->GetId(),
+		static_cast<void*>(source.get()), rect.x, rect.y, rect.width, rect.height));
+	return view;
 }
 
 BitmapRef Bitmap::Create(int width, int height, bool transparent, int /* bpp */) {
@@ -122,6 +143,14 @@ Bitmap::Bitmap(Filesystem_Stream::InputStream stream, bool transparent, uint32_t
 	}
 
 	Init(image_out.width, image_out.height, nullptr);
+	if (flags & Flag_ManiacPicture) {
+		const auto* rgba = static_cast<const uint8_t*>(image_out.pixels);
+		maniac_pixels.resize(static_cast<size_t>(image_out.width) * image_out.height);
+		for (auto& pixel : maniac_pixels) {
+			pixel = Color(rgba[0], rgba[1], rgba[2], rgba[3]);
+			rgba += 4;
+		}
+	}
 
 	ConvertImage(image_out.width, image_out.height, image_out.pixels, transparent, flags);
 
@@ -155,6 +184,14 @@ Bitmap::Bitmap(const uint8_t* data, unsigned bytes, bool transparent, uint32_t f
 	}
 
 	Init(image_out.width, image_out.height, nullptr);
+	if (flags & Flag_ManiacPicture) {
+		const auto* rgba = static_cast<const uint8_t*>(image_out.pixels);
+		maniac_pixels.resize(static_cast<size_t>(image_out.width) * image_out.height);
+		for (auto& pixel : maniac_pixels) {
+			pixel = Color(rgba[0], rgba[1], rgba[2], rgba[3]);
+			rgba += 4;
+		}
+	}
 
 	ConvertImage(image_out.width, image_out.height, image_out.pixels, transparent, flags);
 
@@ -169,19 +206,44 @@ Bitmap::Bitmap(Bitmap const& source, Rect const& src_rect, bool transparent) {
 
 	Init(src_rect.width, src_rect.height, (void *) NULL);
 
-	Blit(0, 0, source, src_rect, Opacity::Opaque());
+	if (source.width() > max_composite_dimension || source.height() > max_composite_dimension) {
+		CopyLargeBitmap(0, 0, source, src_rect);
+	} else {
+		Blit(0, 0, source, src_rect, Opacity::Opaque());
+	}
+	const Bitmap* raw_source = &source;
+	while (raw_source->maniac_pixels.empty() && raw_source->pixel_owner) raw_source = raw_source->pixel_owner.get();
+	if (!raw_source->maniac_pixels.empty()) {
+		EnableManiacPixels();
+		for (int y = 0; y < height(); ++y) for (int x = 0; x < width(); ++x)
+			SetManiacColorAt(x, y, source.GetManiacColorAt(src_rect.x + x, src_rect.y + y));
+	}
 }
 
-bool Bitmap::WritePNG(std::ostream& os) const {
-	return WritePNG(os, GetRect());
+bool Bitmap::WritePNG(std::ostream& os, bool include_alpha, bool force_opaque) const {
+	if (!include_alpha) return WritePNG(os, GetRect());
+	const auto width = GetWidth(), height = GetHeight();
+	if (width <= 0 || height <= 0) return false;
+	std::vector<uint32_t> data(static_cast<size_t>(width) * height);
+	auto* bytes = reinterpret_cast<uint8_t*>(data.data());
+	for (int y = 0; y < height; ++y) {
+		for (int x = 0; x < width; ++x) {
+			const auto color = GetManiacColorAt(x, y);
+			*bytes++ = color.red;
+			*bytes++ = color.green;
+			*bytes++ = color.blue;
+			*bytes++ = force_opaque ? 255 : color.alpha;
+		}
+	}
+	return ImagePNG::Write(os, width, height, data.data(), true);
 }
 
 bool Bitmap::WritePNG(std::ostream& os, Rect const& src_rect) const {
 	size_t const width = src_rect.width, height = src_rect.height;
 	size_t const stride = width * 4;
+	if (width == 0 || height == 0) return false;
 
 	std::vector<uint32_t> data(width * height);
-
 #ifdef WORDS_BIGENDIAN
 	auto format = PIXMAN_r8g8b8;
 #else
@@ -208,7 +270,7 @@ size_t Bitmap::GetSize() const {
 		return 0;
 	}
 
-	return pitch() * height();
+	return pitch() * height() + maniac_pixels.size() * sizeof(Color);
 }
 
 ImageOpacity Bitmap::ComputeImageOpacity() const {
@@ -223,7 +285,7 @@ ImageOpacity Bitmap::ComputeImageOpacity() const {
 	auto* p = reinterpret_cast<const uint32_t*>(pixels());
 	const auto mask = format.rgba_to_uint32_t(0, 0, 0, 0xFF);
 
-	int n = GetSize() / sizeof(uint32_t);
+	int n = static_cast<size_t>(pitch()) * height() / sizeof(uint32_t);
 	for (int i = 0; i < n; ++i ) {
 		auto px = p[i] & mask;
 		bool transp = (px == 0);
@@ -317,11 +379,313 @@ Color Bitmap::GetColorAt(int x, int y) const {
 
 	Color color;
 
-	const uint8_t* pos = &reinterpret_cast<const uint8_t*>(pixels())[y * pitch() + x * bpp()];
+	const uint8_t* pos = &reinterpret_cast<const uint8_t*>(pixels())[y * pitch() + x * format.bytes];
 	uint32_t pixel = *reinterpret_cast<const uint32_t*>(pos);
 	format.uint32_to_rgba(pixel, color.red, color.green, color.blue, color.alpha);
 
 	return color;
+}
+
+namespace {
+void StorePixel(uint8_t* destination, uint32_t pixel, int bytes) {
+	// The platform display surfaces use 32-bit pixels. A constant-size copy
+	// becomes a single unaligned-safe store even when the format is dynamic.
+	if (bytes == sizeof(pixel)) std::memcpy(destination, &pixel, sizeof(pixel));
+	else std::memcpy(destination, &pixel, bytes);
+}
+}
+
+void Bitmap::SetColorAt(int x, int y, const Color& color) {
+	if (x < 0 || y < 0 || x >= width() || y >= height()) return;
+	const uint32_t pixel = format.rgba_to_uint32_t(color.red, color.green, color.blue, color.alpha);
+	uint8_t* pos = static_cast<uint8_t*>(pixels()) + static_cast<size_t>(y) * pitch() + x * format.bytes;
+	StorePixel(pos, pixel, format.bytes);
+	if (!maniac_pixels.empty()) {
+		maniac_pixels[static_cast<size_t>(y) * width() + x] = color;
+		++maniac_revision;
+	}
+}
+
+Color Bitmap::GetManiacColorAt(int x, int y) const {
+	if (x < 0 || y < 0 || x >= width() || y >= height()) return {};
+	if (!maniac_pixels.empty()) {
+		auto color = maniac_pixels[static_cast<size_t>(y) * width() + x];
+		if (maniac_presentation) {
+			const auto visible = GetColorAt(x, y);
+			color.red = visible.red; color.green = visible.green; color.blue = visible.blue;
+		}
+		return color;
+	}
+	if (pixel_owner) return pixel_owner->GetManiacColorAt(x + maniac_view_origin.x, y + maniac_view_origin.y);
+	return GetColorAt(x, y);
+}
+
+void Bitmap::EnableManiacPixels() {
+	if (!maniac_pixels.empty()) return;
+	const int bitmap_width = width(), bitmap_height = height();
+	maniac_pixels.resize(static_cast<size_t>(bitmap_width) * bitmap_height);
+	if (pixel_owner) {
+		for (int y = 0; y < bitmap_height; ++y) for (int x = 0; x < bitmap_width; ++x)
+			maniac_pixels[static_cast<size_t>(y) * bitmap_width + x] =
+				pixel_owner->GetManiacColorAt(x + maniac_view_origin.x, y + maniac_view_origin.y);
+	} else {
+		const auto* data = static_cast<const uint8_t*>(pixels());
+		const int image_pitch = pitch();
+		// Use fixed channel layouts for the common 32-bit formats. This also
+		// lets the compiler combine the packed reads and straight color writes.
+		const bool rgba = format.bytes == 4 && format.r.mask == 0x000000ff && format.g.mask == 0x0000ff00
+			&& format.b.mask == 0x00ff0000 && format.a.mask == 0xff000000;
+		const bool bgra = format.bytes == 4 && format.r.mask == 0x00ff0000 && format.g.mask == 0x0000ff00
+			&& format.b.mask == 0x000000ff && format.a.mask == 0xff000000;
+		for (int y = 0; y < bitmap_height; ++y) {
+			const auto* pixel = data + y * image_pitch;
+			auto* output = maniac_pixels.data() + static_cast<size_t>(y) * bitmap_width;
+#ifndef WORDS_BIGENDIAN
+			if (rgba) {
+				static_assert(sizeof(Color) == 4);
+				std::memcpy(output, pixel, static_cast<size_t>(bitmap_width) * 4);
+				continue;
+			}
+#endif
+			if (rgba || bgra) {
+				const int red = bgra ? 16 : 0;
+				const int blue = bgra ? 0 : 16;
+				for (int x = 0; x < bitmap_width; ++x, pixel += 4) {
+					uint32_t packed;
+					std::memcpy(&packed, pixel, sizeof(packed));
+					output[x] = Color(packed >> red, packed >> 8, packed >> blue, packed >> 24);
+				}
+				continue;
+			}
+			for (int x = 0; x < bitmap_width; ++x, pixel += format.bytes) {
+				uint32_t packed;
+				std::memcpy(&packed, pixel, sizeof(packed));
+				format.uint32_to_rgba(packed, output[x].red, output[x].green, output[x].blue, output[x].alpha);
+			}
+		}
+	}
+}
+
+void Bitmap::SetManiacColorAt(int x, int y, Color color, bool presentation) {
+	if (x < 0 || y < 0 || x >= width() || y >= height()) return;
+	EnableManiacPixels();
+	const Color straight = color;
+	if (presentation) { color.alpha = 255; maniac_presentation = true; }
+	MultiplyAlpha(color.red, color.green, color.blue, color.alpha);
+	SetColorAt(x, y, color);
+	maniac_pixels[static_cast<size_t>(y) * width() + x] = straight;
+}
+
+namespace {
+template <bool bgra>
+Color BlendManiacColor(Color source, const uint8_t* pixel, const DynamicFormat& format, int blend, int opacity) {
+	if (blend == 0 && opacity >= 255) return source;
+
+	uint32_t packed;
+	std::memcpy(&packed, pixel, sizeof(packed));
+	Color previous;
+	if constexpr (bgra) {
+		previous = Color(packed >> 16, packed >> 8, packed, packed >> 24);
+	} else {
+		format.uint32_to_rgba(packed, previous.red, previous.green, previous.blue, previous.alpha);
+	}
+	const auto channel = [blend, opacity](int color, int background) {
+		int value = color;
+		if (blend == 1) value = color * background / 255;
+		else if (blend == 2) value = std::min(color + background, 255);
+		else if (blend == 3) value = background < 128 ? 2 * color * background / 255
+			: 2 * (background - color * background / 255 + color) - 255;
+		if (opacity >= 0 && opacity < 255) {
+			value = (value * (opacity + 1) + background * (256 - opacity)) / 256;
+		} else if (opacity < 0) {
+			value = static_cast<int>((static_cast<int64_t>(value) * (static_cast<int64_t>(opacity) + 1)
+				+ static_cast<int64_t>(background) * (256ll - opacity)) / 256);
+		}
+		return static_cast<uint8_t>(value);
+	};
+	return Color(channel(source.red, previous.red), channel(source.green, previous.green),
+		channel(source.blue, previous.blue), 0);
+}
+}
+
+void Bitmap::CompositeManiacPixel(int x, int y, Color source, int blend, int opacity) {
+	if (x < 0 || y < 0 || x >= width() || y >= height()) return;
+	EnableManiacPixels();
+	auto* pixel = static_cast<uint8_t*>(pixels()) + static_cast<size_t>(y) * pitch() + x * format.bytes;
+	const Color color = BlendManiacColor<false>(source, pixel, format, blend, opacity);
+	const uint32_t packed = format.rgba_to_uint32_t(color.red, color.green, color.blue, 255);
+	StorePixel(pixel, packed, format.bytes);
+	maniac_pixels[static_cast<size_t>(y) * width() + x] = color;
+	maniac_presentation = true;
+	++maniac_revision;
+}
+
+void Bitmap::CompositeManiacRow(int x, int y, const Bitmap& source, int source_y, Span<const int> columns,
+		int blend, int opacity, bool chromakey, bool reflect_x) {
+	// The scaled renderer has already clipped the destination row.
+	assert(x >= 0 && y >= 0 && y < height() && static_cast<size_t>(x) + columns.size() <= static_cast<size_t>(width()));
+	EnableManiacPixels();
+	const Bitmap* logical_source = &source;
+	int source_x = 0;
+	while (logical_source->maniac_pixels.empty() && logical_source->pixel_owner) {
+		source_x += logical_source->maniac_view_origin.x;
+		source_y += logical_source->maniac_view_origin.y;
+		logical_source = logical_source->pixel_owner.get();
+	}
+	const auto* input = !logical_source->maniac_pixels.empty() && !logical_source->maniac_presentation
+		? logical_source->maniac_pixels.data() + static_cast<size_t>(source_y) * logical_source->width() + source_x : nullptr;
+	const auto* source_row = static_cast<const uint8_t*>(logical_source->pixels()) + static_cast<size_t>(source_y) * logical_source->pitch();
+	auto* display_row = static_cast<uint8_t*>(pixels()) + static_cast<size_t>(y) * pitch();
+	auto* logical_row = maniac_pixels.data() + static_cast<size_t>(y) * width();
+	const int source_width = source.width();
+	int destination_x = reflect_x ? width() - 1 - x : x;
+	const int destination_step = reflect_x ? -1 : 1;
+	const auto* source_alpha = logical_source->maniac_pixels.empty() ? nullptr :
+		logical_source->maniac_pixels.data() + static_cast<size_t>(source_y) * logical_source->width() + source_x;
+	const auto composite = [&](auto bgra) {
+		for (int column : columns) {
+			const int target = destination_x;
+			destination_x += destination_step;
+			if (static_cast<unsigned>(column) >= static_cast<unsigned>(source_width)) continue;
+			Color color;
+			if (input) {
+				color = input[column];
+			} else {
+				uint32_t packed;
+				std::memcpy(&packed, source_row + (source_x + column) * logical_source->format.bytes, sizeof(packed));
+				logical_source->format.uint32_to_rgba(packed, color.red, color.green, color.blue, color.alpha);
+				if (source_alpha) color.alpha = source_alpha[column].alpha;
+			}
+			if (chromakey && !color.alpha) continue;
+			auto* pixel = display_row + target * format.bytes;
+			color = BlendManiacColor<decltype(bgra)::value>(color, pixel, format, blend, opacity);
+			if constexpr (decltype(bgra)::value) {
+				const uint32_t packed = 0xff000000u | (uint32_t(color.red) << 16) | (uint32_t(color.green) << 8) | color.blue;
+				std::memcpy(pixel, &packed, sizeof(packed));
+			} else {
+				const uint32_t packed = format.rgba_to_uint32_t(color.red, color.green, color.blue, 255);
+				StorePixel(pixel, packed, format.bytes);
+			}
+			logical_row[target] = color;
+			maniac_presentation = true;
+			++maniac_revision;
+		}
+	};
+	if (format.bytes == 4 && format.r.mask == 0x00ff0000 && format.g.mask == 0x0000ff00
+			&& format.b.mask == 0x000000ff && format.a.mask == 0xff000000) {
+		composite(std::true_type{});
+	} else {
+		composite(std::false_type{});
+	}
+}
+
+void Bitmap::PrepareManiacFrame(const Bitmap& source, const Rect& frame, const std::array<int, 4>& tone,
+		bool flip_x, bool flip_y, int flash, const std::array<int, 3>& flash_color, bool chromakey) {
+	// The complete destination is overwritten. Do not read/convert its previous
+	// display pixels through EnableManiacPixels, or allocate again on every frame.
+	maniac_pixels.resize(static_cast<size_t>(frame.width) * frame.height);
+	maniac_presentation = false;
+	std::array<std::array<uint8_t, 256>, 3> channels;
+	for (size_t c = 0; c < channels.size(); ++c) {
+		for (int value = 0; value < 256; ++value) {
+			int result = value;
+			if (tone[c] < 100) result = tone[c] * result / 100;
+			else if (tone[c] > 100) result += (255 - result) * (tone[c] - 100) / 100;
+			if (flash > 0) result = static_cast<int>((static_cast<int64_t>(256 - flash) * result
+				+ static_cast<int64_t>(flash) * flash_color[c]) / 256);
+			channels[c][value] = static_cast<uint8_t>(result);
+		}
+	}
+	const Bitmap* logical_source = &source;
+	int source_x = frame.x, source_y = frame.y;
+	while (logical_source->maniac_pixels.empty() && logical_source->pixel_owner) {
+		source_x += logical_source->maniac_view_origin.x;
+		source_y += logical_source->maniac_view_origin.y;
+		logical_source = logical_source->pixel_owner.get();
+	}
+	const bool straight = !logical_source->maniac_pixels.empty() && !logical_source->maniac_presentation;
+	auto* display = static_cast<uint8_t*>(pixels());
+	const int display_pitch = pitch(), bytes = format.bytes;
+	const int saturation = tone[3];
+	for (int y = 0; y < frame.height; ++y) {
+		const int sy = flip_y ? frame.height - y - 1 : y;
+		const Color* input = straight ? logical_source->maniac_pixels.data()
+			+ static_cast<size_t>(source_y + sy) * logical_source->width() + source_x : nullptr;
+		auto* output = maniac_pixels.data() + static_cast<size_t>(y) * frame.width;
+		auto* pixel = display + static_cast<size_t>(y) * display_pitch;
+		for (int x = 0; x < frame.width; ++x, pixel += bytes) {
+			const int sx = flip_x ? frame.width - x - 1 : x;
+			Color color = input ? input[sx] : source.GetManiacColorAt(frame.x + sx, frame.y + sy);
+			if (color.alpha || !chromakey) {
+				int r = color.red, g = color.green, b = color.blue;
+				if (saturation < 100) {
+					const int luminance = 3 * (r + g + b) / 10;
+					r = (r * saturation + luminance * (100 - saturation)) / 100;
+					g = (g * saturation + luminance * (100 - saturation)) / 100;
+					b = (b * saturation + luminance * (100 - saturation)) / 100;
+				} else if (saturation > 100) {
+					const int luminance = (b + 3 * (g + r)) / 10;
+					r = std::clamp(((3 * r - 2 * luminance) * (saturation - 100) + r * (200 - saturation)) / 100, 0, 255);
+					g = std::clamp(((3 * g - 2 * luminance) * (saturation - 100) + g * (200 - saturation)) / 100, 0, 255);
+					b = std::clamp(((3 * b - 2 * luminance) * (saturation - 100) + b * (200 - saturation)) / 100, 0, 255);
+				}
+				color.red = channels[0][r]; color.green = channels[1][g]; color.blue = channels[2][b];
+			}
+			output[x] = color;
+			MultiplyAlpha(color.red, color.green, color.blue, color.alpha);
+			const uint32_t packed = format.rgba_to_uint32_t(color.red, color.green, color.blue, color.alpha);
+			StorePixel(pixel, packed, bytes);
+		}
+	}
+	++maniac_revision;
+}
+
+void Bitmap::ResetManiacPresentation() {
+	if (maniac_presentation) {
+		maniac_pixels.clear();
+		maniac_presentation = false;
+	}
+}
+
+void Bitmap::CopyManiacPixels(int x, int y, const Bitmap& source, Rect source_rect,
+		bool chromakey, bool presentation) {
+	Rect destination(x, y, source_rect.width, source_rect.height);
+	if (!Rect::AdjustRectangles(source_rect, destination, source.GetRect())
+			|| !Rect::AdjustRectangles(destination, source_rect, GetRect())) return;
+
+	EnableManiacPixels();
+	const Bitmap* logical_source = &source;
+	int source_x = source_rect.x, source_y = source_rect.y;
+	while (logical_source->maniac_pixels.empty() && logical_source->pixel_owner) {
+		source_x += logical_source->maniac_view_origin.x;
+		source_y += logical_source->maniac_view_origin.y;
+		logical_source = logical_source->pixel_owner.get();
+	}
+	const bool straight = !logical_source->maniac_pixels.empty() && !logical_source->maniac_presentation;
+	const int destination_width = width(), source_width = logical_source->width();
+	auto* display = static_cast<uint8_t*>(pixels());
+	const int display_pitch = pitch(), bytes = format.bytes;
+	bool written = false;
+	for (int row = 0; row < source_rect.height; ++row) {
+		const auto* input = straight ? logical_source->maniac_pixels.data()
+			+ static_cast<size_t>(source_y + row) * source_width + source_x : nullptr;
+		auto* output = maniac_pixels.data() + static_cast<size_t>(destination.y + row) * destination_width + destination.x;
+		auto* pixel = display + static_cast<size_t>(destination.y + row) * display_pitch + destination.x * bytes;
+		for (int column = 0; column < source_rect.width; ++column, pixel += bytes) {
+			auto color = input ? input[column] : source.GetManiacColorAt(source_rect.x + column, source_rect.y + row);
+			if (chromakey && color.alpha == 0) continue;
+			written = true;
+			output[column] = color;
+			if (presentation) color.alpha = 255;
+			else MultiplyAlpha(color.red, color.green, color.blue, color.alpha);
+			const uint32_t packed = format.rgba_to_uint32_t(color.red, color.green, color.blue, color.alpha);
+			StorePixel(pixel, packed, bytes);
+		}
+	}
+	if (written) {
+		if (presentation) maniac_presentation = true;
+		++maniac_revision;
+	}
 }
 
 void Bitmap::HueChangeBlit(int x, int y, Bitmap const& src, Rect const& src_rect_, double hue_) {
@@ -590,9 +954,38 @@ void Bitmap::ConvertImage(int& width, int& height, void*& pixels, bool transpare
 	}
 
 	Bitmap src(pixels, width, height, 0, img_format);
-	Clear();
-	BlitFast(0, 0, src, src.GetRect(), Opacity::Opaque());
+	// The straight Maniac pixels were captured before premultiplication.
+	// Clear only the presentation buffer while decoding this source image.
+	std::memset(this->pixels(), 0, this->height() * pitch());
+	if (width > max_composite_dimension || height > max_composite_dimension) {
+		CopyLargeBitmap(0, 0, src, src.GetRect());
+	} else {
+		BlitFast(0, 0, src, src.GetRect(), Opacity::Opaque());
+	}
 	free(pixels);
+}
+
+void Bitmap::CopyLargeBitmap(int x, int y, Bitmap const& src, Rect const& src_rect) {
+	Rect source = src_rect;
+	Rect dest(x, y, source.width, source.height);
+	if (!Rect::AdjustRectangles(source, dest, src.GetRect())
+			|| !Rect::AdjustRectangles(dest, source, GetRect())) {
+		return;
+	}
+
+	// Both views use local coordinates so even the last rows of a long sheet
+	// stay within Pixman's signed 16-bit source bounds.
+	for (int row = 0; row < source.height; row += max_composite_dimension) {
+		for (int col = 0; col < source.width; col += max_composite_dimension) {
+			int w = std::min(max_composite_dimension, source.width - col);
+			int h = std::min(max_composite_dimension, source.height - row);
+			auto src_tile = GetSubimage(src, Rect(source.x + col, source.y + row, w, h));
+			auto dst_tile = GetSubimage(*this, Rect(dest.x + col, dest.y + row, w, h));
+			pixman_image_composite32(PIXMAN_OP_SRC,
+				src_tile.get(), nullptr, dst_tile.get(),
+				0, 0, 0, 0, 0, 0, w, h);
+		}
+	}
 }
 
 void* Bitmap::pixels() {
@@ -681,7 +1074,10 @@ void Bitmap::BlitFast(int x, int y, Bitmap const & src, Rect const & src_rect, O
 }
 
 PixmanImagePtr Bitmap::GetSubimage(Bitmap const& src, const Rect& src_rect) {
-	uint8_t* pixels = (uint8_t*) src.pixels() + src_rect.x * src.bpp() + src_rect.y * src.pitch();
+	// Color depth excludes padding bits (e.g. 24-bit RGB stored in 32 bits).
+	uint8_t* pixels = (uint8_t*) src.pixels()
+		+ static_cast<size_t>(src_rect.x) * src.format.bytes
+		+ static_cast<size_t>(src_rect.y) * src.pitch();
 	return PixmanImagePtr{ pixman_image_create_bits(src.pixman_format, src_rect.width, src_rect.height,
 									(uint32_t*) pixels, src.pitch()) };
 }
@@ -815,6 +1211,10 @@ void Bitmap::Clear() {
 	}
 
 	memset(pixels(), '\0', height() * pitch());
+	if (!maniac_pixels.empty()) {
+		std::fill(maniac_pixels.begin(), maniac_pixels.end(), Color{});
+		++maniac_revision;
+	}
 }
 
 void Bitmap::ClearRect(Rect const& dst_rect) {
@@ -830,6 +1230,12 @@ void Bitmap::ClearRect(Rect const& dst_rect) {
 	box.y2 = Utils::Clamp<int32_t>(box.y2, 0, height());
 
 	pixman_image_fill_boxes(PIXMAN_OP_CLEAR, bitmap.get(), &pcolor, 1, &box);
+	if (!maniac_pixels.empty()) {
+		for (int y = std::max(0, box.y1); y < box.y2; ++y)
+			for (int x = std::max(0, box.x1); x < box.x2; ++x)
+				maniac_pixels[static_cast<size_t>(y) * width() + x] = {};
+		++maniac_revision;
+	}
 }
 
 // Hard light lookup table mapping source color to destination color

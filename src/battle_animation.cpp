@@ -33,6 +33,9 @@
 #include "drawable_mgr.h"
 #include "scene_map.h"
 #include "spriteset_map.h"
+#include "game_pictures.h"
+#include "game_variables.h"
+#include "game_maniac_self_variables.h"
 
 BattleAnimation::BattleAnimation(const lcf::rpg::Animation& anim, bool only_sound, int cutoff) :
 	animation(anim), only_sound(only_sound)
@@ -234,12 +237,63 @@ BattleAnimationMap::BattleAnimationMap(const lcf::rpg::Animation& anim, Game_Cha
 {
 }
 
+BattleAnimationMap::BattleAnimationMap(const lcf::rpg::Animation& anim, ManiacAnimationParams params) :
+	BattleAnimation(anim), global(params.mode == 1), screen_x(params.x), screen_y(params.y),
+	maniac(true), params(params)
+{
+	SetInvert(params.invert);
+	RefreshTarget();
+}
+
+const ManiacAnimationParams& BattleAnimationMap::GetManiacParams() const {
+	return params;
+}
+
+int BattleAnimationMap::GetPositionX() const { return screen_x; }
+int BattleAnimationMap::GetPositionY() const { return screen_y; }
+void BattleAnimationMap::SetPosition(int x, int y) { screen_x = x; screen_y = y; }
+
+bool BattleAnimationMap::RefreshTarget() {
+	if (!maniac) {
+		return true;
+	}
+	if (params.mode <= 1) {
+		target = Game_Character::GetCharacter(params.target_id, params.target_id);
+		return target != nullptr;
+	}
+	if (params.mode == 2) {
+		// Resolve the ID each time: picture storage may grow or replace a sprite.
+		// Erase keeps the picture's last coordinates, so the effect can finish there.
+		if (params.target_id > 0) {
+			if (auto* pic = Main_Data::game_pictures->GetPicturePtr(params.target_id)) {
+				screen_x = static_cast<int>(pic->data.current_x);
+				screen_y = static_cast<int>(pic->data.current_y);
+			}
+		}
+	} else if (params.mode == 4) {
+		const auto* self = Main_Data::game_maniac_self_variables.get();
+		const auto* bank = self
+			? self->Find(params.self_scope, params.self_map_id, params.self_event_id) : nullptr;
+		const auto read = [&](int address) {
+			return address >= 0 ? Main_Data::game_variables->Get(address)
+				: Game_ManiacSelfVariables::ReadNumber(bank, address);
+		};
+		screen_x = read(params.x);
+		screen_y = read(params.y);
+	}
+	return true;
+}
+
+bool BattleAnimationMap::HasTarget() const {
+	return target != nullptr;
+}
+
 void BattleAnimationMap::SetTarget(Game_Character& target) {
 	this->target = &target;
 }
 
 void BattleAnimationMap::Draw(Bitmap& dst) {
-	if (IsOnlySound()) {
+	if (IsOnlySound() || !RefreshTarget()) {
 		return;
 	}
 
@@ -261,6 +315,12 @@ void BattleAnimationMap::DrawGlobal(Bitmap& dst) {
 }
 
 void BattleAnimationMap::DrawSingle(Bitmap& dst) {
+	if (!target) {
+		// Maniac fixed positions are screen pixels, independent of map scrolling
+		// and the animation's character-relative positioning settings.
+		DrawAt(dst, screen_x, screen_y);
+		return;
+	}
 	//If animation is targeted on the screen
 	if (animation.scope == lcf::rpg::Animation::Scope_screen) {
 		DrawAt(dst, Player::screen_width / 2, Player::screen_height / 2);
@@ -280,7 +340,23 @@ void BattleAnimationMap::DrawSingle(Bitmap& dst) {
 }
 
 void BattleAnimationMap::FlashTargets(int r, int g, int b, int p) {
-	target->Flash(r, g, b, p, 0);
+	if (target && (!maniac || p > 0)) {
+		target->Flash(r, g, b, p, maniac ? 1 : 0);
+	}
+}
+
+void BattleAnimationMap::UpdateScreenFlash() {
+	if (!maniac) {
+		BattleAnimation::UpdateScreenFlash();
+		return;
+	}
+	int r, g, b, p;
+	UpdateFlashGeneric(screen_flash_timing, r, g, b, p);
+	// An idle buffer must not clear another buffer's flash. One-frame flashes
+	// expire normally when there is no remaining animation contribution.
+	if (p > 0) {
+		Main_Data::game_screen->FlashOnce(r, g, b, p, 1);
+	}
 }
 
 void BattleAnimationMap::ShakeTargets(int /* str */, int /* spd */, int /* time */) {
@@ -298,7 +374,9 @@ void BattleAnimationBattle::Draw(Bitmap& dst) {
 	if (IsOnlySound())
 		return;
 	if (animation.scope == lcf::rpg::Animation::Scope_screen) {
-		DrawAt(dst, Player::menu_offset_x + (Player::screen_width / 2), Player::menu_offset_y + (Player::screen_height / 3));
+		const auto display_offset = Main_Data::game_system->GetBattleDisplayOffset();
+		DrawAt(dst, display_offset.x + (Player::IsPatchManiac() ? 160 : Player::screen_width / 2),
+			display_offset.y + (Player::IsPatchManiac() ? 80 : Player::screen_height / 3));
 		return;
 	}
 
@@ -312,7 +390,8 @@ void BattleAnimationBattle::Draw(Bitmap& dst) {
 				offset = CalculateOffset(animation.position, GetAnimationCellHeight() / 2);
 			}
 		}
-		DrawAt(dst, Player::menu_offset_x + battler->GetBattlePosition().x, Player::menu_offset_y + battler->GetBattlePosition().y + offset);
+		const auto display_offset = Main_Data::game_system->GetBattleDisplayOffset();
+		DrawAt(dst, display_offset.x + battler->GetBattlePosition().x, display_offset.y + battler->GetBattlePosition().y + offset);
 	}
 }
 void BattleAnimationBattle::FlashTargets(int r, int g, int b, int p) {
@@ -337,13 +416,15 @@ void BattleAnimationBattler::Draw(Bitmap& dst) {
 	if (IsOnlySound())
 		return;
 	if (animation.scope == lcf::rpg::Animation::Scope_screen) {
-		DrawAt(dst, Player::menu_offset_x + Player::screen_width / 2, Player::menu_offset_y + Player::screen_height / 3);
+		const auto display_offset = Main_Data::game_system->GetBattleDisplayOffset();
+		DrawAt(dst, display_offset.x + (Player::IsPatchManiac() ? 160 : Player::screen_width / 2),
+			display_offset.y + (Player::IsPatchManiac() ? 80 : Player::screen_height / 3));
 		return;
 	}
 
 	for (auto* battler: battlers) {
 		SetFlashEffect(battler->GetFlashColor());
-		// Game_Battler::GetDisplayX() and Game_Battler::GetDisplayX() already add MENU_OFFSET
+		// Display coordinates already include battle alignment, shake and flying offsets.
 		DrawAt(dst, battler->GetDisplayX(), battler->GetDisplayY());
 	}
 }

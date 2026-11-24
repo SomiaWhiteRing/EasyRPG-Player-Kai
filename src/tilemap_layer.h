@@ -29,6 +29,8 @@
 #include "tone.h"
 #include "opacity.h"
 #include "span.h"
+#include "rect.h"
+#include "game_pictures.h"
 
 class TilemapLayer;
 
@@ -61,6 +63,9 @@ public:
 	TilemapLayer(int ilayer);
 
 	void Draw(Bitmap& dst, uint8_t z_order, int render_ox, int render_oy);
+	// rectangle width/height are tile counts; x/y are destination pixels.
+	static void DrawManiacTileRectangle(Game_Pictures::Picture& picture, const Bitmap& chipset, Rect rectangle,
+		std::vector<int32_t> source, bool upper, int options, int time, int animation_type, int animation_speed, bool skip_alpha_zero);
 
 	BitmapRef const& GetChipset() const;
 	void SetChipset(BitmapRef const& nchipset);

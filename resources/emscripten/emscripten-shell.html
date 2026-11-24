@@ -598,10 +598,10 @@
       </div>
     </div>
 
-    {{{ SCRIPT }}}
-
+    <script src="player-host.js"></script>
     <script type="module">
-      const gameId = new URLSearchParams(location.search).get("game");
+      const query = new URLSearchParams(location.search);
+      const gameId = query.get("game");
       if (gameId) {
         document.title = `${gameId} – EasyRPG Player`;
       }
@@ -643,11 +643,47 @@
       // Launch the Player; it reads the game from the query string itself
       window.addEventListener("load", async () => {
         try {
+          const argumentsList = [];
+          for (const [name, value] of query) {
+            if (!name || ["game", "project-path", "save-path", "netplay-endpoint",
+                "recording-upload-url", "replay-url", "audio-profile"].includes(name)) continue;
+            argumentsList.push(`--${name}`);
+            if (value.startsWith('"') && value.endsWith('"')) {
+              argumentsList.push(value.slice(1, -1));
+            } else if (value) {
+              argumentsList.push(...value.split(" "));
+            }
+          }
+          if (gameId) argumentsList.push("--game", gameId);
           window.easyrpgPlayer = await createEasyRpgPlayer({
-            game: undefined,
-            saveFs: undefined,
+            engineName: "@PLAYER_JS_OUTPUT_NAME@",
+            jspi: "@PLAYER_WEB_JSPI@" === "ON",
+            game: gameId ?? "",
+            gameUrl: "@PLAYER_JS_GAME_URL@",
+            arguments: argumentsList,
+            netplayEndpoint: query.has("netplay-endpoint")
+              ? new URL(query.get("netplay-endpoint"), document.baseURI).href
+              : undefined,
+            recordingUploadUrl: query.has("recording-upload-url")
+              ? new URL(query.get("recording-upload-url"), document.baseURI).href
+              : undefined,
+            replayUrl: query.has("replay-url")
+              ? new URL(query.get("replay-url"), document.baseURI).href
+              : undefined,
+            fullscreenElement: viewport,
+            audioProfile: query.get("audio-profile"),
+            onExit() {
+              clearInterval(saveHintPollId);
+              document.getElementById("controls-saves").disabled = true;
+            },
+            onEndImage(blob) {
+              const image = document.createElement("img");
+              image.id = canvas.id;
+              image.src = URL.createObjectURL(blob);
+              image.onload = () => URL.revokeObjectURL(image.src);
+              canvas.replaceWith(image);
+            },
           });
-          easyrpgPlayer.initApi();
           setupSaveManager();
           canvas.focus();
           document.getElementById("boot").classList.add("done");
@@ -660,7 +696,10 @@
 
       // Focus the canvas on hover/click so keyboard input reaches the game
       // (e.g. when embedded in another page)
-      canvas.addEventListener("mouseenter", () => canvas.focus());
+      canvas.addEventListener("mouseenter", () => {
+        if (document.querySelector("dialog[open]")?.contains(document.activeElement)) return;
+        canvas.focus();
+      });
       canvas.addEventListener("click", () => canvas.focus());
 
       // Buttons grab focus when clicked and would swallow the arrow keys;
@@ -716,7 +755,7 @@
           // its Space/arrow/Tab navigation alone. The game engine reads
           // keys only from #canvas, which has lost focus to the dialog
           // anyway, so there is nothing to suppress here.
-          if (saveDialog.open) return;
+          if (document.activeElement !== canvas) return;
           if (preventNativeKeys.includes(event.key)) {
             event.preventDefault();
           }
@@ -906,49 +945,18 @@
         setupSaveHint();
       }
 
-      function openSaveDialog() {
+      async function openSaveDialog() {
         if (saveDialog.open) return;
-        renderSaveSlots();
         saveDialog.showModal();
+        await renderSaveSlots();
       }
 
-      /**
-       * Absolute path of the IDBFS-backed save directory, mounted at `Save`
-       * inside the running game's working directory
-       */
-      function getSavePath() {
-        return `${easyrpgPlayer.FS.cwd()}/Save`;
-      }
-
-      /**
-       * Map each populated save slot to its modification time in ms. An
-       * empty or not-yet-mounted directory yields an empty map.
-       *
-       * @returns {Map<number, number>}
-       */
-      function readSaveSlots() {
-        const slots = new Map();
-        try {
-          const savePath = getSavePath();
-          for (const entry of easyrpgPlayer.FS.readdir(savePath)) {
-            const match = /^Save(\d{2})\.lsd$/i.exec(entry);
-            if (!match) continue;
-            const { mtime } = easyrpgPlayer.FS.stat(`${savePath}/${entry}`);
-            slots.set(Number(match[1]), mtime.getTime());
-          }
-        } catch {
-          // The save directory does not exist until the first save
-        }
-        return slots;
-      }
-
-      function renderSaveSlots() {
-        const slots = readSaveSlots();
+      async function renderSaveSlots() {
+        const {slots, count} = await easyrpgPlayer.api.listSavegames();
         const saveList = document.getElementById("save-list");
         saveList.replaceChildren();
-        const slotCount = easyrpgPlayer.api.getMaxSaveFiles();
-        for (let slot = 1; slot <= slotCount; slot++) {
-          saveList.append(createSaveRow(slot, slots.get(slot)));
+        for (let slot = 1; slot <= count; slot++) {
+          saveList.append(createSaveRow(slot, slots[slot]));
         }
       }
 
@@ -1038,8 +1046,9 @@
         const success = await easyrpgPlayer.api.uploadSavegame(slot);
         if (success) {
           // An upload is not an in-game save, so it must not trigger the backup hint.
-          saveSlotBaseline?.set(slot, readSaveSlots().get(slot));
-          renderSaveSlots();
+          const {slots} = await easyrpgPlayer.api.listSavegames();
+          saveSlotBaseline?.set(slot, slots[slot]);
+          await renderSaveSlots();
         }
       }
 
@@ -1070,8 +1079,9 @@
        * Compare the current slots against the first observed snapshot; a
        * new or freshly overwritten slot reveals the hint once
        */
-      function pollForNewSave() {
-        const currentSlots = readSaveSlots();
+      async function pollForNewSave() {
+        const {slots} = await easyrpgPlayer.api.listSavegames();
+        const currentSlots = new Map(Object.entries(slots).map(([slot, timestamp]) => [Number(slot), timestamp]));
         if (saveSlotBaseline === undefined) {
           // The first read is the baseline, never itself a "new save"
           saveSlotBaseline = currentSlots;

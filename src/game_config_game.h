@@ -39,6 +39,7 @@ struct Game_ConfigGame {
 	StringConfigParam engine_str{ "Engine", "", "Game", "Engine", std::string() };
 	StringConfigParam engine_path{ "Engine Path", "Sets the executable to be used by the engine auto-detection", "Game", "EnginePath", std::string() };
 	BoolConfigParam fake_resolution{ "Fake Metrics", "Makes games run on higher resolutions (with some success)", "Game", "FakeResolution", false };
+	bool netplay_enabled = false;
 	BoolConfigParam patch_easyrpg{ "EasyRPG", "EasyRPG Engine Extensions", "Patch", "EasyRPG", false };
 	BoolConfigParam patch_destiny{ "Destiny Patch", "", "Patch", "Destiny", false };
 	BoolConfigParam patch_dynrpg{ "DynRPG", "", "Patch", "DynRPG", false };
@@ -81,6 +82,14 @@ struct Game_ConfigGame {
 	bool patch_override = false;
 
 	int engine = 0;
+
+	// Project runtime settings from RPG_RT.ini, independent of patch detection.
+	bool maniac_pf = false;
+	int maniac_steps_per_frame = 0;
+
+	int GetManiacExecutionLimit() const {
+		return maniac_steps_per_frame > 0 ? maniac_steps_per_frame : maniac_pf ? 200000 : 10000;
+	}
 
 	/**
 	 * Initializes a game config from the config file in the game directory, then loads command line arguments.

@@ -17,6 +17,8 @@
 
 // Headers
 #include <cmath>
+#include <cstring>
+#include <iterator>
 #include "bitmap.h"
 #include <lcf/data.h>
 #include "player.h"
@@ -26,6 +28,8 @@
 #include "game_system.h"
 #include "game_variables.h"
 #include "game_map.h"
+#include "game_player.h"
+#include "main_data.h"
 #include "output.h"
 #include "utils.h"
 #include "options.h"
@@ -38,6 +42,9 @@
 #include "baseui.h"
 #include "filefinder.h"
 #include "movie_player.h"
+#ifdef EMSCRIPTEN
+#  include "async_handler.h"
+#endif
 
 Game_Screen::Game_Screen()
 {
@@ -52,6 +59,7 @@ void Game_Screen::SetSaveData(lcf::rpg::SaveScreen screen)
 	CancelBattleAnimation();
 
 	data = std::move(screen);
+	zoom_initialized = data.maniac_zoom_layer != 0;
 }
 
 void Game_Screen::InitGraphics() {
@@ -64,6 +72,7 @@ void Game_Screen::InitGraphics() {
 				data.battleanim_global,
 				data.battleanim_frame);
 	}
+	RestoreManiacAnimations();
 }
 
 void Game_Screen::OnMapChange() {
@@ -91,10 +100,15 @@ void Game_Screen::OnMapChange() {
 	movie_res_x = 0;
 	movie_res_y = 0;
 	movie_finished = false;
+#ifdef EMSCRIPTEN
+	movie_pending = false;
+#endif
 	StopMovie(false);
 
 	data.battleanim_active = false;
 	animation.reset();
+	maniac_animations.clear();
+	data.easyrpg_maniac_animations.clear();
 }
 
 void Game_Screen::TintScreen(int r, int g, int b, int s, int tenths) {
@@ -166,6 +180,63 @@ void Game_Screen::ShakeEnd() {
 	// RPG_RT does not turn off the continuous shake flag when shake is disabled.
 }
 
+int Game_Screen::ZoomScreen(int x, int y, int scale, int frames, int layer) {
+	const int width = Player::screen_width;
+	const int height = Player::screen_height;
+	if (layer < 1) {
+		x = width / 2;
+		y = height / 2;
+		scale = 100;
+	}
+	const auto limit_center = [&](int value, int size) {
+		// Native arithmetic wraps the screen-size product to signed 32 bits.
+		const uint32_t product = static_cast<uint32_t>(size) * static_cast<uint32_t>(scale);
+		int32_t signed_product;
+		std::memcpy(&signed_product, &product, sizeof(product));
+		const int quarter = (signed_product / 100 - size) / 4;
+		const int low = size / 2 - quarter;
+		const int high = size / 2 + quarter;
+		// At scales below 100 the bounds are reversed in RPG_RT.
+		return value < low ? low : value <= high ? value : high;
+	};
+	if (!zoom_initialized) {
+		data.maniac_zoom_current_x = width / 2;
+		data.maniac_zoom_current_y = height / 2;
+		data.maniac_zoom_current_scale = 100.0;
+		zoom_initialized = true;
+	}
+	data.maniac_zoom_finish_x = limit_center(x, width);
+	data.maniac_zoom_finish_y = limit_center(y, height);
+	data.maniac_zoom_finish_scale = scale;
+	data.maniac_zoom_time_left = std::max(1, frames);
+	data.maniac_zoom_layer = layer;
+	return data.maniac_zoom_time_left;
+}
+
+Rect Game_Screen::GetZoomSourceRect(const Bitmap& dst) const {
+	const double scale = std::max(100.0, data.maniac_zoom_current_scale);
+	const double width = dst.GetWidth() * 100.0 / scale;
+	const double height = dst.GetHeight() * 100.0 / scale;
+	const double x = data.maniac_zoom_current_x < 0 && Main_Data::game_player
+		? Main_Data::game_player->GetScreenX() : data.maniac_zoom_current_x;
+	const double y = data.maniac_zoom_current_y < 0 && Main_Data::game_player
+		? Main_Data::game_player->GetScreenY() : data.maniac_zoom_current_y;
+	return Rect(
+		std::clamp(static_cast<int>(x - width / 2), 0, static_cast<int>(dst.GetWidth() - width)),
+		std::clamp(static_cast<int>(y - height / 2), 0, static_cast<int>(dst.GetHeight() - height)),
+		static_cast<int>(width), static_cast<int>(height));
+}
+
+void Game_Screen::DrawZoom(Bitmap& dst) {
+	const auto source_rect = GetZoomSourceRect(dst);
+	if (source_rect.IsEmpty() || source_rect == dst.GetRect()) return;
+	if (!zoom_buffer || zoom_buffer->GetRect() != dst.GetRect()) {
+		zoom_buffer = Bitmap::Create(dst.GetWidth(), dst.GetHeight(), false);
+	}
+	zoom_buffer->Blit(0, 0, dst, dst.GetRect(), Opacity::Opaque(), Bitmap::BlendMode::NormalWithoutAlpha);
+	dst.StretchBlit(dst.GetRect(), *zoom_buffer, source_rect, Opacity::Opaque(), Bitmap::BlendMode::NormalWithoutAlpha);
+}
+
 void Game_Screen::SetWeatherEffect(int type, int strength) {
 	// Some games call weather effects in a parallel process
 	// This causes issues in the rendering (weather rendered too fast)
@@ -183,12 +254,37 @@ bool Game_Screen::PlayMovie(std::string filename,
 		return true;
 	}
 
+#ifdef EMSCRIPTEN
+	const bool same_pending_movie = movie_pending && movie_filename == filename;
+	if (!same_pending_movie) {
+		movie_finished = false;
+	}
+#else
+	movie_finished = false;
+#endif
+
 	movie_filename = std::move(filename);
 	movie_pos_x = pos_x;
 	movie_pos_y = pos_y;
 	movie_res_x = res_x;
 	movie_res_y = res_y;
-	movie_finished = false;
+
+#ifdef EMSCRIPTEN
+	auto* movie_request = AsyncHandler::RequestFile("Movie", movie_filename);
+	if (!movie_request->IsReady()) {
+		movie_pending = true;
+		movie_request->Start();
+		return true;
+	}
+
+	movie_pending = false;
+
+	if (!movie_request->IsSuccess()) {
+		Output::Warning("Couldn't play movie: {}. Movie file could not be downloaded.", movie_filename);
+		movie_filename.clear();
+		return false;
+	}
+#endif
 
 	auto movie_path = FileFinder::FindMovie(movie_filename);
 	if (movie_path.empty()) {
@@ -197,8 +293,13 @@ bool Game_Screen::PlayMovie(std::string filename,
 		return false;
 	}
 
-#ifdef HAVE_ANDROID_MOVIE_PLAYER
-	auto full_path = movie_path;
+	return OpenMovie(std::move(movie_path));
+}
+
+bool Game_Screen::OpenMovie(std::string movie_path) {
+	#ifdef HAVE_ANDROID_MOVIE_PLAYER
+	// Document-provider resources need the game filesystem stream.
+	const auto& full_path = movie_path;
 #else
 	auto full_path = FileFinder::MakePath(FileFinder::GetFullFilesystemPath(FileFinder::Game()), movie_path);
 #endif
@@ -223,7 +324,7 @@ bool Game_Screen::PlayMovie(std::string filename,
 	Output::Debug("Playing movie: {} pos=({}, {}) size=({}x{}) source={}",
 		movie_filename, movie_pos_x, movie_pos_y, movie_res_x, movie_res_y, movie_path);
 	UpdateMovie();
-	return movie_player->IsPlaying();
+	return true;
 }
 
 bool Game_Screen::IsMoviePlaying() const {
@@ -283,9 +384,9 @@ void Game_Screen::InitParticles(int num_particles) {
 		// RPG_RT always initializes all particles to these values on startup.
 		// This can cause minor visual glitches for the first few frames the
 		// first time you start the sandstorm effect. We're bug compatible with RPG_RT.
-		p.t = Rand::GetRandomNumber(0, 39);
-		p.x = Rand::GetRandomNumber(0, GetPanLimitX() / 16 - 1);
-		p.y = Rand::GetRandomNumber(0, GetPanLimitY() / 16 - 1);
+		p.t = Rand::GetVisualRandomNumber(0, 39);
+		p.x = Rand::GetVisualRandomNumber(0, GetPanLimitX() / 16 - 1);
+		p.y = Rand::GetVisualRandomNumber(0, GetPanLimitY() / 16 - 1);
 	}
 }
 
@@ -297,8 +398,8 @@ void Game_Screen::UpdateRain() {
 			p.x -= 1;
 		} else if (Rand::PercentChance(10)) {
 			p.t = 12;
-			p.x = Rand::GetRandomNumber(0, GetPanLimitX() / 16 - 1);
-			p.y = Rand::GetRandomNumber(0, GetPanLimitY() / 16 - 1);
+			p.x = Rand::GetVisualRandomNumber(0, GetPanLimitX() / 16 - 1);
+			p.y = Rand::GetVisualRandomNumber(0, GetPanLimitY() / 16 - 1);
 		}
 	}
 }
@@ -307,12 +408,12 @@ void Game_Screen::UpdateSnow() {
 	for (auto& p: particles) {
 		if (p.t > 0) {
 			--p.t;
-			p.x -= Rand::GetRandomNumber(0, 1);
-			p.y += Rand::GetRandomNumber(2, 3);
+			p.x -= Rand::GetVisualRandomNumber(0, 1);
+			p.y += Rand::GetVisualRandomNumber(2, 3);
 		} else if (Rand::PercentChance(5)) {
 			p.t = 30;
-			p.x = Rand::GetRandomNumber(0, GetPanLimitX() / 16 - 1);
-			p.y = Rand::GetRandomNumber(0, GetPanLimitY() / 16 - 1);
+			p.x = Rand::GetVisualRandomNumber(0, GetPanLimitX() / 16 - 1);
+			p.y = Rand::GetVisualRandomNumber(0, GetPanLimitY() / 16 - 1);
 		}
 	}
 }
@@ -347,7 +448,7 @@ void Game_Screen::UpdateSandstorm() {
 
 			auto c = std::cos(dist(rng));
 			auto s = std::sin(dist(rng));
-			auto d = Rand::GetRandomNumber(16, 95);
+			auto d = Rand::GetVisualRandomNumber(16, 95);
 
 			p.x = static_cast<int>(d * c * 2.0f) * Player::screen_width / 320 + Player::screen_width / 2;
 			p.y = static_cast<int>(d * s) * Player::screen_height / 240;
@@ -395,6 +496,9 @@ void Game_Screen::UpdateMovie() {
 	if (movie_player) {
 		movie_player->Update(GetMovieOutputRect());
 		if (!movie_player->IsPlaying()) {
+			if (movie_player->HasError()) {
+				Output::Warning("Couldn't play movie: {}. Video playback backend failed.", movie_filename);
+			}
 			StopMovie(true);
 		}
 	}
@@ -407,6 +511,9 @@ void Game_Screen::StopMovie(bool finished) {
 	}
 
 	movie_finished = finished;
+#ifdef EMSCRIPTEN
+	movie_pending = false;
+#endif
 	movie_filename.clear();
 }
 
@@ -472,12 +579,19 @@ void Game_Screen::UpdateWeather() {
 
 void Game_Screen::Update() {
 	UpdateScreenEffects();
+	if (data.maniac_zoom_time_left > 0) {
+		const double step = 1.0 / data.maniac_zoom_time_left;
+		data.maniac_zoom_current_x += (data.maniac_zoom_finish_x - data.maniac_zoom_current_x) * step;
+		data.maniac_zoom_current_y += (data.maniac_zoom_finish_y - data.maniac_zoom_current_y) * step;
+		data.maniac_zoom_current_scale += (data.maniac_zoom_finish_scale - data.maniac_zoom_current_scale) * step;
+		--data.maniac_zoom_time_left;
+	}
 	UpdateMovie();
 	UpdateWeather();
 	UpdateBattleAnimation();
 }
 
-int Game_Screen::ShowBattleAnimation(int animation_id, int target_id, bool global, int start_frame) {
+int Game_Screen::ShowBattleAnimation(int animation_id, int target_id, bool global, int start_frame, bool invert) {
 	const lcf::rpg::Animation* anim = lcf::ReaderUtil::GetElement(lcf::Data::animations, animation_id);
 	if (!anim) {
 		Output::Warning("ShowBattleAnimation: Invalid battle animation ID {}", animation_id);
@@ -498,6 +612,7 @@ int Game_Screen::ShowBattleAnimation(int animation_id, int target_id, bool globa
 	data.battleanim_frame = start_frame;
 
 	animation.reset(new BattleAnimationMap(*anim, *chara, global));
+	animation->SetInvert(invert);
 
 	if (start_frame) {
 		animation->SetFrame(start_frame);
@@ -506,7 +621,132 @@ int Game_Screen::ShowBattleAnimation(int animation_id, int target_id, bool globa
 	return animation->GetFrames();
 }
 
+void Game_Screen::SetManiacAnimationBufferCount(int count) {
+	count = std::clamp(count, 1, 1000);
+	// Empty slots are implicit; growing the native pool starts no animation.
+	while (!maniac_animations.empty()) {
+		auto last = std::prev(maniac_animations.end());
+		if (last->first < count) break;
+		maniac_animations.erase(last);
+	}
+	SaveManiacAnimations();
+}
+
+int Game_Screen::ShowManiacBattleAnimation(int buffer, const ManiacAnimationParams& params, int start_frame) {
+	buffer = std::clamp(buffer, 0, 999);
+	if (params.mode < 0 || params.mode > 4 || start_frame < 0) {
+		Output::Warning("ShowBattleAnimation: Invalid Maniac mode or frame");
+		return 0;
+	}
+	if (params.animation_id == 0) {
+		maniac_animations.erase(buffer);
+		SaveManiacAnimations();
+		return 0;
+	}
+	const auto* anim = lcf::ReaderUtil::GetElement(lcf::Data::animations, params.animation_id);
+	if (!anim) {
+		Output::Warning("ShowBattleAnimation: Invalid battle animation ID {}", params.animation_id);
+		return 0;
+	}
+	auto effect = std::make_unique<BattleAnimationMap>(*anim, params);
+	if (!effect->RefreshTarget()) {
+		Output::Warning("ShowBattleAnimation: Invalid target event ID {}", params.target_id);
+		return 0;
+	}
+	if (start_frame > 0) {
+		effect->SetFrame(std::min(start_frame, effect->GetFrames()));
+	}
+	auto previous = maniac_animations.find(buffer);
+	if (previous != maniac_animations.end()
+			&& previous->second->GetManiacParams().keep
+			&& previous->second->GetManiacParams().animation_id == params.animation_id) {
+		effect->SetBitmap(previous->second->GetBitmap());
+	}
+	const int frames = effect->GetFrames() - effect->GetFrame();
+	maniac_animations[buffer] = std::move(effect);
+	SaveManiacAnimations();
+	return frames;
+}
+
+void Game_Screen::SaveManiacAnimations() {
+	// Version 2 adds the SELF bank's logical identity to each saved animation.
+	auto& out = data.easyrpg_maniac_animations;
+	out.clear();
+	if (maniac_animations.empty()) {
+		return;
+	}
+	out.push_back(2);
+	for (const auto& entry : maniac_animations) {
+		const auto& effect = *entry.second;
+		const auto& p = effect.GetManiacParams();
+		out.insert(out.end(), {entry.first, p.animation_id, p.mode, p.target_id,
+			p.x, p.y, p.x_mode, p.y_mode, p.invert ? 1 : 0, p.keep ? 1 : 0,
+			effect.GetFrame(), effect.GetPositionX(), effect.GetPositionY(), 0,
+			p.self_scope, p.self_map_id, p.self_event_id});
+	}
+}
+
+void Game_Screen::RestoreManiacAnimations() {
+	const auto saved = data.easyrpg_maniac_animations;
+	maniac_animations.clear();
+	if (saved.empty()) {
+		return;
+	}
+	const size_t record_size = saved[0] == 1 ? 14 : 17;
+	if ((saved[0] != 1 && saved[0] != 2) || (saved.size() - 1) % record_size != 0) {
+		Output::Warning("Invalid saved Maniac animation data");
+		data.easyrpg_maniac_animations.clear();
+		return;
+	}
+	for (size_t i = 1; i < saved.size(); i += record_size) {
+		ManiacAnimationParams p;
+		p.animation_id = saved[i + 1]; p.mode = saved[i + 2]; p.target_id = saved[i + 3];
+		p.x = saved[i + 4]; p.y = saved[i + 5];
+		p.x_mode = saved[i + 6]; p.y_mode = saved[i + 7];
+		p.invert = saved[i + 8] != 0; p.keep = saved[i + 9] != 0;
+		if (saved[0] == 2) {
+			p.self_scope = saved[i + 14];
+			p.self_map_id = saved[i + 15];
+			p.self_event_id = saved[i + 16];
+		} else if (p.mode == 4) {
+			if (p.x_mode < 0 || p.x_mode > 1 || p.y_mode < 0 || p.y_mode > 1) {
+				Output::Warning("Invalid saved Maniac animation binding mode");
+				continue;
+			}
+			// Version 1 has no SELF identity. Preserve its valid global bindings;
+			// do not infer a bank for previously unsupported SELF animation data.
+			if (p.x_mode == 1) p.x = Main_Data::game_variables->Get(p.x);
+			if (p.y_mode == 1) p.y = Main_Data::game_variables->Get(p.y);
+		}
+		p.x_mode = 0; p.y_mode = 0;
+		const int buffer = std::clamp(saved[i], 0, 999);
+		ShowManiacBattleAnimation(buffer, p, saved[i + 10]);
+		auto it = maniac_animations.find(buffer);
+		if (it != maniac_animations.end()) {
+			it->second->SetPosition(saved[i + 11], saved[i + 12]);
+		}
+	}
+	SaveManiacAnimations();
+}
+
 void Game_Screen::UpdateBattleAnimation() {
+	for (auto it = maniac_animations.begin(); it != maniac_animations.end();) {
+		auto& effect = *it->second;
+		if (!effect.RefreshTarget()) {
+			it = maniac_animations.erase(it);
+			continue;
+		}
+		if (!effect.IsDone()) {
+			effect.Update();
+		}
+		// Cached completed instances retain the bitmap, but do not play or wait.
+		if (effect.IsDone() && !effect.GetManiacParams().keep && !Game_Battle::IsBattleRunning()) {
+			it = maniac_animations.erase(it);
+		} else {
+			++it;
+		}
+	}
+	SaveManiacAnimations();
 	if (animation) {
 		if (!animation->IsDone()) {
 			animation->Update();
@@ -516,12 +756,15 @@ void Game_Screen::UpdateBattleAnimation() {
 		if (animation->IsDone() && !Game_Battle::IsBattleRunning()) {
 			// FIXME: Lifetime is flawed but we need the animation in battle for
 			// SE and flash. Delay destruction until back on the map.
-			CancelBattleAnimation();
+			data.battleanim_active = false;
+			animation.reset();
 		}
 	}
 }
 
 void Game_Screen::CancelBattleAnimation() {
+	maniac_animations.clear();
+	data.easyrpg_maniac_animations.clear();
 	data.battleanim_frame = animation ?
 		animation->GetFrames() : 0;
 	data.battleanim_active = false;
@@ -529,14 +772,23 @@ void Game_Screen::CancelBattleAnimation() {
 }
 
 void Game_Screen::UpdateUnderlyingEventReferences() {
-	if (!IsBattleAnimationWaiting()) {
+	for (auto it = maniac_animations.begin(); it != maniac_animations.end();) {
+		if (!it->second->RefreshTarget()) {
+			it = maniac_animations.erase(it);
+		} else {
+			++it;
+		}
+	}
+	SaveManiacAnimations();
+	if (!animation || !animation->HasTarget()) {
 		return;
 	}
 
 	auto* chara = Game_Character::GetCharacter(data.battleanim_target, data.battleanim_target);
 	if (!chara) {
 		// Event was deleted
-		CancelBattleAnimation();
+		data.battleanim_active = false;
+		animation.reset();
 	} else {
 		animation->SetTarget(*chara);
 	}

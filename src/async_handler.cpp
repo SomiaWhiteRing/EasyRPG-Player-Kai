@@ -141,6 +141,9 @@ namespace {
 
 void AsyncHandler::CreateRequestMapping(const std::string& file) {
 #ifdef __EMSCRIPTEN__
+	// The worker's indexed filesystem already exposes the directory and fetches on open.
+	if (EM_ASM_INT({ return Boolean(Module.directoryMounted); })) return;
+
 	auto f = FileFinder::Game().OpenInputStream(file);
 	if (!f) {
 		Output::Error("Emscripten: Reading index.json failed");
@@ -222,7 +225,6 @@ void AsyncHandler::ClearRequests() {
 			++it;
 		}
 	}
-	async_requests.clear();
 }
 
 FileRequestAsync* AsyncHandler::RequestFile(std::string_view folder_name, std::string_view file_name) {
@@ -266,8 +268,8 @@ void AsyncHandler::SaveFilesystem() {
 #ifdef __EMSCRIPTEN__
 	// Save changed file system
 	EM_ASM({
-		FS.syncfs(function(err) {
-		});
+		if (Module.syncSaves) Module.syncSaves();
+		else FS.syncfs(function(err) {});
 	});
 #endif
 }
@@ -322,6 +324,12 @@ void FileRequestAsync::Start() {
 	state = State_Pending;
 
 #ifdef __EMSCRIPTEN__
+	if (EM_ASM_INT({ return Boolean(Module.directoryMounted); })) {
+		// As on native platforms, the resource consumer opens the file.
+		DownloadDone(true);
+		return;
+	}
+
 	std::string request_path;
 #  ifdef EM_GAME_URL
 	request_path = EM_GAME_URL;
@@ -441,7 +449,7 @@ void FileRequestAsync::DownloadDone(bool success) {
 
 	if (success) {
 #ifdef __EMSCRIPTEN__
-		if (state == State_Pending) {
+		if (state == State_Pending && !EM_ASM_INT({ return Boolean(Module.directoryMounted); })) {
 			// Update directory structure (new file was added)
 			if (FileFinder::Game()) {
 				FileFinder::Game().ClearCache();

@@ -150,7 +150,7 @@ protected:
 	void EndNotification();
 
 	bool IsEscapeAllowed() const = delete; // disable accidental calls to base class version
-	bool IsEscapeAllowedFromOptionWindow() const;
+	bool IsEscapeAllowedFromOptionWindow() const override;
 	bool IsEscapeAllowedFromActorCommand() const;
 
 	bool CheckAnimFlip(Game_Battler* battler);
@@ -229,6 +229,8 @@ protected:
 	int scene_action_substate = 0;
 	int battle_action_state = BattleActionState_Begin;
 	int battle_end_timer = 0;
+	int maniac_battle_end_timer = 0;
+	BattleResult maniac_battle_end_result = BattleResult::Abort;
 
 	std::unique_ptr<Window_ActorSp> sp_window;
 	void RecreateSpWindow(Game_Battler* battler);

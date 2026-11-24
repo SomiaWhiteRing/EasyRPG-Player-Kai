@@ -22,9 +22,12 @@
 #include <csetjmp>
 #include <vector>
 #include <fstream>
+#include <array>
+#include <limits>
 
 #include "output.h"
 #include "image_png.h"
+#include "player.h"
 
 static void read_data(png_structp png_ptr, png_bytep data, png_size_t length) {
 	png_bytep* bufp = (png_bytep*) png_get_io_ptr(png_ptr);
@@ -45,6 +48,179 @@ static void on_png_warning(png_structp, png_const_charp warn_msg) {
 
 static void on_png_error(png_structp, png_const_charp error_msg) {
 	Output::Warning("libpng: {}", error_msg);
+}
+
+struct ImagePNG::PictureLoader::Data {
+	Filesystem_Stream::InputStream stream;
+	png_structp png = nullptr;
+	png_infop info = nullptr;
+	BitmapRef bitmap;
+	std::array<uint32_t, 256> palette{};
+	std::array<Color, 256> straight_palette{};
+	std::vector<uint8_t> row;
+	int next_row = 0;
+	int palette_size = 0;
+	bool transparent = false;
+	bool rgba = false;
+	bool has_transparent = false;
+	bool has_visible = false;
+	bool has_partial_alpha = false;
+	bool complete = false;
+	bool failed = false;
+	~Data() {
+		if (png) {
+			png_destroy_read_struct(&png, info ? &info : nullptr, nullptr);
+		}
+	}
+};
+
+ImagePNG::PictureLoader::PictureLoader() : data(std::make_unique<Data>()) {}
+ImagePNG::PictureLoader::~PictureLoader() = default;
+
+std::unique_ptr<ImagePNG::PictureLoader> ImagePNG::PictureLoader::Create(Filesystem_Stream::InputStream& stream, bool transparent) {
+	if (!stream) {
+		return {};
+	}
+	auto loader = std::unique_ptr<PictureLoader>(new PictureLoader());
+	loader->data->stream = std::move(stream);
+	if (!loader->Init(transparent)) {
+		stream = std::move(loader->data->stream);
+		stream.clear();
+		stream.seekg(0);
+		return {};
+	}
+	return loader;
+}
+
+bool ImagePNG::PictureLoader::Init(bool transparent) {
+	if (Bitmap::pixel_format.bits != 32) {
+		return false;
+	}
+	auto& stream = data->stream;
+	uint8_t signature[8];
+	stream.read(reinterpret_cast<char*>(signature), sizeof(signature));
+	if (stream.gcount() != sizeof(signature) || png_sig_cmp(signature, 0, sizeof(signature))) {
+		return false;
+	}
+	stream.seekg(0);
+	data->transparent = transparent;
+	data->png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, on_png_error, on_png_warning);
+	if (!data->png) {
+		return false;
+	}
+	data->info = png_create_info_struct(data->png);
+	if (!data->info) {
+		return false;
+	}
+	if (setjmp(png_jmpbuf(data->png))) {
+		return false;
+	}
+	png_set_read_fn(data->png, &data->stream, [](png_structp png, png_bytep bytes, png_size_t length) {
+		auto& input = *static_cast<Filesystem_Stream::InputStream*>(png_get_io_ptr(png));
+		input.read(reinterpret_cast<char*>(bytes), length);
+		if (input.gcount() != static_cast<std::streamsize>(length)) {
+			png_error(png, "Truncated picture preload");
+		}
+	});
+	png_read_info(data->png, data->info);
+	png_uint_32 width, height;
+	int depth, type, interlace;
+	png_get_IHDR(data->png, data->info, &width, &height, &depth, &type, &interlace, nullptr, nullptr);
+	// Bound speculative memory and preserve the regular decoder for other PNG types.
+	const auto pixels = static_cast<uint64_t>(width) * height;
+	data->rgba = type == PNG_COLOR_TYPE_RGBA && transparent && Player::IsPatchManiac();
+	if (depth != 8 || (type != PNG_COLOR_TYPE_PALETTE && !data->rgba) || interlace != PNG_INTERLACE_NONE
+			|| pixels < 4 * 1024 * 1024 || pixels > 128 * 1024 * 1024 / 4) {
+		return false;
+	}
+	png_colorp palette = nullptr;
+	if (!data->rgba && !png_get_PLTE(data->png, data->info, &palette, &data->palette_size)) {
+		return false;
+	}
+	png_read_update_info(data->png, data->info);
+	// Every pixel is written before publication; avoid clearing a whole sheet here.
+	auto storage = std::unique_ptr<void, decltype(&std::free)>(std::malloc(pixels * 4), &std::free);
+	if (!storage) {
+		return false;
+	}
+	data->bitmap = Bitmap::Create(storage.get(), width, height, width * 4,
+		transparent ? Bitmap::pixel_format : Bitmap::opaque_pixel_format);
+	pixman_image_set_destroy_function(data->bitmap->bitmap.get(),
+		[](pixman_image_t*, void* buffer) { std::free(buffer); }, storage.get());
+	storage.release();
+	data->bitmap->original_bpp = data->rgba ? 32 : 8;
+	if (Player::IsPatchManiac()) data->bitmap->maniac_pixels.resize(pixels);
+	data->bitmap->SetId(ToString(data->stream.GetName()));
+	data->row.resize(png_get_rowbytes(data->png, data->info));
+	for (int i = 0; i < data->palette_size; ++i) {
+		const auto& color = palette[i];
+		data->straight_palette[i] = Color(color.red, color.green, color.blue, (transparent && i == 0) ? 0 : 255);
+		// RPG pictures use palette index zero as the color key, ignoring PNG tRNS.
+		data->palette[i] = (transparent && i == 0) ? 0
+			: data->bitmap->format.rgba_to_uint32_t(color.red, color.green, color.blue, 255);
+	}
+	return true;
+}
+
+bool ImagePNG::PictureLoader::ReadRows(int count) {
+	if (data->failed || data->complete) {
+		return !data->failed;
+	}
+	if (setjmp(png_jmpbuf(data->png))) {
+		data->failed = true;
+		data->bitmap.reset();
+		return false;
+	}
+	const size_t width = data->bitmap->GetWidth();
+	const int end = data->next_row + std::min(data->bitmap->GetHeight() - data->next_row, count);
+	for (; data->next_row < end; ++data->next_row) {
+		png_read_row(data->png, data->row.data(), nullptr);
+		auto* dst = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(data->bitmap->pixels())
+			+ static_cast<size_t>(data->next_row) * data->bitmap->pitch());
+		auto* straight = data->bitmap->maniac_pixels.empty() ? nullptr
+			: data->bitmap->maniac_pixels.data() + static_cast<size_t>(data->next_row) * width;
+		if (data->rgba) {
+			const auto* rgba = data->row.data();
+			for (size_t x = 0; x < width; ++x, rgba += 4) {
+				auto color = Color(rgba[0], rgba[1], rgba[2], rgba[3]);
+				straight[x] = color;
+				Bitmap::MultiplyAlpha(color.red, color.green, color.blue, color.alpha);
+				dst[x] = data->bitmap->format.rgba_to_uint32_t(color.red, color.green, color.blue, color.alpha);
+				data->has_transparent |= color.alpha == 0;
+				data->has_visible |= color.alpha != 0;
+				data->has_partial_alpha |= color.alpha != 0 && color.alpha != 255;
+			}
+			continue;
+		}
+		for (size_t x = 0; x < width; ++x) {
+			auto index = data->row[x];
+			if (index >= data->palette_size) {
+				png_error(data->png, "Invalid picture palette index");
+			}
+			dst[x] = data->palette[index];
+			if (straight) straight[x] = data->straight_palette[index];
+			bool transparent = data->transparent && index == 0;
+			data->has_transparent |= transparent;
+			data->has_visible |= !transparent;
+		}
+	}
+	if (data->next_row == data->bitmap->GetHeight()) {
+		png_read_end(data->png, nullptr);
+		data->bitmap->image_opacity = data->has_partial_alpha ? ImageOpacity::Alpha_8Bit
+			: !data->has_visible ? ImageOpacity::Transparent
+			: data->has_transparent ? ImageOpacity::Alpha_1Bit : ImageOpacity::Opaque;
+		data->bitmap->read_only = true;
+		data->complete = true;
+	}
+	return true;
+}
+
+bool ImagePNG::PictureLoader::IsComplete() const { return data->complete; }
+BitmapRef ImagePNG::PictureLoader::GetBitmap() const { return data->complete ? data->bitmap : BitmapRef{}; }
+
+BitmapRef ImagePNG::PictureLoader::Finish() {
+	ReadRows(std::numeric_limits<int>::max());
+	return GetBitmap();
 }
 
 static bool ReadPNGWithReadFunction(png_voidp,png_rw_ptr, bool, ImageOut&);
@@ -247,13 +423,13 @@ static void ReadRGBAData(
 }
 
 static void write_data(png_structp out_ptr, png_bytep data, png_size_t len) {
-	reinterpret_cast<Filesystem_Stream::OutputStream*>(png_get_io_ptr(out_ptr))->write(reinterpret_cast<char const*>(data), len);
+	static_cast<std::ostream*>(png_get_io_ptr(out_ptr))->write(reinterpret_cast<char const*>(data), len);
 }
 static void flush_stream(png_structp out_ptr) {
-	reinterpret_cast<Filesystem_Stream::OutputStream*>(png_get_io_ptr(out_ptr))->flush();
+	static_cast<std::ostream*>(png_get_io_ptr(out_ptr))->flush();
 }
 
-bool ImagePNG::Write(std::ostream& os, uint32_t width, uint32_t height, uint32_t* data, bool transparent) {
+bool ImagePNG::Write(std::ostream& os, uint32_t width, uint32_t height, uint32_t* data, bool include_alpha) {
 	png_structp write = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
 	if (!write) {
 		Output::Warning("Bitmap::WritePNG: error in png_create_write");
@@ -280,9 +456,13 @@ bool ImagePNG::Write(std::ostream& os, uint32_t width, uint32_t height, uint32_t
 	}
 
 	png_set_write_fn(write, &os, &write_data, &flush_stream);
+	if (include_alpha) {
+		png_set_compression_level(write, 9);
+		png_set_filter(write, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE);
+	}
 
 	png_set_IHDR(write, info, width, height, 8,
-				 transparent ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
+				 include_alpha ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
 				 PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
 	png_write_info(write, info);
 	png_write_image(write, ptrs);

@@ -33,7 +33,8 @@ public class VirtualButton extends View {
             KEY_5 = KeyEvent.KEYCODE_5, KEY_6 = KeyEvent.KEYCODE_6, KEY_7 = KeyEvent.KEYCODE_7,
             KEY_8 = KeyEvent.KEYCODE_8, KEY_9 = KeyEvent.KEYCODE_9, KEY_PLUS = 157, KEY_MINUS = 156, KEY_MULTIPLY = 155,
             KEY_DIVIDE = 154, KEY_FAST_FORWARD = KeyEvent.KEYCODE_F,
-            KEY_DEBUG_THROUGH = KeyEvent.KEYCODE_CTRL_LEFT, KEY_DEBUG_MENU = KeyEvent.KEYCODE_F9;
+            KEY_DEBUG_THROUGH = KeyEvent.KEYCODE_CTRL_LEFT, KEY_DEBUG_MENU = KeyEvent.KEYCODE_F9,
+            KEY_HISTORY = KeyEvent.KEYCODE_GRAVE;
     // Keep custom buttons distinct from existing presets that use the same Android key codes.
     public static final int CUSTOM_KEY_OFFSET = 1000;
 
@@ -296,6 +297,8 @@ public class VirtualButton extends View {
             charButton = 'M';
         } else if (keyCode == KEY_DEBUG_THROUGH) {
             charButton = 'T';
+        } else if (keyCode == KEY_HISTORY) {
+            charButton = 'H';
         } else {
             charButton = '?';
         }

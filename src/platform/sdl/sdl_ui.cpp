@@ -527,7 +527,8 @@ void SdlUi::ProcessKeyDownEvent(SDL_Event &evnt) {
 	}
 
 	// Update key state
-	keys[SdlKey2InputKey(evnt.key.keysym.sym)] = true;
+	const auto key = SdlKey2InputKey(evnt.key.keysym.sym);
+	if (key != Input::Keys::NONE) keys.set(key, true);
 #else
 	/* unused */
 	(void) evnt;
@@ -536,7 +537,8 @@ void SdlUi::ProcessKeyDownEvent(SDL_Event &evnt) {
 
 void SdlUi::ProcessKeyUpEvent(SDL_Event &evnt) {
 #if defined(USE_KEYBOARD) && defined(SUPPORT_KEYBOARD)
-	keys[SdlKey2InputKey(evnt.key.keysym.sym)] = false;
+	const auto key = SdlKey2InputKey(evnt.key.keysym.sym);
+	if (key != Input::Keys::NONE) keys.set(key, false);
 #else
 	/* unused */
 	(void) evnt;
@@ -660,6 +662,8 @@ Input::Keys::InputKey SdlKey2InputKey(SDLKey sdlkey) {
 		case SDLK_y				: return Input::Keys::Y;
 		case SDLK_z				: return Input::Keys::Z;
 		case SDLK_BACKQUOTE	: return Input::Keys::BACKTICK;
+		case SDLK_EQUALS		: return Input::Keys::EQUALS;
+		case SDLK_MINUS		: return Input::Keys::MINUS;
 		case SDLK_LSUPER		: return Input::Keys::LOS;
 		case SDLK_RSUPER		: return Input::Keys::ROS;
 		case SDLK_MENU			: return Input::Keys::MENU;

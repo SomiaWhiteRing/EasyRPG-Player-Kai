@@ -23,6 +23,22 @@
 #include "filesystem_stream.h"
 
 namespace ImagePNG {
+	class PictureLoader {
+	public:
+		// Takes ownership only for supported pictures. Otherwise rewinds the input for the regular decoder.
+		static std::unique_ptr<PictureLoader> Create(Filesystem_Stream::InputStream& stream, bool transparent);
+		~PictureLoader();
+		bool ReadRows(int count);
+		bool IsComplete() const;
+		BitmapRef GetBitmap() const;
+		BitmapRef Finish();
+	private:
+		struct Data;
+		PictureLoader();
+		bool Init(bool transparent);
+		std::unique_ptr<Data> data;
+	};
+
 	bool Read(const void* buffer, bool transparent, ImageOut& output);
 	bool Read(Filesystem_Stream::InputStream& is, bool transparent, ImageOut& output);
 	bool Write(std::ostream& os, uint32_t width, uint32_t height, uint32_t* data, bool transparent);

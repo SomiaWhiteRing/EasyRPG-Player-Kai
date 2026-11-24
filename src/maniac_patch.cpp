@@ -17,27 +17,86 @@
 
 #include "maniac_patch.h"
 
-#include "bitmap.h"
-#include "filesystem_stream.h"
+#include "async_handler.h"
+#include "filefinder.h"
+#include "game_strings.h"
 #include "input.h"
 #include "game_actors.h"
 #include "game_interpreter_control_variables.h"
 #include "game_map.h"
 #include "game_interpreter.h"
+#include "game_maniac_self_variables.h"
 #include "game_party.h"
 #include "game_switches.h"
 #include "game_variables.h"
 #include "main_data.h"
+#include "maniac_original_save.h"
 #include "output.h"
-#include "pixel_format.h"
 #include "player.h"
 
 #include <lcf/reader_lcf.h>
 #include <lcf/reader_util.h>
 #include <lcf/writer_lcf.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <new>
+#include <stdexcept>
 #include <vector>
 
+/*
+The native runtime has additional malformed-stream and slot-zero behavior that
+is not reproduced here. EasyRPG Extensions retain their existing policy for
+in-place assignments.
+*/
+
 namespace {
+	bool global_save_opened = false;
+	int32_t generated_common_name_cache = 0;
+	// Keep a snapshot: assignments may change storage used by the input span.
+	// Most event expressions fit here; larger records still use dynamic storage.
+	struct ExpressionBytecode {
+		std::array<uint8_t, 256> local;
+		std::vector<uint8_t> extra;
+		uint8_t* data;
+		size_t length;
+
+		explicit ExpressionBytecode(Span<const int32_t> words) : length(words.size() * 4) {
+			if (length > local.size()) {
+				extra.resize(length);
+				data = extra.data();
+			} else {
+				data = local.data();
+			}
+#ifdef WORDS_BIGENDIAN
+			for (size_t i = 0; i < words.size(); ++i) {
+				const auto word = static_cast<uint32_t>(words[i]);
+				for (unsigned byte = 0; byte < 4; ++byte) data[i * 4 + byte] = (word >> (byte * 8)) & 0xff;
+			}
+#else
+			if (length) std::memcpy(data, words.data(), length);
+#endif
+		}
+		const uint8_t* begin() const { return data; }
+		const uint8_t* end() const { return data + length; }
+		bool empty() const { return length == 0; }
+	};
+
+	template<typename T>
+	const T* FindLcfStringRecord(std::string_view type, const std::vector<T>& records, int id) {
+		if (!Player::IsPatchManiac()) {
+			return lcf::ReaderUtil::GetElement(records, id);
+		}
+		const auto it = std::find_if(records.begin(), records.end(), [id](const T& record) {
+			return record.ID == id;
+		});
+		if (it == records.end()) {
+			Output::Error("GetLcfData: {} {} was not found.", type, id);
+			return nullptr;
+		}
+		return &*it;
+	}
 	enum class Op {
 		Null = 0,
 		U8,
@@ -48,9 +107,17 @@ namespace {
 		SX32,
 		Var = 8,
 		Switch,
+		SelfVar = 11,
+		SelfSwitch,
 		VarIndirect = 13,
 		SwitchIndirect,
+		SelfVarIndirect = 16,
+		SelfSwitchIndirect,
 		Array = 19,
+		Abs = 20,
+		AbsAlternate,
+		SelfAddress,
+		SelfAddressAlternate,
 		Negate = 24,
 		Not,
 		Flip,
@@ -114,683 +181,653 @@ namespace {
 		ArrayMin,
 		ArrayMax
 	};
-
-	bool global_save_opened = false;
 }
+
+int32_t NegativeAbs32(int32_t value);
+int32_t ClampExpressionArithmetic(int64_t value);
+int32_t FromBits(uint32_t bits);
+int32_t Abs32(int32_t value);
+int32_t Negate32(int32_t value);
 
 struct ProcessAssignmentRet {
 	Op op = Op::Null;
-	std::vector<int> ids;
+	int id = 0;
+	const Game_BaseInterpreterContext* interpreter = nullptr;
+	bool prepared_range = false;
 
-	std::vector<int> fetch() const {
-		std::vector<int> res;
-		res.reserve(ids.size());
-		for (int id : ids) {
-			switch (op) {
-			case Op::Var:
-				res.push_back(Main_Data::game_variables->Get(id));
-				break;
-			case Op::Switch:
-				res.push_back(Main_Data::game_switches->GetInt(id));
-				break;
-			case Op::VarIndirect:
-				res.push_back(Main_Data::game_variables->GetIndirect(id));
-				break;
-			case Op::SwitchIndirect:
-				res.push_back(Main_Data::game_switches->GetInt(Main_Data::game_variables->Get(id)));
-				break;
-			default:
-				Output::Warning("Maniac: Expression assignment {} is not a lvalue", static_cast<int>(op));
-				res.push_back(0);
-				break;
-			}
+	int target() const {
+		if (!interpreter) return 0;
+		if (op == Op::VarIndirect || op == Op::SwitchIndirect) return interpreter->ReadVariable(id);
+		if (op == Op::SelfVarIndirect || op == Op::SelfSwitchIndirect) {
+			const int32_t address = Negate32(id);
+			const int32_t value = interpreter->ReadVariable(address);
+			return address < 0 ? NegativeAbs32(value) : value;
 		}
-		return res;
+		return id;
 	}
 
-	std::vector<int> assign(const std::vector<int>& rhs) const {
-		std::vector<int> res;
-		res.reserve(ids.size());
-		for (size_t i = 0; i < ids.size(); ++i) {
-			int id = ids[i];
-			int val = (i < rhs.size()) ? rhs[i] : 0;
-			switch (op) {
-			case Op::Var:
-				Game_Map::SetNeedRefreshForVarChange(id);
-				Main_Data::game_variables->Set(id, val);
-				res.push_back(val);
-				break;
-			case Op::Switch:
-				Game_Map::SetNeedRefreshForSwitchChange(id);
-				Main_Data::game_switches->Set(id, val > 0);
-				res.push_back(val);
-				break;
-			case Op::VarIndirect: {
-				int var = Main_Data::game_variables->GetIndirect(id);
-				Game_Map::SetNeedRefreshForVarChange(var);
-				Main_Data::game_variables->Set(var, val);
-				res.push_back(val);
-				break;
-			}
-			case Op::SwitchIndirect: {
-				int var = Main_Data::game_variables->GetIndirect(id);
-				Game_Map::SetNeedRefreshForSwitchChange(var);
-				Main_Data::game_switches->Set(var, val > 0);
-				res.push_back(val);
-				break;
-			}
-			default:
-				res.push_back(0);
-				break;
-			}
+	int fetch() const {
+		if (!interpreter) return 0;
+		const int address = target();
+		if (address == 0 && (op == Op::Var || op == Op::SelfVar ||
+			op == Op::VarIndirect || op == Op::SelfVarIndirect)) {
+			return Main_Data::game_variables->GetManiacRawSlot(0);
 		}
-		return res;
+		if (address == 0 && (op == Op::Switch || op == Op::SelfSwitch ||
+			op == Op::SwitchIndirect || op == Op::SelfSwitchIndirect)) {
+			return Main_Data::game_switches->GetManiacRawSlot(0);
+		}
+		switch (op) {
+		case Op::Var:
+		case Op::SelfVar:
+		case Op::VarIndirect:
+		case Op::SelfVarIndirect:
+			return interpreter->ReadVariable(address);
+		case Op::Switch:
+		case Op::SelfSwitch:
+		case Op::SwitchIndirect:
+		case Op::SelfSwitchIndirect:
+			return interpreter->ReadSwitch(address);
+		default:
+			Output::Warning("Maniac: Expression assignment {} is not a lvalue", static_cast<int>(op));
+			return 0;
+		}
 	}
 
-	template <typename F>
-	std::vector<int> assign_op(const std::vector<int>& rhs, F&& fn) const {
-		auto current = fetch();
-		std::vector<int> new_vals;
-		new_vals.reserve(current.size());
-		for (size_t i = 0; i < current.size(); ++i) {
-			int val = (i < rhs.size()) ? rhs[i] : 0;
-			new_vals.push_back(fn(current[i], val));
+	int assign(int value, bool compound = false) const {
+		if (!interpreter) return 0;
+		if (Player::HasEasyRpgExtensions()) {
+			Output::Warning("Maniac: Inplace assignments are not allowed in expressions when running in EasyRpg Mode");
+			return fetch();
 		}
-		return assign(new_vals);
+
+		const int address = target();
+		const bool numeric = op == Op::Var || op == Op::SelfVar || op == Op::VarIndirect || op == Op::SelfVarIndirect;
+		const bool boolean = op == Op::Switch || op == Op::SelfSwitch || op == Op::SwitchIndirect || op == Op::SelfSwitchIndirect;
+		const bool maniac = Player::IsPatchManiac();
+		if (!numeric && !boolean) {
+			Output::Warning("Maniac: Expression assignment {} is not a lvalue", static_cast<int>(op));
+			return 0;
+		}
+		// Native 8c730 sign-extends index + 1 before resizing. INT_MAX
+		// therefore fails the vector's maximum-length check before allocation.
+		if (maniac && numeric && !prepared_range && (address == INT32_MAX || address == -INT32_MAX)) {
+			Output::Error("Maniac: Expression vector length exceeds signed index range.");
+		}
+		if (address < 0) {
+			const auto& frame = interpreter->GetFrame();
+			auto* state = Main_Data::game_maniac_self_variables.get();
+			auto* bank = state ? state->Ensure(frame.easyrpg_self_scope,
+				frame.easyrpg_self_map_id, frame.easyrpg_self_event_id) : nullptr;
+			const int64_t slot = -static_cast<int64_t>(address);
+			if (!bank || (!maniac && slot > 1000000)) return 0;
+			if (numeric) {
+				bank->numbers.resize(std::max(bank->numbers.size(), static_cast<size_t>(slot + 1)));
+				bank->numbers[static_cast<size_t>(slot)] = value;
+			} else {
+				bank->switches.resize(std::max(bank->switches.size(), static_cast<size_t>(slot + 1)));
+				bank->switches[static_cast<size_t>(slot)] = value != 0;
+			}
+			Game_Map::SetNeedRefresh(true);
+			return numeric ? value : value != 0;
+		}
+		if (!maniac && address > 1000000) return 0;
+		if (numeric) {
+			if (auto* destination = Main_Data::game_variables->GetManiacWritable(address)) {
+				*destination = value;
+				Game_Map::SetNeedRefreshForVarChange(address);
+				return value;
+			}
+			return 0;
+		}
+		if (address == 0) {
+			if (compound) Main_Data::game_switches->SetManiacRaw(0, value != 0);
+			return value != 0;
+		}
+		Game_Map::SetNeedRefreshForSwitchChange(address);
+		return Main_Data::game_switches->Set(address, value != 0);
+	}
+
+	int apply(int token, int rhs) const {
+		if (token == static_cast<int>(Op::AssignInplace)) return assign(rhs);
+		const int64_t old = fetch();
+		const bool boolean = op == Op::Switch || op == Op::SelfSwitch ||
+			op == Op::SwitchIndirect || op == Op::SelfSwitchIndirect;
+		int32_t result = 0;
+		switch (token) {
+			case 35: result = ClampExpressionArithmetic(old + rhs); break;
+			case 36: result = ClampExpressionArithmetic(old - rhs); break;
+			case 37: result = ClampExpressionArithmetic(old * rhs); break;
+			case 38: result = ClampExpressionArithmetic(old / (rhs == 0 ? 1 : rhs)); break;
+			case 39: result = ClampExpressionArithmetic(old % (rhs == 0 ? 1 : rhs)); break;
+			case 40: result = static_cast<int32_t>(old) | rhs; break;
+			case 41: result = boolean ? (static_cast<int32_t>(old) & (rhs & 0xff)) : (static_cast<int32_t>(old) & rhs); break;
+			case 42: result = boolean ? (old != rhs) : (static_cast<int32_t>(old) ^ rhs); break;
+			case 43: result = FromBits(static_cast<uint32_t>(old) << (static_cast<uint32_t>(rhs) & 31)); break;
+			case 44: result = FromBits(static_cast<uint32_t>(old) >> (static_cast<uint32_t>(rhs) & 31)); break;
+			default: return 0;
+		}
+		return assign(boolean ? result != 0 : result, true);
 	}
 };
 
-std::vector<int> Process(std::vector<int32_t>::iterator& it, std::vector<int32_t>::iterator end, const Game_BaseInterpreterContext& ip, bool execute);
+int EvaluateAssignment(int token, const uint8_t*& it,
+	const uint8_t* end, const Game_BaseInterpreterContext& ip);
+int EvaluateNumericArrayFunction(Fn selector, int32_t base, int32_t raw_count,
+	const Game_BaseInterpreterContext& ip);
+int Process(const uint8_t*& it, const uint8_t* end, const Game_BaseInterpreterContext& ip);
+std::pair<int32_t, int32_t> ProcessPair(const uint8_t*& it, const uint8_t* end, const Game_BaseInterpreterContext& ip);
 
-ProcessAssignmentRet ProcessAssignment(std::vector<int32_t>::iterator& it, std::vector<int32_t>::iterator end, const Game_BaseInterpreterContext& ip, bool execute) {
-	if (it == end) {
-		return { Op::Null, {0} };
+int32_t FromBits(uint32_t bits) {
+	int32_t result;
+	std::memcpy(&result, &bits, sizeof(result));
+	return result;
+}
+
+int32_t Abs32(int32_t value) {
+	return value < 0 ? FromBits(uint32_t{0} - static_cast<uint32_t>(value)) : value;
+}
+
+int32_t NegativeAbs32(int32_t value) {
+	return FromBits(uint32_t{0} - static_cast<uint32_t>(Abs32(value)));
+}
+
+int32_t Negate32(int32_t value) {
+	return FromBits(uint32_t{0} - static_cast<uint32_t>(value));
+}
+
+int32_t ClampExpressionArithmetic(int64_t value) {
+	return static_cast<int32_t>(std::clamp(value,
+		static_cast<int64_t>(Main_Data::game_variables->GetMinValue()),
+		static_cast<int64_t>(Main_Data::game_variables->GetMaxValue())));
+}
+
+int32_t ReadExpressionCount(const uint8_t*& it, const uint8_t* end) {
+	if (it == end) return 0;
+	const int marker = *it++;
+	if (marker < 128) return marker;
+	if (end - it < 4) { it = end; return 0; }
+	const uint32_t bits = static_cast<uint32_t>(*it) |
+		(static_cast<uint32_t>(*(it + 1)) << 8) |
+		(static_cast<uint32_t>(*(it + 2)) << 16) |
+		(static_cast<uint32_t>(*(it + 3)) << 24);
+	it += 4;
+	return FromBits(bits);
+}
+
+void Skip(const uint8_t*& it, const uint8_t* end) {
+	if (it == end) return;
+	const int token = *it++;
+	const auto consume = [&](size_t count) {
+		it += std::min(count, static_cast<size_t>(end - it));
+	};
+	if (token == 1 || token == 4) { consume(1); return; }
+	if (token == 2 || token == 5) { consume(2); return; }
+	if (token == 3 || token == 6) { consume(4); return; }
+	if (token == 19) {
+		const int32_t count = ReadExpressionCount(it, end);
+		for (int32_t i = 0; i < count && it != end; ++i) Skip(it, end);
+		return;
 	}
-
-	auto op = static_cast<Op>(*it);
-	++it;
-
-	switch (op) {
-	case Op::Var:
-	case Op::Switch:
-	case Op::VarIndirect:
-	case Op::SwitchIndirect:
-		return { op, Process(it, end, ip, execute) };
-	default:
-		--it; // back on the op as op is fetched again by Process
-		return { Op::Null, Process(it, end, ip, execute) };
+	if (token == 78) {
+		if (it == end) return;
+		const int selector = *it++;
+		consume(1); // Native structural skip does not consume an extended count.
+		static constexpr int arities[] = {2, 2, 2, 2, 2, 2, 1, 2, 2, 3, 3, 3,
+			2, 2, 1, 3, 3, 3, 3, 4, 2, 2, 2};
+		if (selector >= 0 && selector < static_cast<int>(std::size(arities))) {
+			for (int i = 0; i < arities[selector]; ++i) Skip(it, end);
+		}
+		return;
+	}
+	if (token == 8 || token == 9 || (token >= 11 && token <= 14) || token == 16 || token == 17 ||
+		(token >= 20 && token <= 26)) {
+		Skip(it, end);
+	} else if ((token >= 34 && token <= 44) || (token >= 48 && token <= 67)) {
+		Skip(it, end);
+		Skip(it, end);
+	} else if (token == 72) {
+		Skip(it, end);
+		Skip(it, end);
+		Skip(it, end);
 	}
 }
 
-std::vector<int> Process(std::vector<int32_t>::iterator& it, std::vector<int32_t>::iterator end, const Game_BaseInterpreterContext& ip, bool execute) {
+int Process(const uint8_t*& it, const uint8_t* end, const Game_BaseInterpreterContext& ip) {
+	int value = 0;
+	int imm = 0;
+	int imm2 = 0;
+	int imm3 = 0;
+
 	if (it == end) {
-		return { 0 };
+		return 0;
 	}
 
 	auto op = static_cast<Op>(*it);
 	++it;
 
-	auto eval1 = [&]() {
-		auto r = Process(it, end, ip, execute);
-		return r.empty() ? 0 : r[0];
-	};
-
-	auto eval2 = [&]() {
-		int a = eval1();
-		int b = eval1();
-		return std::make_tuple(a, b);
-	};
-
-	auto eval3 = [&]() {
-		int a = eval1();
-		int b = eval1();
-		int c = eval1();
-		return std::make_tuple(a, b, c);
-	};
-
 	// When entering the switch it is on the first argument
-	switch (op) {
-	case Op::Null:
-		return { 0 };
-	case Op::U8:
-	case Op::UX8:
-		return { *it++ };
-	case Op::U16:
-	case Op::UX16: {
-		uint32_t u0 = *it++;
-		if (it == end) return { 0 };
-		uint32_t u1 = *it++;
-		return { static_cast<int32_t>((u1 << 8) | u0) };
-	}
-	case Op::S32:
-	case Op::SX32: {
-		uint32_t u0 = *it++;
-		if (it == end) return { 0 };
-		uint32_t u1 = *it++;
-		if (it == end) return { 0 };
-		uint32_t u2 = *it++;
-		if (it == end) return { 0 };
-		uint32_t u3 = *it++;
-		uint32_t val = (u3 << 24) | (u2 << 16) | (u1 << 8) | u0;
-		return { static_cast<int32_t>(val) };
-	}
-	case Op::Var: {
-		auto ids = Process(it, end, ip, execute);
-		std::vector<int> res;
-		res.reserve(ids.size());
-		for (int id : ids) {
-			res.push_back(Main_Data::game_variables->Get(id));
+		switch (op) {
+		case Op::Null:
+			return 0;
+		case Op::U8:
+		case Op::UX8:
+			if (it == end) return 0;
+			value = *it++;
+			return value;
+		case Op::U16:
+		case Op::UX16:
+			if (end - it < 2) { it = end; return 0; }
+			imm = *it++;
+			imm2 = *it++;
+			value = (imm2 << 8) + imm;
+			return value;
+		case Op::S32:
+		case Op::SX32:
+			if (end - it < 4) { it = end; return 0; }
+			imm = *it++;
+			imm2 = *it++;
+			imm3 = *it++;
+			value = *it++;
+			return FromBits((static_cast<uint32_t>(value) << 24) |
+				(static_cast<uint32_t>(imm3) << 16) | (static_cast<uint32_t>(imm2) << 8) |
+				static_cast<uint32_t>(imm));
+		case Op::Var:
+			imm = Process(it, end, ip);
+			return ip.ReadVariable(imm);
+		case Op::Switch:
+			imm = Process(it, end, ip);
+			return ip.ReadSwitch(imm);
+		case Op::SelfVar:
+			return ip.ReadVariable(NegativeAbs32(Process(it, end, ip)));
+		case Op::SelfSwitch:
+			return ip.ReadSwitch(NegativeAbs32(Process(it, end, ip)));
+		case Op::VarIndirect:
+			imm = Process(it, end, ip);
+			return ip.ReadVariable(ip.ReadVariable(imm));
+		case Op::SwitchIndirect:
+			imm = Process(it, end, ip);
+			return ip.ReadSwitch(ip.ReadVariable(imm));
+		case Op::SelfVarIndirect:
+			imm = NegativeAbs32(Process(it, end, ip));
+			return ip.ReadVariable(NegativeAbs32(ip.ReadVariable(imm)));
+		case Op::SelfSwitchIndirect:
+			imm = NegativeAbs32(Process(it, end, ip));
+			return ip.ReadSwitch(NegativeAbs32(ip.ReadVariable(imm)));
+		case Op::Array: {
+			const int32_t count = ReadExpressionCount(it, end);
+			for (int32_t i = 0; i < count && it != end; ++i) Process(it, end, ip);
+			return 0;
 		}
-		return res;
-	}
-	case Op::Switch: {
-		auto ids = Process(it, end, ip, execute);
-		std::vector<int> res;
-		res.reserve(ids.size());
-		for (int id : ids) {
-			res.push_back(Main_Data::game_switches->GetInt(id));
-		}
-		return res;
-	}
-	case Op::VarIndirect: {
-		auto ids = Process(it, end, ip, execute);
-		std::vector<int> res;
-		res.reserve(ids.size());
-		for (int id : ids) {
-			res.push_back(Main_Data::game_variables->GetIndirect(id));
-		}
-		return res;
-	}
-	case Op::SwitchIndirect: {
-		auto ids = Process(it, end, ip, execute);
-		std::vector<int> res;
-		res.reserve(ids.size());
-		for (int id : ids) {
-			res.push_back(Main_Data::game_switches->GetInt(Main_Data::game_variables->Get(id)));
-		}
-		return res;
-	}
-	case Op::Array: {
-		int32_t n = *it++;
-		if ((n & 0x80) != 0) {
-			int32_t b0 = *it++;
-			int32_t b1 = *it++;
-			int32_t b2 = *it++;
-			int32_t b3 = *it++;
-			n = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-		}
-		std::vector<int> res;
-		for (int32_t i = 0; i < n; ++i) {
-			auto elem = Process(it, end, ip, execute);
-			res.insert(res.end(), elem.begin(), elem.end());
-		}
-		return res;
-	}
-	case Op::Range: {
-		auto [first, second] = eval2();
-		std::vector<int> res;
-		if (first <= second) {
-			for (int i = first; i <= second; ++i) {
-				res.push_back(i);
+		case Op::Abs:
+		case Op::AbsAlternate:
+			return Abs32(Process(it, end, ip));
+		case Op::SelfAddress:
+		case Op::SelfAddressAlternate:
+			return NegativeAbs32(Process(it, end, ip));
+		case Op::Negate:
+			imm = Process(it, end, ip);
+			return Negate32(imm);
+		case Op::Not:
+			imm = Process(it, end, ip);
+			return imm == 0 ? 1 : 0;
+		case Op::Flip:
+			imm = Process(it, end, ip);
+			return ~imm;
+		case Op::AssignInplace:
+		case Op::AddInplace:
+		case Op::SubInplace:
+		case Op::MulInplace:
+		case Op::DivInplace:
+		case Op::ModInplace:
+		case Op::BitOrInplace:
+		case Op::BitAndInplace:
+		case Op::BitXorInplace:
+		case Op::BitShiftLeftInplace:
+		case Op::BitShiftRightInplace:
+			return EvaluateAssignment(static_cast<int>(op), it, end, ip);
+		case Op::Add:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return ClampExpressionArithmetic(static_cast<int64_t>(imm) + imm2);
+		case Op::Sub:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return ClampExpressionArithmetic(static_cast<int64_t>(imm) - imm2);
+		case Op::Mul:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return ClampExpressionArithmetic(static_cast<int64_t>(imm) * imm2);
+		case Op::Div:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return ClampExpressionArithmetic(static_cast<int64_t>(imm) / (imm2 == 0 ? 1 : imm2));
+		case Op::Mod:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return ClampExpressionArithmetic(static_cast<int64_t>(imm) % (imm2 == 0 ? 1 : imm2));
+		case Op::BitOr:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return imm | imm2;
+		case Op::BitAnd:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return imm & imm2;
+		case Op::BitXor:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return imm ^ imm2;
+		case Op::BitShiftLeft:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return FromBits(static_cast<uint32_t>(imm) << (static_cast<uint32_t>(imm2) & 31));
+		case Op::BitShiftRight:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return FromBits(static_cast<uint32_t>(imm) >> (static_cast<uint32_t>(imm2) & 31));
+		case Op::Equal:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return imm == imm2 ? 1 : 0;
+		case Op::GreaterEqual:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return imm >= imm2 ? 1 : 0;
+		case Op::LessEqual:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return imm <= imm2 ? 1 : 0;
+		case Op::Greater:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return imm > imm2 ? 1 : 0;
+		case Op::Less:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return imm < imm2 ? 1 : 0;
+		case Op::NotEqual:
+			imm = Process(it, end, ip);
+			imm2 = Process(it, end, ip);
+			return imm != imm2 ? 1 : 0;
+		case Op::Or:
+			imm = Process(it, end, ip);
+			if (imm != 0) { Skip(it, end); return 1; }
+			imm2 = Process(it, end, ip);
+			return imm2 != 0 ? 1 : 0;
+		case Op::And:
+			imm = Process(it, end, ip);
+			if (imm == 0) { Skip(it, end); return 0; }
+			imm2 = Process(it, end, ip);
+			return imm2 != 0 ? 1 : 0;
+		case Op::Range:
+			imm = Process(it, end, ip);
+			Process(it, end, ip);
+			return imm;
+		case Op::Subscript:
+			--it;
+			return ProcessPair(it, end, ip).first;
+		case Op::Ternary:
+			imm = Process(it, end, ip);
+			if (imm != 0) {
+				imm2 = Process(it, end, ip);
+				Skip(it, end);
+				return imm2;
 			}
-		} else {
-			for (int i = first; i >= second; --i) {
-				res.push_back(i);
+			Skip(it, end);
+			return Process(it, end, ip);
+		case Op::Function: {
+			const int selector = it == end ? 0 : *it++;
+			const int marker = it == end ? 0 : *it++;
+			if (marker >= 128) it += std::min<size_t>(4, end - it);
+			static constexpr int arities[] = {2, 2, 2, 2, 2, 2, 1, 2, 2, 3, 3, 3,
+				2, 2, 1, 3, 3, 3, 3, 4, 2, 2, 2};
+			if (selector < 0 || selector >= static_cast<int>(std::size(arities))) return 0;
+			std::array<int32_t, 4> args{};
+			for (int i = 0; i < arities[selector]; ++i) args[i] = Process(it, end, ip);
+			switch (static_cast<Fn>(selector)) {
+				case Fn::Rand: return ControlVariables::Random(args[0], args[1]);
+				case Fn::Item: return ControlVariables::Item(args[1], args[0]);
+				case Fn::Event: return ControlVariables::Event(args[1], args[0], ip);
+				case Fn::Actor: return ControlVariables::Actor(args[1], args[0]);
+				case Fn::Party: return ControlVariables::Party(args[1], args[0]);
+				case Fn::Enemy: return ControlVariables::Enemy(args[1], args[0]);
+				case Fn::Misc: return ControlVariables::Other(args[0]);
+				case Fn::Pow: return ControlVariables::Pow(args[0], args[1]);
+				case Fn::Sqrt: return ControlVariables::Sqrt(args[0], args[1]);
+				case Fn::Sin: return ControlVariables::Sin(args[0], args[1], args[2]);
+				case Fn::Cos: return ControlVariables::Cos(args[0], args[1], args[2]);
+				case Fn::Atan2: return ControlVariables::Atan2(args[0], args[1], args[2]);
+				case Fn::Min: return ControlVariables::Min(args[0], args[1]);
+				case Fn::Max: return ControlVariables::Max(args[0], args[1]);
+				case Fn::Abs: return ControlVariables::Abs(args[0]);
+				case Fn::Clamp: return ControlVariables::Clamp(args[0], args[1], args[2]);
+				case Fn::Muldiv: return ControlVariables::Muldiv(args[0], args[1], args[2]);
+				case Fn::Divmul: return ControlVariables::Divmul(args[0], args[1], args[2]);
+				case Fn::Between: return ControlVariables::Between(args[0], args[1], args[2]);
+				case Fn::Lerp: {
+					const double divisor = args[3] == 0 ? 1.0 : static_cast<double>(args[3]);
+					const double value = static_cast<double>(args[0]) +
+						(static_cast<double>(args[1]) - args[0]) * (static_cast<double>(args[2]) / divisor);
+					if (!std::isfinite(value) || value < static_cast<double>(INT32_MIN) || value >= 2147483648.0) {
+						return INT32_MIN;
+					}
+					return static_cast<int32_t>(std::trunc(value));
+				}
+				case Fn::ArraySum:
+				case Fn::ArrayMin:
+				case Fn::ArrayMax:
+					return EvaluateNumericArrayFunction(static_cast<Fn>(selector), args[0], args[1], ip);
+				default:
+					Output::Warning("Maniac: Expression function {} is not implemented", selector);
+					return 0;
 			}
-		}
-		return res;
-	}
-	case Op::Subscript: {
-		auto arr = Process(it, end, ip, execute);
-		int idx = eval1();
-		if (idx >= 0 && idx < static_cast<int>(arr.size())) {
-			return { arr[idx] };
-		} else {
-			return { 0 };
-		}
-	}
-	case Op::Negate:
-		return { -eval1() };
-	case Op::Not:
-		return { !eval1() ? 1 : 0 };
-	case Op::Flip:
-		return { ~eval1() };
-	case Op::AssignInplace: {
-		auto ret = ProcessAssignment(it, end, ip, execute);
-		auto rhs = Process(it, end, ip, execute);
-		if (execute) {
-			return ret.assign(rhs);
-		}
-		return rhs;
-	}
-	case Op::AddInplace: {
-		auto ret = ProcessAssignment(it, end, ip, execute);
-		auto rhs = Process(it, end, ip, execute);
-		if (execute) {
-			return ret.assign_op(rhs, [](int a, int b) {
-				return static_cast<int32_t>(Utils::Clamp<int64_t>(static_cast<int64_t>(a) + b, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
-			});
-		}
-		return { 0 };
-	}
-	case Op::SubInplace: {
-		auto ret = ProcessAssignment(it, end, ip, execute);
-		auto rhs = Process(it, end, ip, execute);
-		if (execute) {
-			return ret.assign_op(rhs, [](int a, int b) {
-				return static_cast<int32_t>(Utils::Clamp<int64_t>(static_cast<int64_t>(a) - b, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
-			});
-		}
-		return { 0 };
-	}
-	case Op::MulInplace: {
-		auto ret = ProcessAssignment(it, end, ip, execute);
-		auto rhs = Process(it, end, ip, execute);
-		if (execute) {
-			return ret.assign_op(rhs, [](int a, int b) {
-				return static_cast<int32_t>(Utils::Clamp<int64_t>(static_cast<int64_t>(a) * b, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
-			});
-		}
-		return { 0 };
-	}
-	case Op::DivInplace: {
-		auto ret = ProcessAssignment(it, end, ip, execute);
-		auto rhs = Process(it, end, ip, execute);
-		if (execute) {
-			return ret.assign_op(rhs, [](int a, int b) { return b == 0 ? a : a / b; });
-		}
-		return { 0 };
-	}
-	case Op::ModInplace: {
-		auto ret = ProcessAssignment(it, end, ip, execute);
-		auto rhs = Process(it, end, ip, execute);
-		if (execute) {
-			return ret.assign_op(rhs, [](int a, int b) { return b == 0 ? 0 : a % b; });
-		}
-		return { 0 };
-	}
-	case Op::BitOrInplace: {
-		auto ret = ProcessAssignment(it, end, ip, execute);
-		auto rhs = Process(it, end, ip, execute);
-		if (execute) {
-			return ret.assign_op(rhs, [](int a, int b) { return a | b; });
-		}
-		return { 0 };
-	}
-	case Op::BitAndInplace: {
-		auto ret = ProcessAssignment(it, end, ip, execute);
-		auto rhs = Process(it, end, ip, execute);
-		if (execute) {
-			return ret.assign_op(rhs, [](int a, int b) { return a & b; });
-		}
-		return { 0 };
-	}
-	case Op::BitXorInplace: {
-		auto ret = ProcessAssignment(it, end, ip, execute);
-		auto rhs = Process(it, end, ip, execute);
-		if (execute) {
-			return ret.assign_op(rhs, [](int a, int b) { return a ^ b; });
-		}
-		return { 0 };
-	}
-	case Op::BitShiftLeftInplace: {
-		auto ret = ProcessAssignment(it, end, ip, execute);
-		auto rhs = Process(it, end, ip, execute);
-		if (execute) {
-			return ret.assign_op(rhs, [](int a, int b) { return a << b; });
-		}
-		return { 0 };
-	}
-	case Op::BitShiftRightInplace: {
-		auto ret = ProcessAssignment(it, end, ip, execute);
-		auto rhs = Process(it, end, ip, execute);
-		if (execute) {
-			return ret.assign_op(rhs, [](int a, int b) { return static_cast<int32_t>(static_cast<uint32_t>(a) >> b); });
-		}
-		return { 0 };
-	}
-	case Op::Add: {
-		auto [first, second] = eval2();
-		return {
-			static_cast<int32_t>(Utils::Clamp<int64_t>(static_cast<int64_t>(first) + second, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()))
-		};
-	}
-	case Op::Sub: {
-		auto [first, second] = eval2();
-		return {
-			static_cast<int32_t>(Utils::Clamp<int64_t>(static_cast<int64_t>(first) - second, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()))
-		};
-	}
-	case Op::Mul: {
-		auto [first, second] = eval2();
-		return {
-			static_cast<int32_t>(Utils::Clamp<int64_t>(static_cast<int64_t>(first) * second, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()))
-		};
-	}
-	case Op::Div: {
-		auto [first, second] = eval2();
-		return {
-			second == 0 ? first : first / second
-		};
-	}
-	case Op::Mod: {
-		auto [first, second] = eval2();
-		return {
-			second == 0 ? 0 : first % second
-		};
-	}
-	case Op::BitOr: {
-		auto [first, second] = eval2();
-		return {
-			first | second
-		};
-	}
-	case Op::BitAnd: {
-		auto [first, second] = eval2();
-		return {
-			first & second
-		};
-	}
-	case Op::BitXor: {
-		auto [first, second] = eval2();
-		return {
-			first ^ second
-		};
-	}
-	case Op::BitShiftLeft: {
-		auto [first, second] = eval2();
-		return {
-			first << second
-		};
-	}
-	case Op::BitShiftRight: {
-		auto [first, second] = eval2();
-		return {
-			static_cast<int32_t>(static_cast<uint32_t>(first) >> second)
-		};
-	}
-	case Op::Equal: {
-		auto [first, second] = eval2();
-		return {
-			first == second ? 1 : 0
-		};
-	}
-	case Op::GreaterEqual: {
-		auto [first, second] = eval2();
-		return {
-			first >= second ? 1 : 0
-		};
-	}
-	case Op::LessEqual: {
-		auto [first, second] = eval2();
-		return {
-			first <= second ? 1 : 0
-		};
-	}
-	case Op::Greater: {
-		auto [first, second] = eval2();
-		return {
-			first > second ? 1 : 0
-		};
-	}
-	case Op::Less: {
-		auto [first, second] = eval2();
-		return {
-			first < second ? 1 : 0
-		};
-	}
-	case Op::NotEqual: {
-		auto [first, second] = eval2();
-		return {
-			first != second ? 1 : 0
-		};
-	}
-	case Op::Or: {
-		auto res_first = Process(it, end, ip, execute);
-		int first = res_first.empty() ? 0 : res_first[0];
-		bool next_execute = execute && (first == 0);
-		auto res_second = Process(it, end, ip, next_execute);
-		int second = res_second.empty() ? 0 : res_second[0];
-		return { (first != 0 || second != 0) ? 1 : 0 };
-	}
-	case Op::And: {
-		auto res_first = Process(it, end, ip, execute);
-		int first = res_first.empty() ? 0 : res_first[0];
-		bool next_execute = execute && (first != 0);
-		auto res_second = Process(it, end, ip, next_execute);
-		int second = res_second.empty() ? 0 : res_second[0];
-		return { (first != 0 && second != 0) ? 1 : 0 };
-	}
-	case Op::Ternary: {
-		auto res_cond = Process(it, end, ip, execute);
-		int cond = res_cond.empty() ? 0 : res_cond[0];
-		auto res_true = Process(it, end, ip, execute && (cond != 0));
-		auto res_false = Process(it, end, ip, execute && (cond == 0));
-		return cond != 0 ? res_true : res_false;
-	}
-	case Op::Function: {
-		int fn = *it++;
-		int argc = *it++;
-		if ((argc & 0x80) != 0) {
-			Output::Warning("Maniac: Expression func long args unsupported");
-			return { 0 };
-		}
-		switch (static_cast<Fn>(fn)) {
-		case Fn::Rand: {
-			if (argc != 2) return { 0 };
-			auto [first, second] = eval2();
-			if (execute) {
-				return {
-					ControlVariables::Random(second, first)
-				};
-			}
-			return { 0 };
-		}
-		case Fn::Item: {
-			if (argc != 2) { return { 0 }; }
-			auto [first, second] = eval2();
-			return {
-				ControlVariables::Item(second, first)
-			};
-		}
-		case Fn::Event: {
-			if (argc != 2) { return { 0 }; }
-			auto [first, second] = eval2();
-			return {
-				ControlVariables::Event(second, first, ip)
-			};
-		}
-		case Fn::Actor: {
-			if (argc != 2) { return { 0 }; }
-			auto [first, second] = eval2();
-			return {
-				ControlVariables::Actor(second, first)
-			};
-		}
-		case Fn::Party: {
-			if (argc != 2) { return { 0 }; }
-			auto [first, second] = eval2();
-			return {
-				ControlVariables::Party(second, first)
-			};
-		}
-		case Fn::Enemy: {
-			if (argc != 2) { return { 0 }; }
-			auto [first, second] = eval2();
-			return {
-				ControlVariables::Enemy(second, first)
-			};
-		}
-		case Fn::Misc: {
-			if (argc != 1) { return { 0 }; }
-			return {
-				ControlVariables::Other(eval1())
-			};
-		}
-		case Fn::Pow: {
-			if (argc != 2) { return { 0 }; }
-			auto [first, second] = eval2();
-			return {
-				ControlVariables::Pow(first, second)
-			};
-		}
-		case Fn::Sqrt: {
-			if (argc != 2) { return { 0 }; }
-			auto [first, second] = eval2();
-			return {
-				ControlVariables::Sqrt(first, second)
-			};
-		}
-		case Fn::Sin: {
-			if (argc != 3) { return { 0 }; }
-			auto [first, second, third] = eval3();
-			return {
-				ControlVariables::Sin(first, second, third)
-			};
-		}
-		case Fn::Cos: {
-			if (argc != 3) { return { 0 }; }
-			auto [first, second, third] = eval3();
-			return {
-				ControlVariables::Cos(first, second, third)
-			};
-		}
-		case Fn::Atan2: {
-			if (argc != 3) { return { 0 }; }
-			auto [first, second, third] = eval3();
-			return {
-				ControlVariables::Atan2(first, second, third)
-			};
-		}
-		case Fn::Min: {
-			if (argc != 2) { return { 0 }; }
-			auto [first, second] = eval2();
-			return {
-				ControlVariables::Min(first, second)
-			};
-		}
-		case Fn::Max: {
-			if (argc != 2) { return { 0 }; }
-			auto [first, second] = eval2();
-			return {
-				ControlVariables::Max(first, second)
-			};
-		}
-		case Fn::Abs: {
-			if (argc != 1) { return { 0 }; }
-			return {
-				ControlVariables::Abs(eval1())
-			};
-		}
-		case Fn::Clamp: {
-			if (argc != 3) { return { 0 }; }
-			auto [first, second, third] = eval3();
-			return {
-				ControlVariables::Clamp(first, second, third)
-			};
-		}
-		case Fn::Muldiv: {
-			if (argc != 3) { return { 0 }; }
-			auto [first, second, third] = eval3();
-			return {
-				ControlVariables::Muldiv(first, second, third)
-			};
-		}
-		case Fn::Divmul: {
-			if (argc != 3) { return { 0 }; }
-			auto [first, second, third] = eval3();
-			return {
-				ControlVariables::Divmul(first, second, third)
-			};
-		}
-		case Fn::Between: {
-			if (argc != 3) { return { 0 }; }
-			auto [first, second, third] = eval3();
-			return {
-				ControlVariables::Between(first, second, third)
-			};
-		}
-		case Fn::Lerp: {
-			if (argc != 4) return { 0 };
-			int a = eval1();
-			int b = eval1();
-			int num = eval1();
-			int den = eval1();
-			if (execute) {
-				return {
-					ControlVariables::Lerp(a, b, num, den)
-				};
-			}
-			return { 0 };
-		}
-		case Fn::ArraySum: {
-			if (argc != 2) return { 0 };
-			auto [first, second] = eval2();
-			if (execute) {
-				return {
-					ControlVariables::ArraySum(first, second)
-				};
-			}
-			return { 0 };
-		}
-		case Fn::ArrayMin: {
-			if (argc != 2) return { 0 };
-			auto [first, second] = eval2();
-			if (execute) {
-				return {
-					ControlVariables::ArrayMin(first, second)
-				};
-			}
-			return { 0 };
-		}
-		case Fn::ArrayMax: {
-			if (argc != 2) return { 0 };
-			auto [first, second] = eval2();
-			if (execute) {
-				return {
-					ControlVariables::ArrayMax(first, second)
-				};
-			}
-			return { 0 };
 		}
 		default:
-			Output::Warning("Maniac: Expression Unknown Func {}", fn);
-			for (int i = 0; i < argc; ++i) {
-				eval1();
+			Output::Warning("Maniac: Expression contains unsupported operation {}", static_cast<int>(op));
+			return 0;
+	}
+}
+
+bool PrepareNumericRange(int low, int high, bool self, const Game_BaseInterpreterContext& ip) {
+	if (low < 0 || (!Player::IsPatchManiac() && high > 1000000)) return false;
+	const bool maniac = Player::IsPatchManiac();
+	const size_t size = static_cast<size_t>(high) + (maniac ? 2 : 1);
+	if (!self) {
+		if (!maniac) return Main_Data::game_variables->GetManiacWritable(high) != nullptr;
+		Main_Data::game_variables->EnsureSize(size - 1); // GLOBAL physical zero is separate.
+		return true;
+	}
+	const auto& frame = ip.GetFrame();
+	auto* state = Main_Data::game_maniac_self_variables.get();
+	auto* bank = state ? state->Ensure(frame.easyrpg_self_scope,
+		frame.easyrpg_self_map_id, frame.easyrpg_self_event_id) : nullptr;
+	if (!bank) return false;
+	bank->numbers.resize(std::max(bank->numbers.size(), size));
+	return true;
+}
+
+int EvaluateNumericArrayFunction(Fn selector, int32_t base, int32_t raw_count,
+		const Game_BaseInterpreterContext& ip) {
+	const int64_t first = std::abs(static_cast<int64_t>(base));
+	const int64_t count = std::max<int64_t>(raw_count, selector == Fn::ArraySum ? 0 : 1);
+	const int64_t prepared_high = first + count;
+	if (!Player::IsPatchManiac() && prepared_high > 1000000) {
+		Output::Warning("Maniac: Expression array function exceeds safe storage limit");
+		return 0;
+	}
+	if (prepared_high >= INT32_MAX) {
+		Output::Error("Maniac: Expression array length exceeds signed index range");
+	}
+	if (!PrepareNumericRange(static_cast<int>(first), static_cast<int>(prepared_high), base < 0, ip)) return 0;
+	uint32_t sum = 0;
+	int32_t extremum = selector == Fn::ArrayMin ? INT32_MAX : INT32_MIN;
+	for (int64_t offset = 0; offset < count; ++offset) {
+		const int32_t id = base < 0 ? NegativeAbs32(static_cast<int32_t>(first + offset))
+			: static_cast<int32_t>(first + offset);
+		const int32_t value = id == 0 && Player::IsPatchManiac()
+			? Main_Data::game_variables->GetManiacRawSlot(0) : ip.ReadVariable(id);
+		if (selector == Fn::ArraySum) sum += static_cast<uint32_t>(value);
+		else if (selector == Fn::ArrayMin) extremum = std::min(extremum, value);
+		else extremum = std::max(extremum, value);
+	}
+	return selector == Fn::ArraySum ? FromBits(sum) : extremum;
+}
+
+int EvaluateAssignment(int token, const uint8_t*& it,
+		const uint8_t* end, const Game_BaseInterpreterContext& ip) try {
+	const auto selector = static_cast<Op>(it == end ? 0 : *it++);
+	const bool numeric = selector == Op::Var || selector == Op::SelfVar ||
+		selector == Op::VarIndirect || selector == Op::SelfVarIndirect;
+	const bool boolean = selector == Op::Switch || selector == Op::SelfSwitch ||
+		selector == Op::SwitchIndirect || selector == Op::SelfSwitchIndirect;
+	if (!numeric && !boolean) {
+		Process(it, end, ip);
+		Process(it, end, ip);
+		return 0;
+	}
+	const bool direct = selector == Op::Var || selector == Op::Switch ||
+		selector == Op::SelfVar || selector == Op::SelfSwitch;
+	const auto address = ProcessPair(it, end, ip);
+	if (!direct) {
+		const int32_t rhs = Process(it, end, ip);
+		return ProcessAssignmentRet{selector, address.first, &ip}.apply(token, rhs);
+	}
+	const int32_t first = Abs32(address.first);
+	const int32_t second = Abs32(address.second);
+	const bool self = selector == Op::SelfVar || selector == Op::SelfSwitch;
+	if (first == second) {
+		const int32_t rhs = Process(it, end, ip);
+		const int32_t id = self ? NegativeAbs32(first) : first;
+		return ProcessAssignmentRet{selector, id, &ip}.apply(token, rhs);
+	}
+	const int32_t low = std::min(first, second);
+	const int32_t high = std::max(first, second);
+	const bool maniac = Player::IsPatchManiac();
+	if (low < 0 || (!maniac && high > 1000000)) {
+		Output::Warning("Maniac: Expression assignment range exceeds safe storage limit");
+		return 0;
+	}
+	if (maniac && !numeric && high == INT32_MAX) {
+		Output::Error("Maniac: Expression assignment range exceeds signed index range");
+	}
+	const int rhs_token = it == end ? 0 : *it;
+	int last = 0;
+	bool range_prepared = false;
+	const auto destination = [&](int index, bool in_self) {
+		return ProcessAssignmentRet{selector, in_self ? NegativeAbs32(index) : index, &ip, range_prepared};
+	};
+	if (rhs_token == static_cast<int>(Op::Array)) {
+		++it;
+		const int32_t count = ReadExpressionCount(it, end);
+		int32_t consumed = 0;
+		for (int64_t index = low; index <= high; ++index) {
+			int32_t rhs = 0;
+			if (consumed < count) {
+				rhs = Process(it, end, ip);
+				++consumed;
 			}
-			return { 0 };
+			last = destination(static_cast<int>(index), self).apply(token, rhs);
+		}
+		while (consumed < count && it != end) {
+			Process(it, end, ip);
+			++consumed;
+		}
+		return last;
+	}
+	const bool source_range = it + (it == end ? 0 : 1) < end &&
+		((numeric && (rhs_token == static_cast<int>(Op::Var) || rhs_token == static_cast<int>(Op::SelfVar))) ||
+		 (boolean && (rhs_token == static_cast<int>(Op::Switch) || rhs_token == static_cast<int>(Op::SelfSwitch)))) &&
+		*(it + 1) == static_cast<int>(Op::Range);
+	if (source_range) {
+		++it; // The optimized path skips the reference token and evaluates its range child.
+		const auto source = ProcessPair(it, end, ip);
+		const int32_t source_low = std::min(Abs32(source.first), Abs32(source.second));
+		const int32_t source_high = std::max(Abs32(source.first), Abs32(source.second));
+		const bool source_self = rhs_token == static_cast<int>(Op::SelfVar) ||
+			rhs_token == static_cast<int>(Op::SelfSwitch);
+		if (numeric && !PrepareNumericRange(low, high, self, ip)) return 0;
+		range_prepared = maniac && numeric;
+		for (int64_t index = low; index <= high; ++index) {
+			const int64_t source_index = static_cast<int64_t>(source_low) + index - low;
+			int32_t rhs = 0;
+			if (source_low >= 0 && source_index <= source_high && (maniac || source_index <= 1000000)) {
+				const int source_id = source_self ? NegativeAbs32(static_cast<int32_t>(source_index))
+					: static_cast<int>(source_index);
+				rhs = ip.ReadVariable(source_id); // Native switch range copy also reads numeric storage.
+			}
+			last = destination(static_cast<int>(index), self).apply(token, rhs);
+		}
+		return last;
+	}
+	const int32_t rhs = Process(it, end, ip);
+	if (numeric) {
+		const bool broadcast_self = rhs_token == static_cast<int>(Op::SelfVar);
+		if (!PrepareNumericRange(low, high, broadcast_self, ip)) return 0;
+		range_prepared = maniac;
+		for (int64_t index = low; index <= high; ++index) {
+			last = destination(low, broadcast_self).apply(token, rhs); // Native repeats the first pointer.
+		}
+	} else {
+		const bool broadcast_self = rhs_token == static_cast<int>(Op::SelfSwitch);
+		for (int index = low; index < high; ++index) {
+			last = destination(index, broadcast_self).apply(token, rhs); // Native excludes the last endpoint.
 		}
 	}
-	default:
-		Output::Warning("Maniac: Expression contains unsupported operation {}", static_cast<int>(op));
-		return { 0 };
-	}
+	return last;
+} catch (const std::bad_alloc&) {
+	Output::Error("Maniac: bad allocation.");
+	return 0;
+} catch (const std::length_error&) {
+	Output::Error("Maniac: bad allocation.");
+	return 0;
 }
 
 int32_t ManiacPatch::ParseExpression(Span<const int32_t> op_codes, const Game_BaseInterpreterContext& interpreter) {
-	std::vector<int32_t> ops;
-	for (auto& o : op_codes) {
-		auto uo = static_cast<uint32_t>(o);
-		ops.push_back(static_cast<int32_t>(uo & 0x000000FF));
-		ops.push_back(static_cast<int32_t>((uo & 0x0000FF00) >> 8));
-		ops.push_back(static_cast<int32_t>((uo & 0x00FF0000) >> 16));
-		ops.push_back(static_cast<int32_t>((uo & 0xFF000000) >> 24));
-	}
+	ExpressionBytecode ops(op_codes);
 	auto beg = ops.begin();
-	auto res = Process(beg, ops.end(), interpreter, true);
-	return res.empty() ? 0 : res[0];
+	return Process(beg, ops.end(), interpreter);
+}
+
+std::pair<int32_t, int32_t> ProcessPair(const uint8_t*& it,
+		const uint8_t* end, const Game_BaseInterpreterContext& ip) {
+	if (it == end) return {0, 0};
+	if (*it == static_cast<int32_t>(Op::Range)) {
+		++it;
+		const int32_t first = Process(it, end, ip);
+		const int32_t second = Process(it, end, ip);
+		return {first, second};
+	}
+	if (*it == static_cast<int32_t>(Op::Subscript)) {
+		++it;
+		if (it == end || *it != static_cast<int32_t>(Op::Array)) {
+			Process(it, end, ip);
+			Process(it, end, ip);
+			return {0, 0};
+		}
+		++it;
+		const int32_t count = ReadExpressionCount(it, end);
+		std::vector<std::pair<int32_t, int32_t>> elements;
+		for (int32_t i = 0; i < count && it != end; ++i) {
+			elements.push_back(ProcessPair(it, end, ip));
+		}
+		const int32_t index = Process(it, end, ip);
+		return index >= 0 && static_cast<size_t>(index) < elements.size() ? elements[index]
+			: std::pair<int32_t, int32_t>{0, 0};
+	}
+	const int32_t value = Process(it, end, ip);
+	return {value, value};
+}
+
+std::pair<int32_t, int32_t> ManiacPatch::ParseExpressionPair(Span<const int32_t> op_codes, const Game_BaseInterpreterContext& interpreter) {
+	ExpressionBytecode ops(op_codes);
+	if (ops.empty()) return {0, 0};
+	auto it = ops.begin();
+	return ProcessPair(it, ops.end(), interpreter);
 }
 
 std::vector<int32_t> ManiacPatch::ParseExpressions(Span<const int32_t> op_codes, const Game_BaseInterpreterContext& interpreter) {
-	std::vector<int32_t> ops;
-	for (auto& o : op_codes) {
-		auto uo = static_cast<uint32_t>(o);
-		ops.push_back(static_cast<int32_t>(uo & 0x000000FF));
-		ops.push_back(static_cast<int32_t>((uo & 0x0000FF00) >> 8));
-		ops.push_back(static_cast<int32_t>((uo & 0x00FF0000) >> 16));
-		ops.push_back(static_cast<int32_t>((uo & 0xFF000000) >> 24));
-	}
-
+	ExpressionBytecode ops(op_codes);
 	if (ops.empty()) {
 		return {};
 	}
@@ -799,18 +836,19 @@ std::vector<int32_t> ManiacPatch::ParseExpressions(Span<const int32_t> op_codes,
 
 	std::vector<int32_t> results;
 
-	while (true) {
-		auto res = Process(it, ops.end(), interpreter, true);
-		if (!res.empty()) {
-			results.push_back(res[0]);
-		}
-
-		if (it == ops.end() || static_cast<Op>(*it) == Op::Null) {
-			break;
-		}
+	while (it != ops.end()) {
+		results.push_back(Process(it, ops.end(), interpreter));
 	}
 
 	return results;
+}
+
+int32_t ManiacPatch::GetGeneratedCommonNameCache() {
+	return generated_common_name_cache;
+}
+
+void ManiacPatch::SetGeneratedCommonNameCache(int32_t value) {
+	generated_common_name_cache = value;
 }
 
 std::array<bool, 50> ManiacPatch::GetKeyRange() {
@@ -919,178 +957,10 @@ bool ManiacPatch::CheckString(std::string_view str_l, std::string_view str_r, in
 	return check(str_l, str_r);
 }
 
-bool ManiacPatch::WritePixelsFromVariableToBitmap(Bitmap& dst, Rect dst_rect, int start_var_id, bool clear_dst, bool ignore_alpha, Game_Variables& variables) {
-	int pic_x = dst_rect.x;
-	int pic_y = dst_rect.y;
-	int pic_w = dst_rect.width;
-	int pic_h = dst_rect.height;
-
-	if (pic_w <= 0 || pic_h <= 0) {
-		return false;
-	}
-
-	// Format expected by Maniacs
-	auto format = format_B8G8R8A8_a().format();
-	if (ignore_alpha) {
-		format = format_B8G8R8A8_n().format();
-	}
-
-	// Allocate an image as large as the requested dimensions (ignoring out of bounds)
-	Rect bmp_rect = dst.GetRect();
-	Rect frame_rect = bmp_rect.GetSubRect(dst_rect);
-
-	if (frame_rect.width <= 0 || frame_rect.height <= 0) {
-		return false;
-	}
-
-	BitmapRef frame = Bitmap::Create(nullptr, frame_rect.width, frame_rect.height, frame_rect.width * format.bytes, format);
-
-	uint32_t* pixels = static_cast<uint32_t*>(frame->pixels());
-	int px_per_row = frame->pitch() / sizeof(uint32_t);
-	uint32_t* dst_row = pixels;
-
-	// Rowwise memcpy
-	int x_l = std::min(0, pic_x);
-	int x_r = std::max(0, pic_x + pic_w - bmp_rect.width) + frame_rect.width;
-	int y_t = std::min(0, pic_y);
-	int y_b = std::max(0, pic_y + pic_h - bmp_rect.height) + frame_rect.height;
-
-	int src_var_id = start_var_id;
-	dst_row = pixels;
-	for (int y = y_t; y < y_b; ++y) {
-		// When row out of bounds skip
-		if (y < 0 || y >= frame_rect.height) {
-			src_var_id += pic_w;
-			continue;
-		}
-
-		for (int x = x_l; x < x_r;) {
-			if (x < 0) {
-				// OOB to the left (skip)
-				src_var_id += -x;
-				x = 0;
-			} else if (x >= frame_rect.width) {
-				// OOB to the right (skip)
-				int len = x_r - frame_rect.width;
-				src_var_id += len;
-				break;
-			} else {
-				auto in_range = variables.GetRange(src_var_id, frame_rect.width);
-				std::copy(in_range.begin(), in_range.end(), dst_row);
-				dst_row += px_per_row;
-				src_var_id += frame_rect.width;
-				x += frame_rect.width;
-			}
-		}
-	}
-
-	if (clear_dst) {
-		dst.ClearRect({pic_x, pic_y, frame_rect.width, frame_rect.height});
-	}
-
-	dst.Blit(pic_x, pic_y, *frame, frame->GetRect(), Opacity::Opaque(),
-		ignore_alpha ? Bitmap::BlendMode::NormalWithoutAlpha : Bitmap::BlendMode::Normal);
-
-	return true;
-}
-
-bool ManiacPatch::WritePixelsFromBitmapToVariable(const Bitmap& src, Rect src_rect, int start_var_id, bool ignore_alpha, Game_Variables& variables) {
-	// FIXME: Because we use premultiplied alpha the colors of transparent pixels are lost (always 0)
-	// Maniacs appears to preserve them
-	// E.g. when reading a transparent pixel from Chara1 (which was green) then Maniac will read green and we read 0
-	// This is noticable e.g. when using the EditPicture command with the opaque flag when reading from a transparent image
-
-	int pic_x = src_rect.x;
-	int pic_y = src_rect.y;
-	int pic_w = src_rect.width;
-	int pic_h = src_rect.height;
-
-	if (pic_w <= 0 || pic_h <= 0) {
-		return false;
-	}
-
-	// Format expected by Maniacs
-	auto format = format_B8G8R8A8_a().format();
-	if (ignore_alpha) {
-		format = format_B8G8R8A8_n().format();
-	}
-
-	// Allocate an image as large as the requested dimensions (ignoring out of bounds)
-	Rect bmp_rect = src.GetRect();
-	Rect frame_rect = bmp_rect.GetSubRect(src_rect);
-
-	if (frame_rect.width <= 0 || frame_rect.height <= 0) {
-		return false;
-	}
-
-	BitmapRef frame = Bitmap::Create(nullptr, frame_rect.width, frame_rect.height, frame_rect.width * format.bytes, format);
-
-	// Then blit the screen (converts to the correct format)
-	frame->Blit(0, 0, src, frame_rect, Opacity::Opaque(),
-		ignore_alpha ? Bitmap::BlendMode::NormalWithoutAlpha : Bitmap::BlendMode::Default);
-
-	uint32_t* pixels = static_cast<uint32_t*>(frame->pixels());
-	int px_per_row = frame->pitch() / sizeof(uint32_t);
-	uint32_t* src_row = pixels;
-
-	if (ignore_alpha) {
-		// Slow: Set all alpha values to 0
-		const auto a_mask = format.a.mask;
-		for (int y = 0; y < frame_rect.height; ++y) {
-			for (int x = 0; x < frame_rect.width; ++x) {
-				src_row[x] &= ~a_mask;
-			}
-			src_row += px_per_row;
-		}
-	}
-
-	// Rowwise memcpy
-	int x_l = std::min(0, pic_x);
-	int x_r = std::max(0, pic_x + pic_w - bmp_rect.width) + frame_rect.width;
-	int y_t = std::min(0, pic_y);
-	int y_b = std::max(0, pic_y + pic_h - bmp_rect.height) + frame_rect.height;
-
-	int dst_var_id = start_var_id;
-	src_row = pixels;
-	for (int y = y_t; y < y_b; ++y) {
-		// When row out of bounds write 0 in this row
-		if (y < 0 || y >= frame_rect.height) {
-			auto out_range = variables.GetWritableRange(dst_var_id, pic_w);
-			std::fill(out_range.begin(), out_range.end(), 0);
-			dst_var_id += pic_w;
-			continue;
-		}
-
-		for (int x = x_l; x < x_r;) {
-			if (x < 0) {
-				// OOB to the left (write 0 for remaining cols)
-				auto out_range = variables.GetWritableRange(dst_var_id, -x_l);
-				std::fill(out_range.begin(), out_range.end(), 0);
-				dst_var_id += -x;
-				x = 0;
-			} else if (x >= frame_rect.width) {
-				// OOB to the right (write 0 for remaining cols)
-				int len = x_r - frame_rect.width;
-				auto out_range = variables.GetWritableRange(dst_var_id, len);
-				std::fill(out_range.begin(), out_range.end(), 0);
-				dst_var_id += len;
-				break;
-			} else {
-				auto out_range = variables.GetWritableRange(dst_var_id, frame_rect.width);
-				std::copy(src_row, src_row + frame_rect.width, out_range.data());
-				src_row += px_per_row;
-				dst_var_id += frame_rect.width;
-				x += frame_rect.width;
-			}
-		}
-	}
-
-	return true;
-}
-
-std::string_view ManiacPatch::GetLcfName(int data_type, int id, bool is_dynamic) {
+std::string_view ManiacPatch::GetLcfName(int data_type, int id, bool is_dynamic, bool* present) {
+	if (present) *present = false;
 	auto get_name = [&id](std::string_view type, const auto& vec) -> std::string_view {
-		auto* data = lcf::ReaderUtil::GetElement(vec, id);
+		auto* data = FindLcfStringRecord(type, vec, id);
 		if (!data) {
 			Output::Warning("Unable to read {} name: {}", type, id);
 			return {};
@@ -1104,6 +974,7 @@ std::string_view ManiacPatch::GetLcfName(int data_type, int id, bool is_dynamic)
 		if (is_dynamic) {
 			auto actor = Main_Data::game_actors->GetActor(id);
 			if (actor != nullptr) {
+				if (present) *present = actor->IsManiacNamePresent();
 				return actor->GetName();
 			}
 		}
@@ -1120,25 +991,34 @@ std::string_view ManiacPatch::GetLcfName(int data_type, int id, bool is_dynamic)
 	case 7:	 return get_name("State", lcf::Data::states);   //.state[a].name
 	case 8:	 return get_name("Animation", lcf::Data::animations);   //.anim[a].name
 	case 9:	 return get_name("Chipset", lcf::Data::chipsets);   //.tileset[a].name
-	case 10: return Main_Data::game_switches->GetName(id);   //.s[a].name
-	case 11: return Main_Data::game_variables->GetName(id);   //.v[a].name
+	case 10: return Player::IsPatchManiac()
+		? get_name("Switch", lcf::Data::switches) : Main_Data::game_switches->GetName(id); //.s[a].name
+	case 11: return Player::IsPatchManiac()
+		? get_name("Variable", lcf::Data::variables) : Main_Data::game_variables->GetName(id); //.v[a].name
 	case 12: return {};  // FIXME: .t[a].name -- not sure how to get this for now
 	case 13: //.cev[a].name
 	{
-		// assuming the vector of common events here is ordered by common event ID
-		if (static_cast<int>(Game_Map::GetCommonEvents().size()) >= id) {
+		// The native getter indexes the common-event object table by id - 1.
+		if (id > 0 && static_cast<int>(Game_Map::GetCommonEvents().size()) >= id) {
 			return Game_Map::GetCommonEvents()[id - 1].GetName();
+		}
+		if (Player::IsPatchManiac()) {
+			Output::Error("GetLcfName: Common Event {} was not found.", id);
 		}
 		break;
 	}
 	case 14: return get_name("Class", lcf::Data::classes);   //.class[a].name
 	case 15: return get_name("BattlerAnimation", lcf::Data::battleranimations);   //.anim2[a].name
-	case 16: return Game_Map::GetMapName(id);   //.map[a].name
+	case 16: return Player::IsPatchManiac()
+		? get_name("Map", lcf::Data::treemap.maps) : Game_Map::GetMapName(id); //.map[a].name
 	case 17:   //.mev[a].name
 	{
 		auto map = Game_Map::GetEvent(id);
 		if (map != nullptr) {
 			return map->GetName();
+		}
+		if (Player::IsPatchManiac()) {
+			Output::Error("GetLcfData: Map Event {} was not found.", id);
 		}
 		break;
 	}
@@ -1147,6 +1027,7 @@ std::string_view ManiacPatch::GetLcfName(int data_type, int id, bool is_dynamic)
 		auto actor = Main_Data::game_party->GetActor(id);
 		if (actor != nullptr) {
 			if (is_dynamic) {
+				if (present) *present = actor->IsManiacNamePresent();
 				return actor->GetName();
 			}
 			else {
@@ -1162,9 +1043,10 @@ std::string_view ManiacPatch::GetLcfName(int data_type, int id, bool is_dynamic)
 	return {};
 }
 
-std::string_view ManiacPatch::GetLcfDescription(int data_type, int id, bool is_dynamic) {
+std::string_view ManiacPatch::GetLcfDescription(int data_type, int id, bool is_dynamic, bool* present) {
+	if (present) *present = false;
 	auto get_desc = [id](std::string_view type, const auto& vec) -> std::string_view {
-		auto* data = lcf::ReaderUtil::GetElement(vec, id);
+		auto* data = FindLcfStringRecord(type, vec, id);
 		if (!data) {
 			Output::Warning("Unable to read {} description: {}", type, id);
 			return {};
@@ -1182,6 +1064,7 @@ std::string_view ManiacPatch::GetLcfDescription(int data_type, int id, bool is_d
 		if (is_dynamic) {
 			auto actor = Main_Data::game_actors->GetActor(id);
 			if (actor != nullptr) {
+				if (present) *present = actor->IsManiacTitlePresent();
 				return actor->GetTitle();
 			}
 		}
@@ -1196,6 +1079,7 @@ std::string_view ManiacPatch::GetLcfDescription(int data_type, int id, bool is_d
 		auto actor = Main_Data::game_party->GetActor(id);
 		if (actor != nullptr) {
 			if (is_dynamic) {
+				if (present) *present = actor->IsManiacTitlePresent();
 				return actor->GetTitle();
 			}
 			else {
@@ -1211,77 +1095,18 @@ std::string_view ManiacPatch::GetLcfDescription(int data_type, int id, bool is_d
 	return {};
 }
 
-bool ManiacPatch::DecodeStringToInt(std::string_view str, uint32_t& out) {
-	/*
-	Is a custom 5 bit encoding:
-
-	For the rightmost character c the value is:
-	c - A + 1
-
-	For all other characters c with index i the value is:
-	(c - a + 1) << (i * 5)
-
-	Due to integer overflow the max string length is 6.
-	*/
-
-	if (str.empty() || str.size() > 6) {
-		out = 0;
-		return false;
-	}
-
-	auto in_range = [](uint32_t value) {
-		return value < 32;
-	};
-
-	out = (str.back() - 'A' + 1);
-
-	if (!in_range(out)) {
-		return false;
-	}
-
-	str.remove_suffix(1);
-
-	for (size_t i = 0; i < str.size(); ++i) {
-		uint32_t result = (str[i] - 'a' + 1);
-
-		if (!in_range(result)) {
-			return false;
-		}
-
-		int chidx = str.size() - i;
-		out += (result << (chidx * 5));
-	}
-
-	return true;
-}
-
 bool ManiacPatch::GlobalSave::Load() {
-	if (!Player::IsPatchManiac()) {
-		return true;
-	}
+	if (!Player::IsPatchManiac() || global_save_opened) return true;
 
-	if (global_save_opened) {
-		return true;
-	}
-
-	// Even consider it opened when the file is missing
-	// It will be created on Save
+	Close();
+	// An absent file still marks the global bank as opened for subsequent saves.
 	global_save_opened = true;
+	auto save_fs = FileFinder::Save();
+	auto lgs = save_fs.IsFile("SaveData/Save.lgs")
+		? save_fs.OpenInputStream("SaveData/Save.lgs") : save_fs.OpenFile("Save.lgs");
+	if (!lgs) return false;
 
-	auto lgs_in = FileFinder::Save().OpenFile("Save.lgs");
-	if (!lgs_in) {
-		return false;
-	}
-
-	return Load(lgs_in);
-}
-
-bool ManiacPatch::GlobalSave::Load(Filesystem_Stream::InputStream& lgs_in) {
-	if (!lgs_in) {
-		return false;
-	}
-
-	lcf::LcfReader reader(lgs_in);
+	lcf::LcfReader reader(lgs);
 	std::string header;
 	reader.ReadString(header, reader.ReadInt());
 	if (header.length() != 13 || header != "LcfGlobalSave") {
@@ -1293,12 +1118,16 @@ bool ManiacPatch::GlobalSave::Load(Filesystem_Stream::InputStream& lgs_in) {
 
 	while (!reader.Eof()) {
 		chunk.ID = reader.ReadInt();
+		if (chunk.ID == 0) break;
 		chunk.length = reader.ReadInt();
 		switch (chunk.ID) {
 			case 1: {
-				Game_Switches::Switches_t switches;
+				std::vector<uint8_t> switches;
 				reader.Read(switches, chunk.length);
-				Main_Data::game_switches_global->SetData(std::move(switches));
+				Main_Data::game_switches_global->SetData({});
+				Main_Data::game_switches_global->EnsureSize(switches.size());
+				for (size_t i = 0; i < switches.size(); ++i)
+					Main_Data::game_switches_global->SetManiacRaw(static_cast<int>(i + 1), switches[i]);
 				break;
 			}
 			case 2: {
@@ -1307,42 +1136,47 @@ bool ManiacPatch::GlobalSave::Load(Filesystem_Stream::InputStream& lgs_in) {
 				Main_Data::game_variables_global->SetData(std::move(variables));
 				break;
 			}
+			case 3: {
+				std::vector<uint8_t> bytes;
+				reader.Read(bytes, chunk.length);
+				ManiacOriginalSave::Cursor field(bytes.data(), bytes.size());
+				Game_ManiacSelfVariables::Bank bank;
+				if (!ManiacOriginalSave::DecodeStringSlots(field, bank)) {
+					Output::Warning("Maniac ControlGlobalSave: Invalid string field");
+					return false;
+				}
+				Main_Data::game_strings_global->SetData(std::vector<lcf::DBString>(bank.strings.begin() + 1, bank.strings.end()));
+				Main_Data::game_strings_global->SetManiacEmptySlotSaveData(bank.empty_string_slots);
+				break;
+			}
 			default:
 				reader.Skip(chunk, "CommandManiacControlGlobalSave");
 		}
 	}
-
 	return true;
 }
 
 bool ManiacPatch::GlobalSave::Save(bool close_global_save) {
-	if (!Player::IsPatchManiac()) {
-		return true;
-	}
+	if (!Player::IsPatchManiac() || !global_save_opened) return true;
+	Output::BeginManiacFileOutput();
 
-	if (!global_save_opened) {
-		return true;
-	}
-
-	auto savelgs_name = FileFinder::Save().FindFile("Save.lgs");
-	if (savelgs_name.empty()) {
-		savelgs_name = "Save.lgs";
-	}
-
-	auto lgs_out = FileFinder::Save().OpenOutputStream(savelgs_name);
-	if (!Save(lgs_out)) {
-		Output::Warning("Maniac ControlGlobalSave: Saving failed");
+	Game_ManiacSelfVariables::Bank strings;
+	strings.strings = Main_Data::game_strings_global->GetLcfData();
+	strings.strings.insert(strings.strings.begin(), lcf::DBString{});
+	strings.empty_string_slots = Main_Data::game_strings_global->GetManiacEmptySlotSaveData();
+	std::vector<uint8_t> string_payload;
+	if (!ManiacOriginalSave::EncodeStringSlots(strings, string_payload)) {
+		Output::Warning("Maniac ControlGlobalSave: Saving string field failed");
 		return false;
 	}
 
-	global_save_opened = !close_global_save;
-
-	AsyncHandler::SaveFilesystem();
-	return true;
-}
-
-bool ManiacPatch::GlobalSave::Save(Filesystem_Stream::OutputStream& lgs_out) {
+	auto save_fs = FileFinder::Save();
+	auto filename = save_fs.IsDirectory("SaveData", true)
+		? std::string("SaveData/Save.lgs") : save_fs.FindFile("Save.lgs");
+	if (filename.empty()) filename = "Save.lgs";
+	auto lgs_out = save_fs.OpenOutputStream(filename);
 	if (!lgs_out) {
+		Output::Warning("Maniac ControlGlobalSave: Saving failed");
 		return false;
 	}
 
@@ -1350,15 +1184,33 @@ bool ManiacPatch::GlobalSave::Save(Filesystem_Stream::OutputStream& lgs_out) {
 	writer.WriteInt(13);
 	const std::string header = "LcfGlobalSave";
 	writer.Write(header);
+	std::vector<uint8_t> switches;
+	for (int id = 1; id <= Main_Data::game_switches_global->GetSize(); ++id)
+		switches.push_back(Main_Data::game_switches_global->GetManiacRawSlot(id));
+	while (!switches.empty() && switches.back() == 0) switches.pop_back();
 	writer.WriteInt(1);
-	writer.WriteInt(Main_Data::game_switches_global->GetSize());
-	writer.Write(Main_Data::game_switches_global->GetData());
+	writer.WriteInt(static_cast<int>(switches.size()));
+	writer.Write(switches);
+	auto variables = Main_Data::game_variables_global->GetData();
+	while (!variables.empty() && variables.back() == 0) variables.pop_back();
 	writer.WriteInt(2);
-	writer.WriteInt(Main_Data::game_variables_global->GetSize() * sizeof(int32_t));
-	writer.Write(Main_Data::game_variables_global->GetData());
+	writer.WriteInt(static_cast<int>(variables.size() * sizeof(int32_t)));
+	writer.Write(variables);
+	if (!string_payload.empty()) {
+		writer.WriteInt(3);
+		writer.WriteInt(static_cast<int>(string_payload.size()));
+		writer.Write(string_payload);
+	}
+	writer.WriteInt(0);
+	lgs_out.Close();
+	AsyncHandler::SaveFilesystem();
+	if (close_global_save) Close();
 	return true;
 }
 
 void ManiacPatch::GlobalSave::Close() {
 	global_save_opened = false;
+	Main_Data::game_switches_global->SetData({});
+	Main_Data::game_variables_global->SetData({});
+	Main_Data::game_strings_global->SetData(Game_Strings::Strings_t{});
 }

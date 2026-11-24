@@ -23,6 +23,9 @@
 #include "decoder_fmmidi.h"
 #include "decoder_wildmidi.h"
 #include "output.h"
+#ifdef PLAYER_WEB
+#include "platform/emscripten/audio.h"
+#endif
 
 #ifdef USE_AUDIO_RESAMPLER
 #include "audio_resampler.h"
@@ -138,6 +141,9 @@ std::unique_ptr<AudioDecoderBase> MidiDecoder::CreateFmMidi(bool resample) {
 }
 
 bool MidiDecoder::CheckFluidsynth(std::string& status_message) {
+#ifdef PLAYER_WEB
+	if (WebAudio::IsProxy()) return WebAudio::CheckFluidsynth(status_message);
+#endif
 	if (works.fluidsynth && works.fluidsynth_status.empty()) {
 		CreateFluidsynth(true);
 	}
@@ -147,6 +153,12 @@ bool MidiDecoder::CheckFluidsynth(std::string& status_message) {
 }
 
 void MidiDecoder::ChangeFluidsynthSoundfont(std::string_view sf_path) {
+#ifdef PLAYER_WEB
+	if (WebAudio::IsProxy()) {
+		Audio().Update();
+		return;
+	}
+#endif
 	if (!works.fluidsynth || works.fluidsynth_status.empty()) {
 		// Fluidsynth was not initialized yet or failed, will use the path from the config automatically
 		works.fluidsynth = true;

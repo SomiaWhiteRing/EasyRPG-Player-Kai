@@ -33,10 +33,12 @@
 #include <lcf/rpg/saveeventexecstate.h>
 #include <lcf/flag_set.h>
 #include "async_op.h"
+#include <optional>
 
 class Game_Event;
 class Game_CommonEvent;
 class PendingMessage;
+namespace ManiacTextPicture { struct Operation; }
 
 
 using InterpreterPush = std::tuple<InterpreterExecutionType, InterpreterEventType>;
@@ -50,6 +52,8 @@ public:
 	using Cmd = lcf::rpg::EventCommand::Code;
 
 	static Game_Interpreter& GetForegroundInterpreter();
+	static AsyncOp RunManiacMessageHook(int common_event_id, std::unique_ptr<Game_Interpreter>& invocation);
+	static AsyncOp ResumeManiacMessageHook(std::unique_ptr<Game_Interpreter>& invocation);
 
 	Game_Interpreter(bool _main_flag = false);
 #ifndef __EMSCRIPTEN__
@@ -94,7 +98,6 @@ public:
 	 * @param com Command to process
 	 * @return com itself or a parsed Call Command
 	 */
-	const lcf::rpg::EventCommand& ResolveEventCommand(const lcf::rpg::EventCommand& com);
 
 	bool ExecuteCommand();
 	virtual bool ExecuteCommand(lcf::rpg::EventCommand const& com);
@@ -120,6 +123,10 @@ public:
 
 	/** @return the event_id used by "ThisEvent" in commands */
 	int GetThisEventId() const override;
+	int32_t ReadVariable(int id) const override;
+	int ReadSwitch(int id) const override;
+	std::string_view ReadString(int id) const override;
+	bool IsManiacStringPresent(int id) const;
 
 	/** @return the event_id of the event at the base of the call stack */
 	int GetOriginalEventId() const;
@@ -140,9 +147,9 @@ public:
 	bool IsWaitingForWaitCommand() const;
 
 protected:
-	static constexpr int loop_limit = 10000;
 	static constexpr int call_stack_limit = 1000;
 	static constexpr int subcommand_sentinel = 255;
+	static void NormalizeSerializedManiacText(std::vector<lcf::rpg::EventCommand>& commands);
 
 	const lcf::rpg::SaveEventExecFrame& GetFrame() const override;
 	lcf::rpg::SaveEventExecFrame& GetFrame();
@@ -150,8 +157,15 @@ protected:
 	lcf::rpg::SaveEventExecFrame* GetFramePtr();
 
 	bool main_flag;
+	bool maniac_message_hook = false;
+
+	enum class ManiacDispatch { Return, Continue, Finish };
+	ManiacDispatch maniac_dispatch = ManiacDispatch::Return;
+	bool DispatchCommand(lcf::rpg::EventCommand const& com);
+	bool ExecuteOtherCommand(lcf::rpg::EventCommand const& com);
 
 	int loop_count = 0;
+	int loop_limit = 10000;
 
 	/**
 	 * Gets strings for choice selection.
@@ -199,12 +213,12 @@ protected:
 	 * @param mode 0: party, 1: specific actor, 2: actor referenced by variable.
 	 * @param id actor ID (mode = 1) or variable ID (mode = 2).
 	 */
-	static std::vector<Game_Actor*> GetActors(int mode, int id);
+	std::vector<Game_Actor*> GetActors(int mode, int id);
 
 	/**
 	 * When current frame finishes executing we pop the stack
 	 */
-	bool OnFinishStackFrame();
+	virtual bool OnFinishStackFrame();
 
 	/**
 	 * Triggers a game over when all party members are dead.
@@ -224,6 +238,7 @@ protected:
 	bool CommandInputNumber(lcf::rpg::EventCommand const& com);
 	bool CommandControlSwitches(lcf::rpg::EventCommand const& com);
 	bool CommandControlVariables(lcf::rpg::EventCommand const& com);
+	bool CommandControlVariablesGeneral(lcf::rpg::EventCommand const& com, int start, int end, bool resolved_maniac_target);
 	bool CommandTimerOperation(lcf::rpg::EventCommand const& com);
 	bool CommandChangeGold(lcf::rpg::EventCommand const& com);
 	bool CommandChangeItems(lcf::rpg::EventCommand const& com);
@@ -285,14 +300,18 @@ protected:
 	bool CommandChangeSaveAccess(lcf::rpg::EventCommand const& com);
 	bool CommandChangeMainMenuAccess(lcf::rpg::EventCommand const& com);
 	bool CommandConditionalBranch(lcf::rpg::EventCommand const& com);
+	bool CompleteConditionalBranch(lcf::rpg::EventCommand const& com, bool result, bool maniac);
 	bool CommandElseBranch(lcf::rpg::EventCommand const& com);
 	bool CommandEndBranch(lcf::rpg::EventCommand const& com);
 	bool CommandJumpToLabel(lcf::rpg::EventCommand const& com);
 	bool CommandLoop(lcf::rpg::EventCommand const& com);
+	bool CommandManiacLoop(lcf::rpg::EventCommand const& com, bool end);
 	bool CommandBreakLoop(lcf::rpg::EventCommand const& com);
 	bool CommandEndLoop(lcf::rpg::EventCommand const& com);
 	bool CommandEraseEvent(lcf::rpg::EventCommand const& com);
 	bool CommandCallEvent(lcf::rpg::EventCommand const& com);
+	bool CommandManiacCallCommonEvent(lcf::rpg::EventCommand const& com);
+	bool CommandManiacSelfvar(lcf::rpg::EventCommand const& com);
 	bool CommandReturnToTitleScreen(lcf::rpg::EventCommand const& com);
 	bool CommandChangeClass(lcf::rpg::EventCommand const& com);
 	bool CommandChangeBattleCommands(lcf::rpg::EventCommand const& com);
@@ -312,10 +331,17 @@ protected:
 	bool CommandManiacRewriteMap(lcf::rpg::EventCommand const& com);
 	bool CommandManiacControlGlobalSave(lcf::rpg::EventCommand const& com);
 	bool CommandManiacChangePictureId(lcf::rpg::EventCommand const& com);
-	bool CommandManiacSetGameOption(lcf::rpg::EventCommand const& com);
-	bool CommandManiacControlStrings(lcf::rpg::EventCommand const& com);
+	bool CommandManiacDrawTileOnPicture(lcf::rpg::EventCommand const& com);
 	bool CommandManiacEditPicture(lcf::rpg::EventCommand const& com);
 	bool CommandManiacWritePicture(lcf::rpg::EventCommand const& com);
+	bool CommandManiacControlTextProcessing(lcf::rpg::EventCommand const& com);
+	bool CommandManiacZoomScreen(lcf::rpg::EventCommand const& com);
+	bool CommandManiacJavaScript(lcf::rpg::EventCommand const& com);
+	bool CommandManiacConsole(lcf::rpg::EventCommand const& com);
+	bool CommandManiacChangeTroopMember(lcf::rpg::EventCommand const& com);
+	bool CommandManiacControlMediaOption(lcf::rpg::EventCommand const& com);
+	bool CommandManiacSetGameOption(lcf::rpg::EventCommand const& com);
+	bool CommandManiacControlStrings(lcf::rpg::EventCommand const& com);
 	bool CommandManiacCallCommand(lcf::rpg::EventCommand const& com);
 	bool CommandManiacGetGameInfo(lcf::rpg::EventCommand const& com);
 	bool CommandEasyRpgSetInterpreterFlag(lcf::rpg::EventCommand const& com);
@@ -370,9 +396,8 @@ protected:
 	lcf::rpg::SaveEventExecState _state;
 	KeyInputState _keyinput;
 	AsyncOp _async_op = {};
-
-	/** Shared instance for ResolveEventCommand */
-	lcf::rpg::EventCommand resolved_cmd;
+	std::shared_ptr<ManiacTextPicture::Operation> maniac_text_picture_pending;
+	std::optional<lcf::rpg::EventCommand> maniac_generated_command_pending;
 
 private:
 	void PushInternal(

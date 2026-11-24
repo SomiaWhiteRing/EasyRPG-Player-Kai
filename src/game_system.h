@@ -27,6 +27,7 @@
 #include <lcf/rpg/system.h>
 #include <lcf/rpg/savesystem.h>
 #include "color.h"
+#include "point.h"
 #include "transition.h"
 #include "string_view.h"
 #include "async_handler.h"
@@ -90,6 +91,8 @@ public:
 
 	/** @return save game data */
 	const lcf::rpg::SaveSystem& GetSaveData() const;
+	void SetManiacMessageHook(int event_id, uint32_t mask, int system_variable,
+		int system_string, int user_variable, int user_string);
 
 	/**
 	 * Plays a Music.
@@ -223,6 +226,8 @@ public:
 	void SetAllowSave(bool allow);
 	bool GetAllowMenu();
 	void SetAllowMenu(bool allow);
+	void SetManiacDisabledFeatures(int32_t mask);
+	bool IsManiacFeatureDisabled(uint32_t mask) const;
 
 	int GetSaveCount();
 	void IncSaveCount();
@@ -328,6 +333,20 @@ public:
 	 * @return face index
 	 */
 	int GetMessageFaceIndex();
+	int GetMessageFaceWidth() const;
+	int GetMessageFaceHeight() const;
+	void SetManiacFaceSize(int32_t width, int32_t height);
+	bool IsManiacMessageMouseEnabled() const;
+	void SetManiacMessageMouseFlags(int32_t flags);
+	int32_t GetManiacPictureLimit() const;
+	void SetManiacPictureLimit(int32_t limit);
+	void SetManiacFps(int32_t request, bool flags_present, int32_t flags);
+	void SetManiacRunWhenInactive(int32_t value);
+	bool IsManiacRunWhenInactive() const;
+	void SetManiacFrameSkip(int32_t value);
+	uint8_t GetManiacFrameSkipMask() const;
+	void SetManiacBattleAlignment(int32_t alignment);
+	Point GetBattleDisplayOffset() const;
 
 	/**
 	 * Sets index of the face to display
@@ -335,6 +354,10 @@ public:
 	 * @param index face index
 	 */
 	void SetMessageFaceIndex(int index);
+	void SetManiacFaceAnimationFlags(int32_t flags);
+	void SetManiacFaceAnimation(int end, int interval, int interval_range, int frame_delay, int frame_delay_range);
+	void ResetManiacFaceAnimation();
+	void UpdateManiacFaceAnimation();
 
 	/**
 	 * Whether to mirror the face.
@@ -435,22 +458,15 @@ public:
 
 	/** @return Whether the game was loaded from a savegame in the current frame */
 	bool IsLoadedThisFrame() const;
-
-	void SetFastForwardText(bool enabled);
-	bool IsFastForwardText() const;
-
-	void SetMessageMouseEnabled(bool disabled);
-	bool IsMessageMouseEnabled() const;
-
-	void SetBattleOrigin(int origin);
-	int GetBattleOrigin() const;
-
-	void SetMessageFaceSize(int width, int height);
-	int GetMessageFaceWidth() const;
-	int GetMessageFaceHeight() const;
+	bool IsManiacLoadPending() const { return maniac_loaded && !maniac_load_ended; }
+	void EndManiacLoadProcess() { maniac_load_ended = true; }
+	bool HasManiacMapStartup() const { return maniac_loaded && !maniac_startup_complete; }
+	bool AdvanceManiacMapStartup();
 
 private:
 	std::string InelukiReadLink(Filesystem_Stream::InputStream& stream);
+	void ResetManiacFaceInterval();
+	void ResetManiacFaceFrameDelay();
 
 	void OnBgmReady(FileRequestResult* result);
 	void OnBgmInelukiReady(FileRequestResult* result);
@@ -458,6 +474,7 @@ private:
 	void OnSeInelukiReady(FileRequestResult* result, lcf::rpg::Sound se);
 	void OnChangeSystemGraphicReady(FileRequestResult* result);
 private:
+	void ApplyManiacFpsRequest();
 	lcf::rpg::SaveSystem data;
 	const lcf::rpg::System* dbsys;
 	FileRequestBinding music_request_id;
@@ -466,10 +483,16 @@ private:
 	Color bg_color = Color{ 0, 0, 0, 255 };
 	bool bgm_pending = false;
 	int loaded_frame_count = 0;
+	bool maniac_loaded = false;
+	bool maniac_load_ended = false;
+	bool maniac_startup_complete = false;
+	int maniac_startup_updates = 0;
+	int maniac_face_interval_elapsed = 0;
+	int maniac_face_interval_limit = 0;
+	int maniac_face_frame_elapsed = 0;
+	int maniac_face_frame_limit = 0;
+	bool maniac_face_return_leg = false;
 
-	// Game options that are not saved
-	bool maniac_fast_forward_text = false;
-	bool message_mouse = false;
 };
 
 inline bool Game_System::HasSystemGraphic() {
@@ -507,8 +530,8 @@ inline int Game_System::GetMessageFaceIndex() {
 	return data.face_id;
 }
 
-inline void Game_System::SetMessageFaceIndex(int index) {
-	data.face_id = index;
+inline void Game_System::SetManiacFaceAnimationFlags(int32_t flags) {
+	data.maniac_face_animation_flags = flags;
 }
 
 inline bool Game_System::IsMessageFaceFlipped() {
@@ -663,57 +686,12 @@ inline bool Game_System::GetAllowEscape() {
 	return data.escape_allowed;
 }
 
-inline void Game_System::SetAllowSave(bool allow) {
-	data.save_allowed = allow;
-}
-
 inline bool Game_System::GetAllowSave() {
 	return data.save_allowed;
 }
 
-inline void Game_System::SetAllowMenu(bool allow) {
-	data.menu_allowed = allow;
-}
-
 inline bool Game_System::GetAllowMenu() {
 	return data.menu_allowed;
-}
-
-inline void Game_System::SetFastForwardText(bool enabled) {
-	maniac_fast_forward_text = enabled;
-}
-
-inline bool Game_System::IsFastForwardText() const {
-	return maniac_fast_forward_text;
-}
-
-inline void Game_System::SetMessageMouseEnabled(bool enabled) {
-	message_mouse = enabled;
-}
-
-inline bool Game_System::IsMessageMouseEnabled() const {
-	return message_mouse;
-}
-
-inline void Game_System::SetBattleOrigin(int origin) {
-	data.maniac_battle_origin = origin;
-}
-
-inline int Game_System::GetBattleOrigin() const {
-	return data.maniac_battle_origin;
-}
-
-inline void Game_System::SetMessageFaceSize(int width, int height) {
-	data.maniac_message_face_width = width;
-	data.maniac_message_face_height = height;
-}
-
-inline int Game_System::GetMessageFaceWidth() const {
-	return data.maniac_message_face_width;
-}
-
-inline int Game_System::GetMessageFaceHeight() const {
-	return data.maniac_message_face_height;
 }
 
 #endif

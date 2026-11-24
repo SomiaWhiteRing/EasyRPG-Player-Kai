@@ -18,7 +18,11 @@
 #ifndef EP_PICTURE_SPRITE_H
 #define EP_PICTURE_SPRITE_H
 
+#include "game_netplay.h"
 #include "sprite.h"
+#include <array>
+#include <lcf/rpg/savepicture.h>
+#include <optional>
 
 class Bitmap;
 
@@ -45,7 +49,27 @@ public:
 
 	void Draw(Bitmap& dst) override;
 
-	void OnPictureShow();
+	struct NetplayPose {
+		lcf::rpg::SavePicture data;
+		BitmapRef bitmap;
+		Tone tone;
+		Color flash;
+		int shake_x;
+		int shake_y;
+		std::optional<std::array<int, 14>> maniac_pixels;
+		bool immediate_preview = false;
+		std::optional<Game_Netplay::PictureView> captured_view;
+		int birth = -1;
+	};
+	void PresentNetplay(NetplayPose pose);
+	const NetplayPose* GetNetplayPose() const { return netplay_pose.get(); }
+
+	void OnPictureShow(bool reuse_pixels = false);
+	void SetPictureId(int id);
+	void UpdateManiacPixels();
+	void MaterializeManiacPixels() const;
+	void ResetManiacPixels();
+	BitmapRef GetPreparedBitmap(Rect& rect) const;
 
 	/** @return Width of a single spritesheet frame or the entire width if the picture has no spritesheet */
 	int GetFrameWidth() const;
@@ -55,9 +79,21 @@ public:
 
 	int GetPictureId() const;
 
-	void SetPictureId(int pic_id);
 
 private:
+	void PaintAttachedWindow(Bitmap& bitmap);
+	bool RefreshStandard(int target_width, const lcf::rpg::SavePicture& data, int frames,
+		const Tone& tone, const Color& flash, int shake_x, int shake_y,
+		int reflection, int offset_x, int offset_y);
+	void DrawStandard(Bitmap& dst, const lcf::rpg::SavePicture& data, int frames,
+		const Tone& screen_tone, const Color& flash, int shake_x, int shake_y, int reflection, int offset_x, int offset_y);
+	void UpdatePictureZ();
+	std::unique_ptr<NetplayPose> netplay_pose;
+	mutable BitmapRef maniac_source;
+	mutable BitmapRef maniac_prepared;
+	mutable std::array<int, 14> maniac_prepare_state{};
+	mutable uint64_t maniac_source_revision = 0;
+	mutable bool maniac_pixels_pending = false;
 	int last_spritesheet_frame = -1;
 	int pic_id = 0;
 	const bool feature_spritesheet = false;
@@ -67,11 +103,6 @@ private:
 
 inline int Sprite_Picture::GetPictureId() const {
 	return pic_id;
-}
-
-inline void Sprite_Picture::SetPictureId(int pic_id) {
-	this->pic_id = pic_id;
-	OnPictureShow();
 }
 
 #endif

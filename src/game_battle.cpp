@@ -36,6 +36,8 @@
 #include "output.h"
 #include "utils.h"
 #include "rand.h"
+#include <lcf/scope_guard.h>
+#include <utility>
 
 namespace Game_Battle {
 	const lcf::rpg::Troop* troop = nullptr;
@@ -43,6 +45,7 @@ namespace Game_Battle {
 	std::string background_name;
 
 	std::unique_ptr<Game_Interpreter_Battle> interpreter;
+	Game_Interpreter_Battle* maniac_active_interpreter = nullptr;
 	/** Contains battle related sprites */
 	std::unique_ptr<Spriteset_Battle> spriteset;
 
@@ -55,6 +58,18 @@ namespace Game_Battle {
 }
 
 namespace {
+	struct BattleCommonEvent {
+		int id;
+		std::shared_ptr<Game_Interpreter_Battle> interpreter;
+	};
+	std::vector<BattleCommonEvent> start_events;
+	std::vector<BattleCommonEvent> parallel_events;
+	size_t start_event_index = 0;
+	size_t parallel_event_index = 0;
+	bool resuming_parallel_events = false;
+	bool maniac_force_flee = false;
+	bool maniac_battle_cancelled = false;
+
 	int terrain_id;
 	lcf::rpg::System::BattleCondition battle_cond = lcf::rpg::System::BattleCondition_none;
 	lcf::rpg::System::BattleFormation battle_form = lcf::rpg::System::BattleFormation_terrain;
@@ -70,7 +85,20 @@ void Game_Battle::Init(int troop_id) {
 	Main_Data::game_enemyparty->ResetBattle(troop_id);
 	Main_Data::game_actors->ResetBattle();
 
-	interpreter.reset(new Game_Interpreter_Battle(troop->pages));
+	interpreter.reset(new Game_Interpreter_Battle(troop->pages, troop->ID));
+	start_events.clear();
+	parallel_events.clear();
+	start_event_index = parallel_event_index = 0;
+	resuming_parallel_events = false;
+	maniac_force_flee = false;
+	maniac_battle_cancelled = false;
+	maniac_active_interpreter = nullptr;
+	if (Player::IsPatchManiac()) {
+		for (const auto& event : lcf::Data::commonevents) {
+			if (event.trigger == 6) start_events.push_back({event.ID, {}});
+			if (event.trigger == 7) parallel_events.push_back({event.ID, {}});
+		}
+	}
 	spriteset.reset(new Spriteset_Battle(background_name, terrain_id));
 	spriteset->Update();
 	animation_actors.reset();
@@ -88,6 +116,13 @@ void Game_Battle::Quit() {
 	}
 
 	interpreter.reset();
+	start_events.clear();
+	parallel_events.clear();
+	start_event_index = parallel_event_index = 0;
+	resuming_parallel_events = false;
+	maniac_force_flee = false;
+	maniac_battle_cancelled = false;
+	maniac_active_interpreter = nullptr;
 	spriteset.reset();
 	animation_actors.reset();
 	animation_enemies.reset();
@@ -107,6 +142,85 @@ void Game_Battle::Quit() {
 	Main_Data::game_actors->ResetBattle();
 	Main_Data::game_enemyparty->ResetBattle(0);
 	Main_Data::game_pictures->OnBattleEnd();
+}
+
+bool Game_Battle::RequestManiacForceFlee() {
+	// Native 01d2b0 tests eligibility when the command executes.
+	for (auto* actor : Main_Data::game_party->GetActors()) {
+		if (!actor->IsHidden() && actor->CanActOrRecoverable()) {
+			maniac_force_flee = true;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool Game_Battle::IsManiacForceFleeRequested() {
+	return Player::IsPatchManiac() && maniac_force_flee;
+}
+
+void Game_Battle::CancelManiacBattle() {
+	if (Player::IsPatchManiac()) maniac_battle_cancelled = true;
+}
+
+bool Game_Battle::IsManiacBattleCancelled() {
+	return Player::IsPatchManiac() && IsBattleRunning()
+		&& (maniac_battle_cancelled || Player::exit_flag || Player::reset_flag);
+}
+
+bool Game_Battle::IsManiacBattleStarting() {
+	return start_event_index < start_events.size();
+}
+
+AsyncOp Game_Battle::UpdateManiacCommonEvents() {
+	if (!Player::IsPatchManiac() || !IsBattleRunning() || IsManiacHookPumping()) return {};
+	const auto enabled = [](int id) {
+		const auto* event = lcf::ReaderUtil::GetElement(lcf::Data::commonevents, id);
+		return event && (!event->switch_flag || Main_Data::game_switches->Get(event->switch_id));
+	};
+	const auto update = [](BattleCommonEvent& entry, bool once) {
+		if (!entry.interpreter) {
+			entry.interpreter = std::make_shared<Game_Interpreter_Battle>(once);
+			const auto& event = *lcf::ReaderUtil::GetElement(lcf::Data::commonevents, entry.id);
+			if (once) {
+				entry.interpreter->Push<InterpreterExecutionType::BattleStart, InterpreterEventType::CommonEvent>(event.event_commands, entry.id);
+			} else {
+				entry.interpreter->Push<InterpreterExecutionType::BattleParallel, InterpreterEventType::CommonEvent>(event.event_commands, entry.id);
+			}
+		}
+		// A nested hook can retire the scene; keep this invocation alive until it returns.
+		auto current = entry.interpreter;
+		auto* previous = SetManiacActiveInterpreter(current.get());
+		auto restore = lcf::makeScopeGuard([previous]() { SetManiacActiveInterpreter(previous); });
+		current->Update(!current->IsAsyncPending());
+		return current->GetAsyncOp();
+	};
+	if (!resuming_parallel_events) {
+		while (IsManiacBattleStarting()) {
+			auto& event = start_events[start_event_index];
+			if (event.interpreter || enabled(event.id)) {
+				auto operation = update(event, true);
+				if (!IsBattleRunning() || operation.IsActive()) return operation;
+				if (event.interpreter->IsRunning()) break;
+			}
+			++start_event_index;
+		}
+	}
+	while (parallel_event_index < parallel_events.size()) {
+		auto& event = parallel_events[parallel_event_index];
+		if (resuming_parallel_events || enabled(event.id)) {
+			auto operation = update(event, false);
+			if (!IsBattleRunning()) return operation;
+			if (operation.IsActive()) {
+				resuming_parallel_events = true;
+				return operation;
+			}
+		}
+		resuming_parallel_events = false;
+		++parallel_event_index;
+	}
+	parallel_event_index = 0;
+	return {};
 }
 
 void Game_Battle::UpdateAnimation() {
@@ -129,10 +243,12 @@ void Game_Battle::UpdateGraphics() {
 }
 
 bool Game_Battle::CheckWin() {
+	if (Game_Interpreter_Battle::IsManiacBattleEndDeferred()) return false;
 	return !Main_Data::game_enemyparty->IsAnyActive();
 }
 
 bool Game_Battle::CheckLose() {
+	if (Game_Interpreter_Battle::IsManiacBattleEndDeferred()) return false;
 	// If there are active characters, but all of them are in a state with Restriction "Do Nothing" and 0% recovery probability (including death), it's game over
 	// Physical recovery doesn't matter in this case
 	for (auto& actor : Main_Data::game_party->GetActors()) {
@@ -194,7 +310,9 @@ void Game_Battle::UpdateAtbGauges() {
 	Main_Data::game_enemyparty->GetBattlers(battlers);
 	Main_Data::game_party->GetBattlers(battlers);
 
-	const auto use_2k3e_algo = Player::IsRPG2k3E();
+	// Maniac uses the linear 300000 / (sum_agi * 100 / (agi + 1)) increment.
+	// The English RPG_RT low-gauge multiplier is absent from its ATB update.
+	const auto use_2k3e_algo = Player::IsRPG2k3E() && !Player::IsPatchManiac();
 
 	int sum_agi = 0;
 	for (auto* bat: battlers) {
@@ -206,12 +324,17 @@ void Game_Battle::UpdateAtbGauges() {
 	sum_agi *= 100;
 
 	const int max_atb = Game_Battler::GetMaxAtbGauge();
+	const bool native_maniac = Player::IsPatchManiac();
 
 	for (auto* bat: battlers) {
 		// RPG_RT always updates atb for non-hidden enemies, even if they can't act.
 		// We don't update ATB for battlers with a pending battle algo
 		if (!bat->GetBattleAlgorithm() && bat->Exists() && (bat->CanAct() || bat->GetType() == Game_Battler::Type_Enemy))
 		{
+			if (native_maniac) {
+				// 250921 limits only the upper bound before the hook sees the gauge.
+				bat->SetManiacAtbGauge(std::min(bat->GetAtbGauge(), max_atb));
+			}
 			const auto agi = bat->GetAgi();
 			auto increment = max_atb / (sum_agi / (agi + 1));
 			if (use_2k3e_algo) {
@@ -225,24 +348,26 @@ void Game_Battle::UpdateAtbGauges() {
 				bat->GetType() == Game_Battler::Type_Enemy,
 				bat->GetPartyIndex(),
 				bat->GetAtbGauge(),
-				increment
+				increment, 0, 0, &increment
 			);
+			if (IsManiacBattleCancelled()) return;
 
-			bat->IncrementAtbGauge(increment);
+			if (native_maniac) {
+				bat->SetManiacAtbGauge(static_cast<int32_t>(
+					static_cast<uint32_t>(bat->GetAtbGauge()) + static_cast<uint32_t>(increment)));
+			} else {
+				bat->IncrementAtbGauge(increment);
+			}
 		}
 	}
 }
 
-bool Game_Battle::ManiacBattleHook(Game_Interpreter_Battle::ManiacBattleHookType hook_type, int var1, int var2, int var3, int var4, int var5, int var6) {
-	if (Player::IsPatchManiac() && interpreter) {
-		return interpreter->ManiacBattleHook(hook_type, var1, var2, var3, var4, var5, var6);
+bool Game_Battle::ManiacBattleHook(Game_Interpreter_Battle::ManiacBattleHookType hook_type, int var1, int var2, int var3, int var4, int var5, int var6, int* hook_result) {
+	if (Player::IsPatchManiac() && interpreter && !IsManiacBattleCancelled()) {
+		return GetInterpreterBattle().ManiacBattleHook(hook_type, var1, var2, var3, var4, var5, var6, hook_result);
 	} else {
 		return false;
 	}
-}
-
-bool Game_Battle::ManiacProcessSubEvents() {
-	return interpreter->ProcessManiacSubEvents();
 }
 
 void Game_Battle::ChangeBackground(const std::string& name) {
@@ -273,7 +398,21 @@ Game_Interpreter& Game_Battle::GetInterpreter() {
 
 Game_Interpreter_Battle& Game_Battle::GetInterpreterBattle() {
 	assert(interpreter);
+	if (maniac_active_interpreter) return *maniac_active_interpreter;
 	return *interpreter;
+}
+
+Game_Interpreter_Battle& Game_Battle::GetPrimaryInterpreterBattle() {
+	assert(interpreter);
+	return *interpreter;
+}
+
+Game_Interpreter_Battle* Game_Battle::SetManiacActiveInterpreter(Game_Interpreter_Battle* active) {
+	return std::exchange(maniac_active_interpreter, active);
+}
+
+bool Game_Battle::IsManiacHookPumping() {
+	return maniac_active_interpreter != nullptr;
 }
 
 void Game_Battle::SetTerrainId(int id) {

@@ -57,6 +57,7 @@ public:
 	static MapUpdateAsyncContext FromMessage(AsyncOp aop);
 
 	AsyncOp GetAsyncOp() const;
+	void SetAsyncOp(AsyncOp operation) { async_op = operation; }
 
 	int GetParallelCommonEvent() const;
 	int GetParallelMapEvent() const;
@@ -546,6 +547,9 @@ namespace Game_Map {
 	 */
 	void SetNeedRefresh(bool refresh);
 
+	/** Refresh map pages at a Maniac command's commit point in im mode. */
+	void RefreshAfterManiacChange();
+
 	/**
 	 * Gets lower passages list.
 	 *
@@ -696,6 +700,11 @@ namespace Game_Map {
 	void RemoveAllPendingMoves();
 
 	void UpdateProcessedFlags(bool is_preupdate);
+	// Map and common parallel events for a synchronized scene.
+	bool UpdateNetplay();
+	bool UpdateNetplay(MapUpdateAsyncContext& actx);
+	void CaptureNetplay(lcf::rpg::Save& state);
+	void RestoreNetplay(lcf::rpg::Save& state);
 	bool UpdateCommonEvents(MapUpdateAsyncContext& actx);
 	bool UpdateMapEvents(MapUpdateAsyncContext& actx);
 	bool UpdateMessage(MapUpdateAsyncContext& actx);

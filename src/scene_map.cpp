@@ -23,6 +23,7 @@
 #include "scene_settings.h"
 #include "main_data.h"
 #include "game_map.h"
+#include "game_netplay.h"
 #include "game_message.h"
 #include "game_party.h"
 #include "game_player.h"
@@ -30,6 +31,7 @@
 #include "game_screen.h"
 #include "game_pictures.h"
 #include "game_variables.h"
+#include "game_maniac_self_variables.h"
 #include <lcf/rpg/system.h>
 #include <lcf/lsd/reader.h>
 #include "player.h"
@@ -96,6 +98,13 @@ void Scene_Map::StartFromSave(int from_save_id) {
 	Start();
 }
 
+void Scene_Map::UpdateManiacLoadDelay() {
+	if (!maniac_reset_presentation_wait) return;
+	// Reset's native release gate does not issue another title-reset request.
+	Player::reset_flag = false;
+	if (Input::IsRawKeyPressed(Input::Keys::F12)) SetDelayFrames(20);
+}
+
 void Scene_Map::Start2(MapUpdateAsyncContext actx) {
 	PreUpdate(actx);
 
@@ -118,7 +127,7 @@ void Scene_Map::Start2(MapUpdateAsyncContext actx) {
 	// We do the start game fade in transition here instead of TransitionIn callback,
 	// in order to make async logic work properly.
 	auto& transition = Transition::instance();
-	if (transition.IsErasedNotActive()) {
+	if (transition.IsErasedNotActive() && !(Player::IsPatchManiac() && Main_Data::game_system->HasManiacMapStartup())) {
 		transition.InitShow(Transition::TransitionFadeIn, this);
 	}
 
@@ -131,6 +140,9 @@ void Scene_Map::Continue(SceneType prev_scene) {
 
 	if (prev_scene == Scene::Battle) {
 		Game_Map::OnContinueFromBattle();
+	} else if (Player::IsPatchManiac() && Game_Map::GetNeedRefresh()) {
+		// Keep EasyRPG's scene commits independent of the event mode tails.
+		Game_Map::Refresh();
 	}
 
 	// Player cast Escape / Teleport from menu
@@ -154,6 +166,8 @@ void Scene_Map::UpdateGraphics() {
 
 void Scene_Map::TransitionIn(SceneType prev_scene) {
 	auto& transition = Transition::instance();
+	if (Player::IsPatchManiac()
+		&& Main_Data::game_system->HasManiacMapStartup()) return;
 
 	// Teleport already setup a transition.
 	if (transition.IsActive()) {
@@ -239,7 +253,26 @@ void Scene_Map::PreUpdateForegroundEvents(MapUpdateAsyncContext& actx) {
 	UpdateGraphics();
 }
 
+void Scene_Map::QueueManiacLoad(AsyncOp operation) {
+	maniac_pending_load = operation;
+}
+
 void Scene_Map::vUpdate() {
+	if (maniac_pending_load.IsActive()) {
+		const auto operation = maniac_pending_load;
+		maniac_pending_load = {};
+		// The battle caller has unwound before the existing map loader
+		// replaces game objects and starts the saved continuation.
+		OnAsyncSuspend([]() {}, operation, false);
+		return;
+	}
+	if (Player::game_config.netplay_enabled && Game_Netplay::PreparesMap(Game_Map::GetMapId()) &&
+			UpdateNetplayOpening({})) return;
+	if (Player::game_config.netplay_enabled && Game_Netplay::UpdateMap()) {
+		UpdateGraphics();
+		if (Main_Data::game_player->IsPendingTeleport()) UpdateStage2();
+		return;
+	}
 	if (activate_inn) {
 		UpdateInn();
 		return;
@@ -249,7 +282,26 @@ void Scene_Map::vUpdate() {
 	UpdateStage1(actx);
 }
 
+bool Scene_Map::UpdateNetplayOpening(MapUpdateAsyncContext actx) {
+	if (!Game_Netplay::UpdatePreparation(actx)) return false;
+	UpdateGraphics();
+	if (actx.IsActive()) {
+		OnAsyncSuspend([this, actx]() { UpdateNetplayOpening(actx); }, actx.GetAsyncOp(), false);
+	}
+	return true;
+}
+
 void Scene_Map::UpdateStage1(MapUpdateAsyncContext actx) {
+	if (!actx.IsActive() && Player::IsPatchManiac()
+		&& Main_Data::game_system->AdvanceManiacMapStartup()) {
+		auto& transition = Transition::instance();
+		if (transition.IsErasedNotActive()) {
+			// The pinned startup fade raises brightness by ten per common tick.
+			transition.InitShow(Transition::TransitionFadeIn, this, 10);
+			AsyncNext([this, actx]() { UpdateStage1(actx); });
+			return;
+		}
+	}
 	Game_Map::Update(actx);
 	UpdateGraphics();
 
@@ -288,7 +340,8 @@ void Scene_Map::UpdateSceneCalling() {
 		}
 	}
 
-	if (call == nullptr && Input::IsTriggered(Input::HISTORY_MENU)) {
+	if (call == nullptr && Player::player_config.extra_message_history.Get()
+			&& Input::IsTriggered(Input::HISTORY_MENU)) {
 		// 只有在对话正在显示时才能打开历史记录
 		if (Game_Message::IsMessageActive() || Game_Message::IsMessagePending()) {
 			call = std::make_shared<Scene_History>();
@@ -296,7 +349,8 @@ void Scene_Map::UpdateSceneCalling() {
 	}
 
 	// 鼠标滚轮上滚打开历史记录（只在等待输入状态下）
-	if (call == nullptr && Input::IsTriggered(Input::SCROLL_UP)) {
+	if (call == nullptr && Player::player_config.extra_message_history.Get()
+			&& Player::player_config.extra_mouse_support.Get() && Input::IsTriggered(Input::SCROLL_UP)) {
 		Window_Message* msgWindow = Game_Message::GetWindow();
 		if (msgWindow && msgWindow->GetPause()) {
 			// 只在等待输入状态（暂停状态）下生效
@@ -305,7 +359,8 @@ void Scene_Map::UpdateSceneCalling() {
 	}
 
 	if (Player::debug_flag) {
-		if (call == nullptr && Input::IsTriggered(Input::DEBUG_MENU)) {
+		if (call == nullptr && Input::IsTriggered(Input::DEBUG_MENU)
+				&& !Main_Data::game_system->IsManiacFeatureDisabled(32)) {
 			call = std::make_shared<Scene_Debug>();
 		}
 
@@ -321,9 +376,21 @@ void Scene_Map::UpdateSceneCalling() {
 
 void Scene_Map::StartPendingTeleport(TeleportParams tp) {
 	auto& transition = Transition::instance();
+	if (Player::game_config.netplay_enabled) {
+		const auto [erase, show, delay] = Game_Netplay::TakeTransferFade();
+		if (erase > 0) {
+			tp.netplay_fade_out = erase;
+			tp.netplay_fade_in = show;
+			tp.netplay_delay = delay;
+		}
+	}
 
 	if (!transition.IsErasedNotActive() && tp.erase_screen) {
-		transition.InitErase(Main_Data::game_system->GetTransition(Main_Data::game_system->Transition_TeleportErase), this);
+		if (tp.netplay_fade_out > 0) {
+			transition.InitErase(Transition::TransitionFadeOut, this, tp.netplay_fade_out);
+		} else {
+			transition.InitErase(Main_Data::game_system->GetTransition(Main_Data::game_system->Transition_TeleportErase), this);
+		}
 	}
 
 	AsyncNext([=]() { FinishPendingTeleport(tp); });
@@ -340,7 +407,8 @@ void Scene_Map::FinishPendingTeleport(TeleportParams tp) {
 }
 
 void Scene_Map::FinishPendingTeleport2(MapUpdateAsyncContext actx, TeleportParams tp) {
-	PreUpdate(actx);
+	const bool netplay_setup = Player::game_config.netplay_enabled && Game_Netplay::PreparesMap(Game_Map::GetMapId());
+	if (!netplay_setup) PreUpdate(actx);
 
 	if (actx.IsActive()) {
 		OnAsyncSuspend([=] { FinishPendingTeleport2(actx, tp); }, actx.GetAsyncOp(), true);
@@ -360,7 +428,21 @@ void Scene_Map::FinishPendingTeleport2(MapUpdateAsyncContext actx, TeleportParam
 	auto& transition = Transition::instance();
 
 	// This logic was tested against RPG_RT and works this way ...
-	if (tp.use_default_transition_in && transition.IsErasedNotActive()) {
+	if (netplay_setup) {
+		tp.run_foreground_events = false;
+	} else if (tp.netplay_fade_in > 0 && !screen_erased_by_event) {
+		auto reveal = [this, actx, tp]() {
+			Transition::instance().InitShow(Transition::TransitionFadeIn, this, tp.netplay_fade_in);
+			AsyncNext([this, actx, tp]() { FinishPendingTeleport3(actx, tp); });
+		};
+		if (tp.netplay_delay > 0) {
+			SetDelayFrames(tp.netplay_delay);
+			AsyncNext(std::move(reveal));
+		} else {
+			reveal();
+		}
+		return;
+	} else if (tp.use_default_transition_in && transition.IsErasedNotActive()) {
 		transition.InitShow(Transition::TransitionFadeIn, this);
 	} else if (!tp.use_default_transition_in && !screen_erased_by_event) {
 		transition.InitShow(Main_Data::game_system->GetTransition(Main_Data::game_system->Transition_TeleportShow), this);
@@ -412,17 +494,35 @@ void Scene_Map::OnAsyncSuspend(F&& f, AsyncOp aop, bool is_preupdate) {
 
 	if (aop.GetType() == AsyncOp::eSave) {
 		auto savefs = FileFinder::Save();
-		bool success = Scene_Save::Save(savefs, aop.GetSaveSlot());
-		if (aop.GetSaveResultVar() > 0) {
-			Main_Data::game_variables->Set(aop.GetSaveResultVar(), success ? 1 : 0);
-			Game_Map::SetNeedRefresh(true);
+		bool success = Scene_Save::Save(savefs, aop.GetSaveSlot(), true, aop.GetSaveSlot() <= 15);
+		if (aop.IsSaveResultEnabled()) {
+			if (aop.GetSaveResultVar() > 0) Main_Data::game_variables->Set(aop.GetSaveResultVar(), success ? 1 : 0);
+			else ApplyManiacSaveResult(aop, success, Main_Data::game_maniac_self_variables.get());
+			if (Player::IsPatchManiac()) Game_Map::RefreshAfterManiacChange();
+			else Game_Map::SetNeedRefresh(true);
 		}
 	}
 
 	if (aop.GetType() == AsyncOp::eLoad) {
 		auto savefs = FileFinder::Save();
 		std::string save_name = Scene_Save::GetSaveFilename(savefs, aop.GetSaveSlot());
+		if (aop.GetLoadPresentation() == 1) {
+			Transition::instance().InitErase(Transition::TransitionCutOut, this, 0);
+			maniac_reset_presentation_wait = true;
+			SetDelayFrames(20);
+			AsyncNext([this, save_name, slot = aop.GetSaveSlot()]() {
+				maniac_reset_presentation_wait = false;
+				Player::reset_flag = false;
+				Player::LoadSavegame(save_name, slot);
+			});
+			return;
+		}
 		Player::LoadSavegame(save_name, aop.GetSaveSlot());
+		if (aop.GetLoadPresentation() == 2) {
+			// StartFromSave owns the new map continuation. Retire the old
+			// update context even when reset presentation was skipped.
+			return;
+		}
 	}
 
 	if (aop.GetType() == AsyncOp::eCloneMapEvent) {
@@ -453,7 +553,13 @@ void Scene_Map::OnAsyncSuspend(F&& f, AsyncOp aop, bool is_preupdate) {
 
 	if (aop.GetType() == AsyncOp::eShowScreen) {
 		auto tt = static_cast<Transition::Type>(aop.GetTransitionType());
-		transition.InitShow(tt, this);
+		int duration = -1;
+		if (Player::IsPatchManiac() && tt == Transition::TransitionFadeIn) {
+			// RPG_RT takes 34 ticks from black or 41 ticks for a crossfade.
+			// Kai resumes the event on the tick after the transition ends.
+			duration = transition.IsErasedNotActive() ? 33 : 40;
+		}
+		transition.InitShow(tt, this, duration);
 		screen_erased_by_event = false;
 	}
 

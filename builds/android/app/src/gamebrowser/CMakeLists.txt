@@ -9,7 +9,7 @@ add_library(gamebrowser
 
 set_target_properties(gamebrowser PROPERTIES DEBUG_POSTFIX "")
 
-target_link_libraries(gamebrowser easyrpg_android)
+target_link_libraries(gamebrowser easyrpg_android ${PLAYER_LIBLCF_TARGET})
 
 if(BUILD_SHARED_LIBS)
 	set_property(TARGET gamebrowser PROPERTY POSITION_INDEPENDENT_CODE ON)

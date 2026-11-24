@@ -156,6 +156,7 @@ void Game_BattleAlgorithm::AlgorithmBase::ApplyCustomEffect() {
 }
 
 int Game_BattleAlgorithm::AlgorithmBase::ApplySwitchEffect() {
+	if (Game_Battle::IsManiacBattleCancelled()) return 0;
 	const auto sw = GetAffectedSwitch();
 	if (sw > 0) {
 		Main_Data::game_switches->Set(sw, true);
@@ -164,6 +165,7 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplySwitchEffect() {
 }
 
 int Game_BattleAlgorithm::AlgorithmBase::ApplyHpEffect() {
+	if (Game_Battle::IsManiacBattleCancelled()) return 0;
 	auto* target = GetTarget();
 	assert(target);
 
@@ -173,6 +175,7 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplyHpEffect() {
 	int hp = GetAffectedHp();
 	if (hp != 0) {
 		hp = target->ChangeHp(hp, true);
+		if (Game_Battle::IsManiacBattleCancelled()) return hp;
 		if (IsAbsorbHp()) {
 			// Only absorb the hp that were left
 			source->ChangeHp(-hp, true);
@@ -182,6 +185,7 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplyHpEffect() {
 }
 
 int Game_BattleAlgorithm::AlgorithmBase::ApplySpEffect() {
+	if (Game_Battle::IsManiacBattleCancelled()) return 0;
 	auto* target = GetTarget();
 	assert(target);
 	auto sp = GetAffectedSp();
@@ -195,9 +199,9 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplySpEffect() {
 		Game_Battle::ManiacBattleHook(
 			Game_Interpreter_Battle::ManiacBattleHookType::StatChange,
 			target->GetType() == Game_Battler::Type_Enemy,
-			target->GetPartyIndex(),
-			target->GetDisplayX(),
-			target->GetDisplayY(),
+			target->GetManiacHookIndex(),
+			target->GetManiacParamHookPosition().x,
+			target->GetManiacParamHookPosition().y,
 			3,
 			sp
 		);
@@ -207,6 +211,7 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplySpEffect() {
 }
 
 int Game_BattleAlgorithm::AlgorithmBase::ApplyAtkEffect() {
+	if (Game_Battle::IsManiacBattleCancelled()) return 0;
 	auto* target = GetTarget();
 	assert(target);
 	auto atk = GetAffectedAtk();
@@ -219,9 +224,9 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplyAtkEffect() {
 		Game_Battle::ManiacBattleHook(
 			Game_Interpreter_Battle::ManiacBattleHookType::StatChange,
 			target->GetType() == Game_Battler::Type_Enemy,
-			target->GetPartyIndex(),
-			target->GetDisplayX(),
-			target->GetDisplayY(),
+			target->GetManiacHookIndex(),
+			target->GetManiacParamHookPosition().x,
+			target->GetManiacParamHookPosition().y,
 			4,
 			atk
 		);
@@ -230,6 +235,7 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplyAtkEffect() {
 }
 
 int Game_BattleAlgorithm::AlgorithmBase::ApplyDefEffect() {
+	if (Game_Battle::IsManiacBattleCancelled()) return 0;
 	auto* target = GetTarget();
 	assert(target);
 	auto def = GetAffectedDef();
@@ -242,9 +248,9 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplyDefEffect() {
 		Game_Battle::ManiacBattleHook(
 			Game_Interpreter_Battle::ManiacBattleHookType::StatChange,
 			target->GetType() == Game_Battler::Type_Enemy,
-			target->GetPartyIndex(),
-			target->GetDisplayX(),
-			target->GetDisplayY(),
+			target->GetManiacHookIndex(),
+			target->GetManiacParamHookPosition().x,
+			target->GetManiacParamHookPosition().y,
 			5,
 			def
 		);
@@ -253,6 +259,7 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplyDefEffect() {
 }
 
 int Game_BattleAlgorithm::AlgorithmBase::ApplySpiEffect() {
+	if (Game_Battle::IsManiacBattleCancelled()) return 0;
 	auto* target = GetTarget();
 	assert(target);
 	auto spi = GetAffectedSpi();
@@ -265,9 +272,9 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplySpiEffect() {
 		Game_Battle::ManiacBattleHook(
 			Game_Interpreter_Battle::ManiacBattleHookType::StatChange,
 			target->GetType() == Game_Battler::Type_Enemy,
-			target->GetPartyIndex(),
-			target->GetDisplayX(),
-			target->GetDisplayY(),
+			target->GetManiacHookIndex(),
+			target->GetManiacParamHookPosition().x,
+			target->GetManiacParamHookPosition().y,
 			6,
 			spi
 		);
@@ -276,6 +283,7 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplySpiEffect() {
 }
 
 int Game_BattleAlgorithm::AlgorithmBase::ApplyAgiEffect() {
+	if (Game_Battle::IsManiacBattleCancelled()) return 0;
 	auto* target = GetTarget();
 	assert(target);
 	auto agi = GetAffectedAgi();
@@ -288,9 +296,9 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplyAgiEffect() {
 		Game_Battle::ManiacBattleHook(
 			Game_Interpreter_Battle::ManiacBattleHookType::StatChange,
 			target->GetType() == Game_Battler::Type_Enemy,
-			target->GetPartyIndex(),
-			target->GetDisplayX(),
-			target->GetDisplayY(),
+			target->GetManiacHookIndex(),
+			target->GetManiacParamHookPosition().x,
+			target->GetManiacParamHookPosition().y,
 			7,
 			agi
 		);
@@ -299,6 +307,7 @@ int Game_BattleAlgorithm::AlgorithmBase::ApplyAgiEffect() {
 }
 
 bool Game_BattleAlgorithm::AlgorithmBase::ApplyStateEffect(StateEffect se) {
+	if (Game_Battle::IsManiacBattleCancelled()) return false;
 	auto* target = GetTarget();
 	if (!target) {
 		return false;
@@ -321,6 +330,7 @@ bool Game_BattleAlgorithm::AlgorithmBase::ApplyStateEffect(StateEffect se) {
 	}
 
 	// Apply revived hp healing
+	if (Game_Battle::IsManiacBattleCancelled()) return rc;
 	if (was_dead && !target->IsDead()) {
 		auto hp = GetAffectedHp();
 		target->ChangeHp(hp - 1, false);
@@ -336,6 +346,7 @@ void Game_BattleAlgorithm::AlgorithmBase::ApplyStateEffects() {
 }
 
 int Game_BattleAlgorithm::AlgorithmBase::ApplyAttributeShiftEffect(AttributeEffect ae) {
+	if (Game_Battle::IsManiacBattleCancelled()) return 0;
 	auto* target = GetTarget();
 	if (target) {
 		return target->ShiftAttributeRate(ae.attr_id, ae.shift);
@@ -432,6 +443,12 @@ void Game_BattleAlgorithm::AlgorithmBase::Start() {
 	source->SetCharged(false);
 }
 
+void Game_BattleAlgorithm::AlgorithmBase::SetOriginalSingleTarget(Game_Battler* target) {
+	assert(!party_target && num_original_targets == 1);
+	targets.front() = target;
+	current_target = targets.end();
+}
+
 bool Game_BattleAlgorithm::AlgorithmBase::vStart() {
 	return true;
 }
@@ -494,7 +511,8 @@ bool Game_BattleAlgorithm::AlgorithmBase::IsCurrentTargetValid() const {
 	if (current_target == targets.end()) {
 		return false;
 	}
-	return IsTargetValid(**current_target);
+	const auto& target = **current_target;
+	return (target.GetType() != Game_Battler::Type_Enemy || target.IsInParty()) && IsTargetValid(target);
 }
 
 bool Game_BattleAlgorithm::AlgorithmBase::TargetNextInternal() {

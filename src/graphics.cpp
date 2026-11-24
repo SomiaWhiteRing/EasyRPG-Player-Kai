@@ -30,8 +30,10 @@
 #include "drawable_mgr.h"
 #include "baseui.h"
 #include "game_clock.h"
-#include "game_screen.h"
 #include "main_data.h"
+#include "game_maniac_js.h"
+#include "game_netplay.h"
+#include "game_screen.h"
 
 using namespace std::chrono_literals;
 
@@ -107,6 +109,7 @@ void Graphics::UpdateTitle() {
 }
 
 void Graphics::Draw(Bitmap& dst) {
+	dst.ResetManiacPresentation();
 	auto& transition = Transition::instance();
 
 	auto min_z = std::numeric_limits<Drawable::Z_t>::min();
@@ -117,20 +120,53 @@ void Graphics::Draw(Bitmap& dst) {
 		min_z = transition.GetZ() + 1;
 		dst.Clear();
 	}
-	LocalDraw(dst, min_z, max_z);
+	const bool terminal_frame = min_z == std::numeric_limits<Drawable::Z_t>::min() &&
+		Game_Netplay::HasPendingTerminalPresentation();
+	LocalDraw(dst, min_z, max_z, terminal_frame);
+	if (terminal_frame) Game_Netplay::CompleteTerminalPresentation();
 #ifdef HAVE_ANDROID_MOVIE_PLAYER
 	if (Main_Data::game_screen) Main_Data::game_screen->DrawMovie(dst);
 #endif
 }
 
-void Graphics::LocalDraw(Bitmap& dst, Drawable::Z_t min_z, Drawable::Z_t max_z) {
+void Graphics::LocalDraw(Bitmap& dst, Drawable::Z_t min_z, Drawable::Z_t max_z, bool terminal_frame) {
 	auto& drawable_list = DrawableMgr::GetLocalList();
 
 	if (!drawable_list.empty() && min_z == std::numeric_limits<Drawable::Z_t>::min()) {
 		current_scene->DrawBackground(dst);
 	}
 
-	drawable_list.Draw(dst, min_z, max_z);
+	auto* screen = Main_Data::game_screen.get();
+	Drawable::Z_t zoom_z = 0;
+	if (Player::IsPatchManiac() && screen && current_scene) {
+		const int layer = screen->GetSaveData().maniac_zoom_layer;
+		if (current_scene->type == Scene::Map) {
+			zoom_z = Drawable::GetPriorityForMapLayer(layer);
+		} else if (current_scene->type == Scene::Battle) {
+			zoom_z = Drawable::GetPriorityForBattleLayer(layer);
+		}
+	}
+	// Pictures assigned to a layer are drawn before that layer's zoom pass.
+	if (zoom_z != 0) zoom_z += (1ULL << z_offset) - 1;
+	const auto draw = [&](Drawable::Z_t first, Drawable::Z_t last) {
+		if (zoom_z != 0 && first <= zoom_z && zoom_z <= last) {
+			drawable_list.Draw(dst, first, zoom_z);
+			screen->DrawZoom(dst);
+			drawable_list.Draw(dst, zoom_z + 1, last);
+		} else {
+			drawable_list.Draw(dst, first, last);
+		}
+	};
+	if (Player::game_config.netplay_enabled && min_z == std::numeric_limits<Drawable::Z_t>::min()) {
+		draw(min_z, std::min(max_z, static_cast<Drawable::Z_t>(Priority_Window) - 1));
+		Game_ManiacJs::DrawNetplayOverlay(dst, false);
+		if (max_z >= Priority_Window) {
+			draw(Priority_Window, max_z);
+			Game_ManiacJs::DrawNetplayOverlay(dst, true, terminal_frame);
+		}
+	} else {
+		draw(min_z, max_z);
+	}
 }
 
 std::shared_ptr<Scene> Graphics::UpdateSceneCallback() {

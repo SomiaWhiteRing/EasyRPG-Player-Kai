@@ -100,6 +100,7 @@ void SetupCommon();
 
 void Game_Map::OnContinueFromBattle() {
 	Main_Data::game_system->BgmPlay(Main_Data::game_system->GetBeforeBattleMusic());
+	if (Player::IsPatchManiac()) Refresh();
 }
 
 static Game_Map::Parallax::Params GetParallaxParams();
@@ -1255,7 +1256,17 @@ int Game_Map::CheckEvent(int x, int y) {
 }
 
 void Game_Map::Update(MapUpdateAsyncContext& actx, bool is_preupdate) {
-	if (GetNeedRefresh()) {
+	if (actx.IsActive()) {
+		// A ShowMessage create hook can suspend a foreground or parallel
+		// command as well as the message stage. Finish its window consumer
+		// before resuming the original stage, without repeating world updates.
+		const auto operation = Game_Message::ResumeManiacMessageHook();
+		if (operation.IsActive()) {
+			actx.SetAsyncOp(operation);
+			return;
+		}
+	}
+	if (!Player::IsPatchManiac() && GetNeedRefresh()) {
 		Refresh();
 	}
 
@@ -1304,6 +1315,13 @@ void Game_Map::Update(MapUpdateAsyncContext& actx, bool is_preupdate) {
 		Main_Data::game_party->UpdateTimers();
 		Main_Data::game_screen->Update();
 		Main_Data::game_pictures->Update(false);
+		if (Player::IsManiacPf()) {
+			// The pf page pass follows parallel events, movement and timers,
+			// and precedes the main interpreter. Foreground async resumes
+			// skip this block through the existing update context.
+			SetNeedRefresh(true);
+			if (GetNeedRefresh()) Refresh();
+		}
 	}
 
 	if (!actx.IsActive() || actx.IsForegroundEvent()) {
@@ -1332,6 +1350,48 @@ void Game_Map::UpdateProcessedFlags(bool is_preupdate) {
 	}
 }
 
+
+bool Game_Map::UpdateNetplay() {
+	MapUpdateAsyncContext actx;
+	return UpdateNetplay(actx);
+}
+
+bool Game_Map::UpdateNetplay(MapUpdateAsyncContext& actx) {
+	if (!actx.IsActive()) UpdateProcessedFlags(true);
+	if ((!actx.IsActive() || actx.IsParallelCommonEvent()) && !UpdateCommonEvents(actx)) return false;
+	if (!UpdateMapEvents(actx)) return false;
+	Main_Data::game_screen->Update();
+	Main_Data::game_pictures->Update(false, false);
+	if (GetNeedRefresh() || Player::IsManiacPf()) Refresh();
+	Parallax::Update();
+	return true;
+}
+
+void Game_Map::CaptureNetplay(lcf::rpg::Save& state) {
+	state.map_info = map_info;
+	state.map_info.events.clear();
+	for (auto& event : events) state.map_info.events.push_back(event.GetSaveData());
+	state.panorama = panorama;
+	for (auto& event : common_events) {
+		if (event.GetTrigger() != lcf::rpg::EventPage::Trigger_parallel) continue;
+		auto& saved = state.common_events.emplace_back();
+		saved.ID = event.GetIndex();
+		saved.parallel_event_execstate = event.GetSaveData();
+	}
+}
+
+void Game_Map::RestoreNetplay(lcf::rpg::Save& state) {
+	auto saved_events = std::move(state.map_info.events);
+	map_info = std::move(state.map_info);
+	panorama = std::move(state.panorama);
+	Refresh();
+	for (std::size_t i = 0; i < events.size(); ++i) {
+		events[i].SetSaveData(std::move(saved_events[i]));
+	}
+	for (const auto& saved : state.common_events) {
+		common_events[saved.ID - 1].RestoreNetplay(saved.parallel_event_execstate);
+	}
+}
 
 bool Game_Map::UpdateCommonEvents(MapUpdateAsyncContext& actx) {
 	int resume_ce = actx.GetParallelCommonEvent();
@@ -1388,9 +1448,9 @@ bool Game_Map::UpdateMapEvents(MapUpdateAsyncContext& actx) {
 }
 
 bool Game_Map::UpdateMessage(MapUpdateAsyncContext& actx) {
-	// Message system does not support suspend and resume internally. So if the last frame the message
-	// produced an async event, the message loop finished completely. Therefore this frame we should
-	// resume *after* the message and not run it again.
+	// A suspended Maniac window consumer already resumes at the start of
+	// Update. Continue after the message stage without repeating its window
+	// update or the earlier movement and animation work.
 	if (!actx.IsActive()) {
 		auto aop = Game_Message::Update();
 		if (aop.IsActive()) {
@@ -1793,6 +1853,10 @@ bool Game_Map::GetNeedRefresh() {
 
 void Game_Map::SetNeedRefresh(bool refresh) {
 	need_refresh = refresh;
+}
+
+void Game_Map::RefreshAfterManiacChange() {
+	if (!Player::IsManiacPf()) Refresh();
 }
 
 void Game_Map::SetNeedRefreshForSwitchChange(int switch_id) {

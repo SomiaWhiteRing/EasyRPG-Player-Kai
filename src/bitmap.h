@@ -20,6 +20,7 @@
 
 // Headers
 #include <cstdint>
+#include <array>
 #include <string>
 #include <map>
 #include <vector>
@@ -36,8 +37,10 @@
 #include "opacity.h"
 #include "filesystem_stream.h"
 #include "string_view.h"
+#include "span.h"
 
 struct Transform;
+namespace ImagePNG { class PictureLoader; }
 
 /**
  * Base Bitmap class.
@@ -80,6 +83,8 @@ public:
 	 * @param transparent allow transparency on bitmap.
 	 */
 	static BitmapRef Create(Bitmap const& source, Rect const& src_rect, bool transparent = true);
+	/** Creates a read-only view that keeps the source pixel storage alive. */
+	static BitmapRef CreateReadOnlyView(const BitmapRef& source, Rect const& src_rect);
 
 	/**
 	 * Creates a surface.
@@ -154,6 +159,8 @@ public:
 		// graphic (at 0,0,32,32) to preserve the colors of the transparent
 		// pixels in RPG2k and in RPG2k3 with semi-transparent message box.
 		Flag_SystemBgPreserveColor = 1 << 3,
+		// Maniac uses straight RGB, even below zero/partial alpha.
+		Flag_ManiacPicture = 1 << 4,
 		// Bitmap will not be written to. This allows blit optimisations because the
 		// opacity information will not change.
 		Flag_ReadOnly = 1 << 16
@@ -201,9 +208,11 @@ public:
 	 * Writes PNG converted bitmap to output stream.
 	 *
 	 * @param os output stream that PNG will be output.
+	 * @param include_alpha write RGBA instead of RGB.
+	 * @param force_opaque replace alpha with 255 in RGBA output.
 	 * @return true if success, otherwise false.
 	 */
-	bool WritePNG(std::ostream& os) const;
+	bool WritePNG(std::ostream& os, bool include_alpha = false, bool force_opaque = false) const;
 
 	/**
 	 * Writes PNG converted bitmap to output stream.
@@ -262,6 +271,24 @@ public:
 	 * @return color at the pixel location
 	 */
 	Color GetColorAt(int x, int y) const;
+	/** Writes one pixel without blending; out-of-bounds coordinates are ignored. */
+	void SetColorAt(int x, int y, const Color& color);
+	Color GetManiacColorAt(int x, int y) const;
+	void SetManiacColorAt(int x, int y, Color color, bool presentation = false);
+	/** Blends a straight color into an opaque presentation while retaining its logical alpha. */
+	void CompositeManiacPixel(int x, int y, Color source, int blend, int opacity);
+	void CompositeManiacRow(int x, int y, const Bitmap& source, int source_y, Span<const int> columns,
+		int blend, int opacity, bool chromakey, bool reflect_x);
+	/** Copies straight Maniac colors; presentation makes only the display pixels opaque. */
+	void CopyManiacPixels(int x, int y, const Bitmap& source, Rect source_rect,
+		bool chromakey = false, bool presentation = false);
+	void EnableManiacPixels();
+	/** Replaces a complete frame, preserving Maniac's straight-alpha color arithmetic. */
+	void PrepareManiacFrame(const Bitmap& source, const Rect& frame, const std::array<int, 4>& tone,
+		bool flip_x, bool flip_y, int flash, const std::array<int, 3>& flash_color, bool chromakey);
+	bool IsReadOnly() const { return read_only; }
+	void ResetManiacPresentation();
+	uint64_t GetManiacRevision() const { return pixel_owner ? pixel_owner->GetManiacRevision() : maniac_revision; }
 
 	/**
 	 * Draws text to bitmap using the configured Font or the Font::Default() font.
@@ -604,6 +631,8 @@ public:
 
 	static DynamicFormat ChooseFormat(const DynamicFormat& format);
 	static void SetFormat(const DynamicFormat& format);
+	// Pixman rejects source dimensions >= 32767, even for a small source rect.
+	static constexpr int max_composite_dimension = 32766;
 
 	static DynamicFormat pixel_format;
 	static DynamicFormat opaque_pixel_format;
@@ -624,17 +653,23 @@ public:
 	ImageOpacity ComputeImageOpacity(Rect rect) const;
 
 protected:
+	friend class ImagePNG::PictureLoader;
 	DynamicFormat format;
 
 	ImageOpacity image_opacity = ImageOpacity::Alpha_8Bit;
 	TileOpacity tile_opacity;
 	Color bg_color, sh_color;
 	FontRef font;
+	BitmapRef pixel_owner;
+	std::vector<Color> maniac_pixels;
+	Point maniac_view_origin;
+	bool maniac_presentation = false;
+	uint64_t maniac_revision = 0;
 
 	std::string id;
 
 	/** Bpp of the source image */
-	int original_bpp;
+	int original_bpp = 0;
 
 	/** Bitmap data. */
 	PixmanImagePtr bitmap;
@@ -642,6 +677,7 @@ protected:
 
 	void Init(int width, int height, void* data, int pitch = 0, bool destroy = true);
 	void ConvertImage(int& width, int& height, void*& pixels, bool transparent, uint32_t flags);
+	void CopyLargeBitmap(int x, int y, Bitmap const& src, Rect const& src_rect);
 
 	static PixmanImagePtr GetSubimage(Bitmap const& src, const Rect& src_rect);
 	static inline void MultiplyAlpha(uint8_t &r, uint8_t &g, uint8_t &b, const uint8_t &a) {

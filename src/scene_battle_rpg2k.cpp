@@ -209,12 +209,6 @@ void Scene_Battle_Rpg2k::vUpdate() {
 			break;
 		}
 
-		// this is checked separately because we want normal events to be processed
-		// just not sub-events called by maniacs battle hooks.
-		if (state != State_Victory && state != State_Defeat && Game_Battle::ManiacProcessSubEvents()) {
-			break;
-		}
-
 		if (!CheckWait()) {
 			break;
 		}
@@ -999,6 +993,9 @@ Scene_Battle_Rpg2k::BattleActionReturn Scene_Battle_Rpg2k::ProcessBattleAction(G
 	if (action == nullptr) {
 		Output::Warning("ProcessBattleAction: Invalid battle action");
 		Output::Warning("Please report a bug!");
+		return BattleActionReturn::eFinished;
+	}
+	if (!action->GetSource()->IsInParty()) {
 		return BattleActionReturn::eFinished;
 	}
 

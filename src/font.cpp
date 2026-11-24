@@ -57,6 +57,7 @@
 #include "compiler.h"
 #include "game_clock.h"
 
+
 // Static variables.
 namespace {
 	template <typename T>
@@ -922,20 +923,67 @@ Rect Font::GetSize(const ShapeRet& shape_ret) const {
 	return {0, 0, width, height};
 }
 
-Point Font::Render(Bitmap& dest, int const x, int const y, const Bitmap& sys, int color, char32_t glyph) const {
+Point Font::Render(Bitmap& dest, int const x, int const y, const Bitmap& sys, int color, char32_t glyph, const Point* color_cell) const {
 	if (EP_UNLIKELY(Utils::IsControlCharacter(glyph))) {
 		return {};
 	}
 
 	auto gret = vRender(glyph);
 
-	if (EP_UNLIKELY(!RenderImpl(dest, x, y, sys, color, gret))) {
+	if (EP_UNLIKELY(!RenderImpl(dest, x, y, sys, color, gret, color_cell))) {
 		return {};
 	}
 
 	gret.advance.x += current_style.letter_spacing;
 
 	return gret.advance;
+}
+
+Point Font::RenderExfontCell(Bitmap& dest, int x, int y, const Bitmap& sys, const Rect& source, const Point* color_cell) const {
+	const auto image = Cache::Exfont();
+	const Point advance{12 + current_style.letter_spacing, 0};
+	if (source.x < 0 || source.y < 0 || static_cast<int64_t>(source.x) + 12 > image->GetWidth()
+		|| static_cast<int64_t>(source.y) + 12 > image->GetHeight()) return advance;
+	auto bitmap = Bitmap::Create(12, 12, true);
+	bitmap->Blit(0, 0, *image, source, Opacity::Opaque());
+	for (int iy = 0; iy < 12; ++iy) {
+		for (int ix = 0; ix < 12; ++ix) {
+			// The native icon mask tests nonzero alpha rather than blending fractional coverage.
+			bitmap->SetColorAt(ix, iy, Color(255, 255, 255, bitmap->GetColorAt(ix, iy).alpha ? 255 : 0));
+		}
+	}
+	const GlyphRet glyph{bitmap, {12, 0}, {0, 0}, false};
+	RenderImpl(dest, x, y, sys, 0, glyph, color_cell);
+	return advance;
+}
+
+void Font::RenderManiacTextGlyph(Bitmap& dest, int x, int y, const Bitmap& sys, Point cell,
+	char32_t glyph, const Rect* icon) const {
+	const auto rendered = icon ? GlyphRet{} : vRender(glyph);
+	const auto mask = icon ? Cache::Exfont() : rendered.bitmap;
+	if (!mask) return;
+	const int width = icon ? current_style.size : GetSize(glyph).width - current_style.letter_spacing;
+	const int height = current_style.size;
+	const int shadow = current_style.draw_shadow ? 1 : 0;
+	if (width <= 0 || height <= 0 || x < 0 || y < 0
+		|| static_cast<int64_t>(x) + width + shadow > dest.GetWidth()
+		|| static_cast<int64_t>(y) + height + shadow > dest.GetHeight()) return;
+	if (icon && (icon->x < 0 || icon->y < 0 || static_cast<int64_t>(icon->x) + 12 > mask->GetWidth()
+		|| static_cast<int64_t>(icon->y) + 12 > mask->GetHeight())) return;
+	const auto shade = sys.GetColorAt(16, 32);
+	// 035a30 glyphs and 035730 icons use different vertical sample offsets.
+	const auto flat = sys.GetColorAt(cell.x - 2, cell.y - (icon ? 2 : 0));
+	for (int iy = 0; iy < height; ++iy) {
+		for (int ix = 0; ix < width; ++ix) {
+			const auto coverage = icon ? mask->GetColorAt(icon->x + 12 * ix / width, icon->y + 12 * iy / height)
+				: mask->GetColorAt(ix - rendered.offset.x, iy + rendered.offset.y);
+			if (!coverage.alpha) continue;
+			if (shadow && shade.alpha) dest.SetManiacColorAt(x + ix + 1, y + iy + 1, shade);
+			const auto color = current_style.draw_gradient
+				? sys.GetColorAt(cell.x + 12 * ix / width, cell.y + (icon ? 0 : 2) + 12 * iy / height) : flat;
+			if (color.alpha) dest.SetManiacColorAt(x + ix, y + iy, color);
+		}
+	}
 }
 
 Point Font::Render(Bitmap& dest, int const x, int const y, const Bitmap& sys, int color, const Font::ShapeRet& shape) const {
@@ -945,7 +993,7 @@ Point Font::Render(Bitmap& dest, int const x, int const y, const Bitmap& sys, in
 
 	auto gret = vRenderShaped(shape.code);
 
-	if (EP_UNLIKELY(!RenderImpl(dest, x, y, sys, color, gret))) {
+	if (EP_UNLIKELY(!RenderImpl(dest, x, y, sys, color, gret, nullptr))) {
 		return {};
 	}
 
@@ -953,7 +1001,7 @@ Point Font::Render(Bitmap& dest, int const x, int const y, const Bitmap& sys, in
 	return advance;
 }
 
-bool Font::RenderImpl(Bitmap& dest, int const x, int const y, const Bitmap& sys, int color, const GlyphRet& gret) const {
+bool Font::RenderImpl(Bitmap& dest, int const x, int const y, const Bitmap& sys, int color, const GlyphRet& gret, const Point* color_cell) const {
 	if (EP_UNLIKELY(gret.bitmap == nullptr)) {
 		return false;
 	}
@@ -971,6 +1019,8 @@ bool Font::RenderImpl(Bitmap& dest, int const x, int const y, const Bitmap& sys,
 	unsigned src_y = 0;
 
 	int glyph_height = gret.bitmap->height() - gret.offset.y;
+	const int mask_x = color_cell ? color_cell->x : color % 10 * 16;
+	const int mask_y = color_cell ? color_cell->y : color / 10 * 16 + 48;
 
 	// Adjust how the mask is applied depending on the glyph size to prevent that
 	// pixels from outside of the mask color are read
@@ -981,7 +1031,7 @@ bool Font::RenderImpl(Bitmap& dest, int const x, int const y, const Bitmap& sys,
 		// The mask is too small and the system graphic must be resized
 		// This is usually an exception and requires a custom font
 		const Rect shadow_color_rect = { 16, 32, 16, 16 };
-		const Rect mask_color_rect = { color % 10 * 16, color / 10 * 16 + 48, 16, 16 };
+		const Rect mask_color_rect = { mask_x, mask_y, 16, 16 };
 		auto sys_large = Bitmap::Create(current_style.size * 2, current_style.size, false);
 		double zoom = current_style.size / 16.0;
 		// Left half of the image is the shadow, right half the mask
@@ -1027,8 +1077,8 @@ bool Font::RenderImpl(Bitmap& dest, int const x, int const y, const Bitmap& sys,
 			dest.MaskedBlit(shadow_rect, *gret.bitmap, 0, 0, sys, 16, 32);
 		}
 
-		src_x = color % 10 * 16 + 2;
-		src_y = color / 10 * 16 + 48 + 16 - 12 - gret.offset.y;
+		src_x = mask_x + 2;
+		src_y = mask_y + 16 - 12 - gret.offset.y;
 	} else {
 		// When the color is the shadow color do not render twice
 		src_x = 16;

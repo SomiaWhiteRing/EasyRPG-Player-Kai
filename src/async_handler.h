@@ -130,6 +130,9 @@ public:
 	 */
 	bool IsReady() const;
 
+	/** @return Whether the request completed successfully. */
+	bool IsSuccess() const;
+
 	/**
 	 * @return If while has important-flag set.
 	 */
@@ -245,6 +248,10 @@ FileRequestBinding FileRequestAsync::Bind(void (T::*func)(FileRequestResult*, Ar
 
 inline bool FileRequestAsync::IsReady() const {
 	return state == State_DoneSuccess || state == State_DoneFailure;
+}
+
+inline bool FileRequestAsync::IsSuccess() const {
+	return state == State_DoneSuccess;
 }
 
 inline bool FileRequestAsync::IsImportantFile() const {

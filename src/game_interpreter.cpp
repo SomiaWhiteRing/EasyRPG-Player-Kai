@@ -17,50 +17,66 @@
 
 // Headers
 #include <algorithm>
+#include <cmath>
 #include <ctime>
+#include <cstring>
+#include <cwchar>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <lcf/scope_guard.h>
+#include <new>
 #include <regex>
+#include <stdexcept>
 #include <sstream>
 #include <string>
 #include <cassert>
 #include "game_interpreter.h"
+#include "game_maniac_self_variables.h"
+#include "game_maniac_js.h"
+#include "game_netplay.h"
 #include "async_handler.h"
+#include "audio.h"
 #include "game_dynrpg.h"
 #include "filefinder.h"
 #include "cache.h"
 #include "game_destiny.h"
 #include "game_map.h"
+#include "map_data.h"
+#include "game_enemy.h"
+#include "game_enemyparty.h"
 #include "game_event.h"
 #include "game_player.h"
 #include "game_targets.h"
 #include "game_switches.h"
+#include "game_strings.h"
 #include "game_variables.h"
 #include "game_party.h"
 #include "game_actors.h"
-#include "game_strings.h"
 #include "game_system.h"
+#include "window_message.h"
 #include "game_message.h"
 #include "game_pictures.h"
 #include "game_runtime_patches.h"
 #include "game_screen.h"
 #include "game_interpreter_control_variables.h"
 #include "game_windows.h"
+#include "maniac_text_picture.h"
+#include "maniac_picture_renderer.h"
+#include "graphics.h"
 #include "json_helper.h"
 #include "lcf/rpg/savepicture.h"
 #include "maniac_patch.h"
-#include "memory_management.h"
-#include "pixel_format.h"
-#include "options.h"
 #include "spriteset_map.h"
 #include "sprite_character.h"
+#include "sprite_enemy.h"
 #include "scene_gameover.h"
 #include "scene_map.h"
 #include "scene_save.h"
 #include "scene_settings.h"
 #include "scene.h"
 #include "game_clock.h"
+#include "tilemap_layer.h"
 #include "input.h"
 #include "main_data.h"
 #include "output.h"
@@ -80,6 +96,13 @@
 
 using namespace Game_Interpreter_Shared;
 
+namespace {
+	double ManiacFixedPictureAngle(int numerator, int denominator) {
+		const double angle = static_cast<double>(numerator) / (denominator ? denominator : 1);
+		return std::fmod(angle, 360.0) + (angle < 0.0 ? 360.0 : 0.0);
+	}
+}
+
 enum BranchSubcommand {
 	eOptionBranchElse = 1
 };
@@ -91,13 +114,18 @@ Game_Interpreter::Game_Interpreter(bool _main_flag) {
 }
 
 Game_Interpreter::~Game_Interpreter() {
+	if (maniac_text_picture_pending) maniac_text_picture_pending->Cancel();
 }
 
 // Clear.
 void Game_Interpreter::Clear() {
+	if (maniac_text_picture_pending) maniac_text_picture_pending->Cancel();
+	maniac_text_picture_pending.reset();
+	maniac_generated_command_pending.reset();
 	_state = {};
 	_keyinput = {};
 	_async_op = {};
+	maniac_dispatch = ManiacDispatch::Return;
 }
 
 // Is interpreter running.
@@ -106,18 +134,29 @@ bool Game_Interpreter::IsRunning() const {
 }
 
 // Setup.
+void Game_Interpreter::NormalizeSerializedManiacText(std::vector<lcf::rpg::EventCommand>& commands) {
+	if (!Player::IsPatchManiac()) return;
+	for (auto& command : commands) {
+		const std::string_view text = command.string;
+		const auto end = text.find('\0');
+		if (end != std::string_view::npos) command.string = lcf::DBString(text.substr(0, end));
+	}
+}
+
 void Game_Interpreter::PushInternal(
 	InterpreterPush push_info,
 	std::vector<lcf::rpg::EventCommand> _list,
 	int event_id,
 	int event_page_id
 ) {
-	if (_list.empty()) {
+	const bool maniac = Player::IsPatchManiac();
+	if (_list.empty() && !maniac) {
 		return;
 	}
 
-	if ((int)_state.stack.size() > call_stack_limit) {
-		Output::Error("Call Event limit ({}) has been exceeded", call_stack_limit);
+	const int limit = maniac ? 8192 : call_stack_limit;
+	if (_state.stack.size() > static_cast<size_t>(limit)) {
+		Output::Error("Call Event limit ({}) has been exceeded", limit);
 	}
 
 	auto type_ex = std::get<ExecutionType>(push_info);
@@ -126,6 +165,7 @@ void Game_Interpreter::PushInternal(
 	lcf::rpg::SaveEventExecFrame frame;
 	frame.ID = _state.stack.size() + 1;
 	frame.commands = std::move(_list);
+	NormalizeSerializedManiacText(frame.commands);
 	frame.current_command = 0;
 	frame.triggered_by_decision_key = type_ex == ExecutionType::Action;
 	if (type_src == EventType::MapEvent) {
@@ -133,6 +173,14 @@ void Game_Interpreter::PushInternal(
 	}
 	frame.maniac_event_id = event_id;
 	frame.maniac_event_page_id = event_page_id;
+	if (type_src == EventType::CommonEvent) {
+		frame.easyrpg_self_scope = 1;
+		frame.easyrpg_self_event_id = event_id;
+	} else if (type_src == EventType::MapEvent && event_id > 0 && Main_Data::game_player) {
+		frame.easyrpg_self_scope = 2;
+		frame.easyrpg_self_map_id = Main_Data::game_player->GetMapId();
+		frame.easyrpg_self_event_id = event_id;
+	}
 
 	if (type_ex <= ExecutionType::BattleParallel) {
 		frame.maniac_event_info = static_cast<int>(type_ex);
@@ -170,9 +218,8 @@ void Game_Interpreter::KeyInputState::fromSave(const lcf::rpg::SaveEventExecStat
 	};
 
 	wait = save.keyinput_wait;
-	// FIXME: There is an RPG_RT bug where keyinput_variable is uint8_t
-	// which we currently have to emulate. So the value from the save could be wrong.
-	variable = save.keyinput_variable;
+	// Maniac uses a full BER integer; only ordinary RPG_RT truncates to a byte.
+	variable = is_maniac ? save.keyinput_variable : static_cast<uint8_t>(save.keyinput_variable);
 
 	if (save.keyinput_all_directions) {
 		keys[Keys::eDown] = true;
@@ -237,9 +284,8 @@ void Game_Interpreter::KeyInputState::toSave(lcf::rpg::SaveEventExecState& save)
 	save.keyinput_timed = 0;
 
 	save.keyinput_wait = wait;
-	// FIXME: There is an RPG_RT bug where keyinput_variable is uint8_t
-	// which we currently have to emulate. So this assignment truncates.
-	save.keyinput_variable = variable;
+	save.maniac_keyinput_encoding = Player::IsPatchManiac();
+	save.keyinput_variable = save.maniac_keyinput_encoding ? variable : static_cast<uint8_t>(variable);
 
 	if (keys[Keys::eDown]
 			&& keys[Keys::eLeft]
@@ -379,8 +425,20 @@ int Game_Interpreter::GetSubcommandIndex(int indent) const {
 
 // Update
 void Game_Interpreter::Update(bool reset_loop_count) {
+#ifdef ENABLE_DYNAMIC_INTERPRETER_CONFIG
+	auto* previous_flags = Player::active_interpreter_flags;
+	Player::active_interpreter_flags = &_state.easyrpg_runtime_flags;
+	auto flags_guard = lcf::makeScopeGuard([previous_flags]() {
+		Player::active_interpreter_flags = previous_flags;
+	});
+#endif
+	const bool native_battle_master = Player::IsPatchManiac() && Player::IsRPG2k3()
+		&& Game_Battle::IsBattleRunning() && this == &Game_Battle::GetPrimaryInterpreterBattle();
+
 	if (reset_loop_count) {
 		loop_count = 0;
+		loop_limit = Player::IsPatchManiac() ? Player::game_config.GetManiacExecutionLimit() : 10000;
+		maniac_dispatch = ManiacDispatch::Return;
 	}
 
 	// Always reset async status when we enter interpreter loop.
@@ -389,7 +447,6 @@ void Game_Interpreter::Update(bool reset_loop_count) {
 	if (!IsRunning()) {
 		return;
 	}
-
 	if (Input::IsTriggered(Input::DEBUG_ABORT_EVENT) && Player::debug_flag && !Game_Battle::IsBattleRunning()) {
 		if (Game_Message::IsMessageActive()) {
 			Game_Message::GetWindow()->FinishMessageProcessing();
@@ -401,96 +458,87 @@ void Game_Interpreter::Update(bool reset_loop_count) {
 		return;
 	}
 
-#ifdef ENABLE_DYNAMIC_INTERPRETER_CONFIG
-	Player::active_interpreter_flags = &_state.easyrpg_runtime_flags;
-	auto flags_guard = lcf::makeScopeGuard([]() {
-		Player::active_interpreter_flags = &Player::interpreter_default_flags;
-	});
-#endif
-
-	for (; loop_count < loop_limit; ++loop_count) {
+	while (loop_count < loop_limit) {
 		// If something is calling a menu, we're allowed to execute only 1 command per interpreter. So we pass through if loop_count == 0, and stop at 1 or greater.
 		// RPG_RT compatible behavior.
-		if (loop_count > 0 && Scene::instance->HasRequestedScene()) {
+		if (maniac_dispatch != ManiacDispatch::Continue && loop_count > 0 && Scene::instance->HasRequestedScene()) {
 			break;
 		}
 
 		// Previous command triggered an async operation.
 		if (IsAsyncPending()) {
-			if (_async_op.GetType() == AsyncOp::Type::eYieldRepeat) {
-				// This will cause an incorrect execution when the yielding
-				// command changed the index.
-				// Only use YieldRepeat for commands that do not do this!
-				auto& frame = GetFrame();
-				--frame.current_command;
-			}
 			break;
 		}
 
-		if (main_flag) {
-			if (Main_Data::game_player->IsBoardingOrUnboarding())
-				break;
+		// A pf mode tail re-enters the native dispatcher after its wait
+		// prelude. Async yields retain this position until Update(false).
+		if (maniac_dispatch != ManiacDispatch::Continue) {
+			// Native battle mode 2 waits for its own message, not result messages
+			// or the map foreground's boarding and vehicle transitions.
+			if (main_flag && !native_battle_master) {
+				if (Main_Data::game_player->IsBoardingOrUnboarding())
+					break;
 
-			if (Main_Data::game_player->InVehicle() && Main_Data::game_player->GetVehicle()->IsAscendingOrDescending())
-				break;
+				if (Main_Data::game_player->InVehicle() && Main_Data::game_player->GetVehicle()->IsAscendingOrDescending())
+					break;
 
-			if (Game_Message::IsMessagePending())
-				break;
-		} else {
-			if (Game_Message::IsMessageActive() && _state.show_message) {
-				break;
-			}
-		}
-
-		_state.show_message = false;
-		_state.abort_on_escape = false;
-
-		if (_state.wait_time > 0) {
-			_state.wait_time--;
-			break;
-		}
-
-		if (_state.wait_key_enter) {
-			if (Game_Message::IsMessageActive()) {
-				break;
+				if (Game_Message::IsMessagePending())
+					break;
+			} else {
+				if (Game_Message::IsMessageActive() && _state.show_message) {
+					break;
+				}
 			}
 
-			if (!Input::IsTriggered(Input::DECISION)) {
-				break;
-			}
-			_state.wait_key_enter = false;
-		}
+			_state.show_message = false;
+			_state.abort_on_escape = false;
 
-		if (_state.wait_movement) {
-			if (Game_Map::IsAnyMovePending()) {
-				break;
-			}
-			_state.wait_movement = false;
-		}
-
-		if (_keyinput.wait) {
-			if (Game_Message::IsMessageActive()) {
+			if (_state.wait_time > 0) {
+				_state.wait_time--;
 				break;
 			}
 
-			const int key = _keyinput.CheckInput();
-			Main_Data::game_variables->Set(_keyinput.variable, key);
-			Game_Map::SetNeedRefreshForVarChange(_keyinput.variable);
-			RuntimePatches::OnVariableChanged(_keyinput.variable);
-			// Content of KeyInput value might have changed due to a
-			// patch side effect -> Read it again
-			if (Main_Data::game_variables->Get(_keyinput.variable) == 0) {
-				++_keyinput.wait_frames;
-				break;
+			if (_state.wait_key_enter) {
+				if (Game_Message::IsMessageActive()) {
+					break;
+				}
+
+				if (!Input::IsTriggered(Input::DECISION)) {
+					break;
+				}
+				_state.wait_key_enter = false;
 			}
-			if (_keyinput.timed) {
-				// 10 per second
-				Main_Data::game_variables->Set(_keyinput.time_variable,
-						(_keyinput.wait_frames * 10) / DEFAULT_FPS);
-				Game_Map::SetNeedRefreshForVarChange(_keyinput.time_variable);
-				RuntimePatches::OnVariableChanged(_keyinput.time_variable);
+
+			if (_state.wait_movement) {
+				if (Game_Map::IsAnyMovePending()) {
+					break;
+				}
+				_state.wait_movement = false;
 			}
-			_keyinput.wait = false;
+
+			if (_keyinput.wait) {
+				if (Game_Message::IsMessageActive()) {
+					break;
+				}
+
+				const int key = _keyinput.CheckInput();
+				Main_Data::game_variables->Set(_keyinput.variable, key);
+				Game_Map::SetNeedRefreshForVarChange(_keyinput.variable);
+				RuntimePatches::OnVariableChanged(_keyinput.variable);
+				if (Player::IsPatchManiac()) Game_Map::RefreshAfterManiacChange();
+				if (Main_Data::game_variables->Get(_keyinput.variable) == 0) {
+					++_keyinput.wait_frames;
+					break;
+				}
+				if (_keyinput.timed) {
+					// 10 per second
+					Main_Data::game_variables->Set(_keyinput.time_variable,
+							(_keyinput.wait_frames * 10) / (Player::IsPatchManiac() ? Game_Clock::GetTargetGameFps() : DEFAULT_FPS));
+					Game_Map::SetNeedRefreshForVarChange(_keyinput.time_variable);
+					RuntimePatches::OnVariableChanged(_keyinput.time_variable);
+				}
+				_keyinput.wait = false;
+			}
 		}
 
 		auto* frame = GetFramePtr();
@@ -498,7 +546,7 @@ void Game_Interpreter::Update(bool reset_loop_count) {
 			break;
 		}
 
-		if (Game_Map::GetNeedRefresh()) {
+		if (!Player::IsPatchManiac() && Game_Map::GetNeedRefresh()) {
 			Game_Map::Refresh();
 		}
 
@@ -509,9 +557,17 @@ void Game_Interpreter::Update(bool reset_loop_count) {
 			break;
 		}
 
+		// Native mode 2 checks for a live enemy before dispatching the next
+		// command. A command that caused victory has already advanced its cursor.
+		if (maniac_dispatch != ManiacDispatch::Continue && native_battle_master
+				&& Game_Battle::CheckWin()) break;
+
 		// Pop any completed stack frames
 		if (frame->current_command >= (int)frame->commands.size()) {
-			if (!OnFinishStackFrame()) {
+			const bool more = OnFinishStackFrame();
+			maniac_dispatch = ManiacDispatch::Return;
+			if (more || Player::IsPatchManiac()) ++loop_count;
+			if (!more) {
 				break;
 			}
 			continue;
@@ -522,11 +578,26 @@ void Game_Interpreter::Update(bool reset_loop_count) {
 
 		const int index_before_exec = frame->current_command;
 		if (!ExecuteCommand()) {
+			maniac_dispatch = ManiacDispatch::Return;
+			break;
+		}
+		if (Game_Battle::IsManiacBattleCancelled()) break;
+		if (Player::IsPatchManiac() && _async_op.GetType() == AsyncOp::eYieldRepeat) {
+			// Resource acquisition suspends the current native dispatch;
+			// it has not returned and consumed its budget yet.
+			maniac_dispatch = ManiacDispatch::Continue;
+		}
+
+		if (!Player::IsPatchManiac() && maniac_dispatch != ManiacDispatch::Continue
+			&& Game_Battle::IsBattleRunning() && Player::IsRPG2k3()
+			&& Game_Battle::CheckWin()) {
+			// Interpreter is cancelled when a win condition is fulfilled in RPG2k3 battle
 			break;
 		}
 
-		if (Game_Battle::IsBattleRunning() && Player::IsRPG2k3() && Game_Battle::CheckWin()) {
-			// Interpreter is cancelled when a win condition is fulfilled in RPG2k3 battle
+		if (maniac_dispatch != ManiacDispatch::Continue) ++loop_count;
+		if (maniac_dispatch == ManiacDispatch::Finish) {
+			maniac_dispatch = ManiacDispatch::Return;
 			break;
 		}
 
@@ -544,37 +615,110 @@ void Game_Interpreter::Update(bool reset_loop_count) {
 		if (index_before_exec == frame->current_command) {
 			frame->current_command++;
 		}
-	} // for
+	}
+
+	if (_async_op.GetType() == AsyncOp::eYieldRepeat) {
+		// Also rewind when a yielding command reaches the configured limit.
+		// YieldRepeat commands must not change the command cursor themselves.
+		if (auto* frame = GetFramePtr()) --frame->current_command;
+	}
 
 	if (loop_count > loop_limit - 1) {
 		auto* frame = GetFramePtr();
 		int event_id = frame ? frame->event_id : 0;
-		// Executed Events Count exceeded (10000)
 		Output::Debug("Event {} exceeded execution limit", event_id);
 	}
 
-	if (Game_Map::GetNeedRefresh()) {
+	if (!Player::IsPatchManiac() && Game_Map::GetNeedRefresh()) {
 		Game_Map::Refresh();
 	}
 }
 
 // Setup Starting Event
 void Game_Interpreter::PushInternal(Game_Event* ev, ExecutionType ex_type) {
+	const auto depth = _state.stack.size();
 	PushInternal(
 		{ ex_type, EventType::MapEvent },
 		ev->GetList(), ev->GetId(), ev->GetActivePage() ? ev->GetActivePage()->ID : 0
 	);
+	if (Player::IsPatchManiac() && _state.stack.size() > depth) {
+		if (const auto trigger = ev->GetTrigger()) {
+			_state.stack.back().maniac_event_info = 0x10 | static_cast<int>(*trigger);
+		}
+	}
 }
 
 void Game_Interpreter::PushInternal(Game_Event* ev, const lcf::rpg::EventPage* page, ExecutionType ex_type) {
+	const auto depth = _state.stack.size();
 	PushInternal(
 		{ ex_type, EventType::MapEvent },
 		page->event_commands, ev->GetId(), page->ID
 	);
+	if (Player::IsPatchManiac() && _state.stack.size() > depth) {
+		_state.stack.back().maniac_event_info = 0x10 | static_cast<int>(page->trigger);
+	}
 }
 
 void Game_Interpreter::PushInternal(Game_CommonEvent* ev, ExecutionType ex_type) {
+	const auto depth = _state.stack.size();
 	PushInternal({ ex_type, EventType::CommonEvent }, ev->GetList(), ev->GetId());
+	if (Player::IsPatchManiac() && _state.stack.size() > depth) {
+		_state.stack.back().maniac_event_info = 0x20 | static_cast<int>(ev->GetTrigger());
+	}
+}
+
+int32_t Game_Interpreter::ReadVariable(int id) const {
+	if (id >= 0 || !Player::IsPatchManiac()) {
+		return Main_Data::game_variables->Get(id);
+	}
+	const auto* frame = GetFramePtr();
+	const auto* state = Main_Data::game_maniac_self_variables.get();
+	const auto* bank = frame && state
+		? state->Find(frame->easyrpg_self_scope, frame->easyrpg_self_map_id, frame->easyrpg_self_event_id)
+		: nullptr;
+	return Game_ManiacSelfVariables::ReadNumber(bank, id);
+}
+
+int Game_Interpreter::ReadSwitch(int id) const {
+	if (id == 0 && Player::IsPatchManiac()) {
+		// The native ordinary switch getter ignores ID 0 even though Maniac
+		// commands can write its physical byte slot.
+		return 0;
+	}
+	if (id >= 0 || !Player::IsPatchManiac()) {
+		return Main_Data::game_switches->GetInt(id);
+	}
+	const auto* frame = GetFramePtr();
+	const auto* state = Main_Data::game_maniac_self_variables.get();
+	const auto* bank = frame && state
+		? state->Find(frame->easyrpg_self_scope, frame->easyrpg_self_map_id, frame->easyrpg_self_event_id)
+		: nullptr;
+	return Game_ManiacSelfVariables::ReadSwitch(bank, id);
+}
+
+std::string_view Game_Interpreter::ReadString(int id) const {
+	if (id >= 0 || !Player::IsPatchManiac()) {
+		return Main_Data::game_strings->Get(id);
+	}
+	const auto* frame = GetFramePtr();
+	const auto* state = Main_Data::game_maniac_self_variables.get();
+	const auto* bank = frame && state
+		? state->Find(frame->easyrpg_self_scope, frame->easyrpg_self_map_id, frame->easyrpg_self_event_id)
+		: nullptr;
+	const auto slot = -static_cast<int64_t>(id);
+	return bank && slot < static_cast<int64_t>(bank->strings.size())
+		? static_cast<std::string_view>(bank->strings[static_cast<size_t>(slot)]) : std::string_view{};
+}
+
+bool Game_Interpreter::IsManiacStringPresent(int id) const {
+	if (id > 0) return Main_Data::game_strings->IsPresent(id);
+	if (id == 0 || !Player::IsPatchManiac()) return false;
+	const auto* frame = GetFramePtr();
+	const auto* state = Main_Data::game_maniac_self_variables.get();
+	const auto* bank = frame && state
+		? state->Find(frame->easyrpg_self_scope, frame->easyrpg_self_map_id, frame->easyrpg_self_event_id)
+		: nullptr;
+	return Game_ManiacSelfVariables::IsStringPresent(bank, static_cast<size_t>(-static_cast<int64_t>(id)));
 }
 
 bool Game_Interpreter::CheckGameOver() {
@@ -598,7 +742,7 @@ void Game_Interpreter::SkipToNextConditional(std::initializer_list<Cmd> codes, i
 	}
 
 	for (++index; index < static_cast<int>(list.size()); ++index) {
-		const auto& com = ResolveEventCommand(list[index]);
+		const auto& com = list[index];
 		if (com.indent > indent) {
 			continue;
 		}
@@ -612,17 +756,94 @@ void Game_Interpreter::SkipToNextConditional(std::initializer_list<Cmd> codes, i
 bool Game_Interpreter::ExecuteCommand() {
 	auto& frame = GetFrame();
 	const auto& com = frame.commands[frame.current_command];
+	return DispatchCommand(com);
+}
+
+bool Game_Interpreter::DispatchCommand(lcf::rpg::EventCommand const& com) {
+	maniac_dispatch = ManiacDispatch::Return;
+	if (Player::IsPatchManiac()) {
+		if (com.code == 0) {
+			// Native END returns once after popping a called frame or
+			// resetting/finishing the base frame (045660:1804-1819).
+			maniac_dispatch = OnFinishStackFrame() ? ManiacDispatch::Return : ManiacDispatch::Finish;
+			return true;
+		}
+		switch (com.code) {
+			case 10: case 40: case 3024: case 3035: case 12110:
+			case 20110: case 20141: case 20713: case 20722: case 20732:
+			case 22011: case 22410: case 23311:
+				maniac_dispatch = ManiacDispatch::Continue;
+				return true;
+		}
+		if (Player::IsManiacPf()) {
+			// The shared native mode tails fetch the next command before
+			// returning to the budget loop. 3019 redispatches through here
+			// so the generated command supplies its own return behaviour.
+			switch (com.code) {
+				case 3001: case 3005: case 3006: case 3007: case 3008:
+				case 3013: case 3016: case 3017: case 3018:
+				case 3020: case 3021: case 3022:
+				case 10120: case 10130: case 10210: case 10220:
+				case 10670: case 10680:
+				case 10820: case 10860: case 10870: case 10910: case 10920:
+				case 11110: case 11130:
+				case 11510: case 11520: case 11530: case 11540: case 11550:
+				case 11710: case 12010: case 12120: case 12220:
+				case 12410: case 22010:
+					maniac_dispatch = ManiacDispatch::Continue;
+					break;
+			}
+		}
+		// These native reserved/marker routes have no payload, but return.
+		if (com.code == 3022 || com.code == 3023 || com.code == 3027 || com.code == 3034) {
+			return true;
+		}
+	}
 	return ExecuteCommand(com);
 }
 
 bool Game_Interpreter::ExecuteCommand(lcf::rpg::EventCommand const& com) {
 	switch (static_cast<Cmd>(com.code)) {
+		case Cmd::ControlVars:
+			if (com.parameters.size() == 6 && com.parameters[0] >= 0 && com.parameters[0] <= 3
+					&& ((com.parameters[4] >= 0 && com.parameters[4] <= 2) || com.parameters[4] == 7)) {
+				return CommandControlVariables(com);
+			}
+			return CmdSetup<&Game_Interpreter::CommandControlVariables, 7>(com);
+		case Cmd::ConditionalBranch:
+			if (Player::IsPatchManiac() && com.parameters.size() >= 6
+					&& (com.parameters[0] == 1 || com.parameters[0] == 14)) {
+				const int lhs = com.parameters[0] == 1 ? ReadVariable(com.parameters[1]) : ReadVariableIndirect(com.parameters[1]);
+				const int rhs = com.parameters[2] == 0 ? com.parameters[3]
+					: com.parameters[2] == 1 ? ReadVariable(com.parameters[3]) : ReadVariableIndirect(com.parameters[3]);
+				return CompleteConditionalBranch(com, CheckOperator(lhs, rhs, com.parameters[4]), true);
+			}
+			return CmdSetup<&Game_Interpreter::CommandConditionalBranch, 6>(com);
+		default:
+			return ExecuteOtherCommand(com);
+	}
+}
+
+#ifdef __EMSCRIPTEN__
+__attribute__((noinline))
+#endif
+bool Game_Interpreter::ExecuteOtherCommand(lcf::rpg::EventCommand const& com) {
+	switch (static_cast<Cmd>(com.code)) {
+		case Cmd::ToggleAtbMode:
+			if (Player::IsPatchManiac() || Player::IsRPG2k3ECommands()) {
+				Main_Data::game_system->ToggleAtbMode();
+			}
+			return true;
+		case Cmd::CallCommonEvent:
+			return Player::IsPatchManiac()
+				? CommandManiacCallCommonEvent(com) : true;
 		case Cmd::ShowMessage:
 			return CmdSetup<&Game_Interpreter::CommandShowMessage, 0>(com);
 		case Cmd::MessageOptions:
 			return CmdSetup<&Game_Interpreter::CommandMessageOptions, 4>(com);
 		case Cmd::ChangeFaceGraphic:
-			return CmdSetup<&Game_Interpreter::CommandChangeFaceGraphic, 3>(com);
+			return Player::IsPatchManiac() ? CommandChangeFaceGraphic(com)
+				: CmdSetup<&Game_Interpreter::CommandChangeFaceGraphic, 3>(com);
 		case Cmd::ShowChoice:
 			return CmdSetup<&Game_Interpreter::CommandShowChoices, 1>(com);
 		case Cmd::ShowChoiceOption:
@@ -633,8 +854,6 @@ bool Game_Interpreter::ExecuteCommand(lcf::rpg::EventCommand const& com) {
 			return CmdSetup<&Game_Interpreter::CommandInputNumber, 2>(com);
 		case Cmd::ControlSwitches:
 			return CmdSetup<&Game_Interpreter::CommandControlSwitches, 4>(com);
-		case Cmd::ControlVars:
-			return CmdSetup<&Game_Interpreter::CommandControlVariables, 7>(com);
 		case Cmd::TimerOperation:
 			return CmdSetup<&Game_Interpreter::CommandTimerOperation, 5>(com);
 		case Cmd::ChangeGold:
@@ -721,9 +940,9 @@ bool Game_Interpreter::ExecuteCommand(lcf::rpg::EventCommand const& com) {
 		case Cmd::WeatherEffects:
 			return CmdSetup<&Game_Interpreter::CommandWeatherEffects, 2>(com);
 		case Cmd::ShowPicture:
-			return CmdSetup<&Game_Interpreter::CommandShowPicture, 14>(com);
+			return CommandShowPicture(com);
 		case Cmd::MovePicture:
-			return CmdSetup<&Game_Interpreter::CommandMovePicture, 16>(com);
+			return CommandMovePicture(com);
 		case Cmd::ErasePicture:
 			return CmdSetup<&Game_Interpreter::CommandErasePicture, 1>(com);
 		case Cmd::PlayerVisibility:
@@ -756,22 +975,21 @@ bool Game_Interpreter::ExecuteCommand(lcf::rpg::EventCommand const& com) {
 			return CmdSetup<&Game_Interpreter::CommandChangeSaveAccess, 1>(com);
 		case Cmd::ChangeMainMenuAccess:
 			return CmdSetup<&Game_Interpreter::CommandChangeMainMenuAccess, 1>(com);
-		case Cmd::ConditionalBranch:
-			return CmdSetup<&Game_Interpreter::CommandConditionalBranch, 6>(com);
 		case Cmd::Label:
 			return true;
 		case Cmd::JumpToLabel:
+			if (Player::IsPatchManiac()) return CommandJumpToLabel(com);
 			return CmdSetup<&Game_Interpreter::CommandJumpToLabel, 1>(com);
 		case Cmd::Loop:
 			return CmdSetup<&Game_Interpreter::CommandLoop, 0>(com);
 		case Cmd::BreakLoop:
-			return CmdSetup<&Game_Interpreter::CommandBreakLoop, 0>(com);
+			return CmdSetup<&Game_Interpreter::CommandBreakLoop, 2>(com);
 		case Cmd::EndLoop:
 			return CmdSetup<&Game_Interpreter::CommandEndLoop, 0>(com);
 		case Cmd::EraseEvent:
 			return CmdSetup<&Game_Interpreter::CommandEraseEvent, 0>(com);
 		case Cmd::CallEvent:
-			return CmdSetup<&Game_Interpreter::CommandCallEvent, 3>(com);
+			return CommandCallEvent(com);
 		case Cmd::ReturntoTitleScreen:
 			return CmdSetup<&Game_Interpreter::CommandReturnToTitleScreen, 0>(com);
 		case Cmd::ChangeClass:
@@ -793,15 +1011,15 @@ bool Game_Interpreter::ExecuteCommand(lcf::rpg::EventCommand const& com) {
 		case Cmd::Maniac_Load:
 			return CmdSetup<&Game_Interpreter::CommandManiacLoad, 3>(com);
 		case Cmd::Maniac_Save:
-			return CmdSetup<&Game_Interpreter::CommandManiacSave, 3>(com);
+			return CmdSetup<&Game_Interpreter::CommandManiacSave, 4>(com);
 		case Cmd::Maniac_EndLoadProcess:
 			return CmdSetup<&Game_Interpreter::CommandManiacEndLoadProcess, 0>(com);
 		case Cmd::Maniac_GetMousePosition:
 			return CmdSetup<&Game_Interpreter::CommandManiacGetMousePosition, 2>(com);
 		case Cmd::Maniac_SetMousePosition:
-			return CmdSetup<&Game_Interpreter::CommandManiacSetMousePosition, 3>(com);
+			return CmdSetup<&Game_Interpreter::CommandManiacSetMousePosition, 0>(com);
 		case Cmd::Maniac_ShowStringPicture:
-			return CmdSetup<&Game_Interpreter::CommandManiacShowStringPicture, 23>(com);
+			return CommandManiacShowStringPicture(com);
 		case Cmd::Maniac_GetPictureInfo:
 			return CmdSetup<&Game_Interpreter::CommandManiacGetPictureInfo, 8>(com);
 		case Cmd::Maniac_ControlVarArray:
@@ -811,21 +1029,39 @@ bool Game_Interpreter::ExecuteCommand(lcf::rpg::EventCommand const& com) {
 		case Cmd::Maniac_RewriteMap:
 			return CmdSetup<&Game_Interpreter::CommandManiacRewriteMap, 9>(com);
 		case Cmd::Maniac_ControlGlobalSave:
-			return CmdSetup<&Game_Interpreter::CommandManiacControlGlobalSave, 6>(com);
+			return CommandManiacControlGlobalSave(com);
 		case Cmd::Maniac_ChangePictureId:
 			return CmdSetup<&Game_Interpreter::CommandManiacChangePictureId, 6>(com);
 		case Cmd::Maniac_SetGameOption:
-			return CmdSetup<&Game_Interpreter::CommandManiacSetGameOption, 4>(com);
-		case Cmd::Maniac_CallCommand:
-			return CmdSetup<&Game_Interpreter::CommandManiacCallCommand, 6>(com);
+			return CmdSetup<&Game_Interpreter::CommandManiacSetGameOption, 0>(com);
 		case Cmd::Maniac_ControlStrings:
 			return CmdSetup<&Game_Interpreter::CommandManiacControlStrings, 8>(com);
+		case Cmd::Maniac_CallCommand:
+			return CmdSetup<&Game_Interpreter::CommandManiacCallCommand, 0>(com);
 		case Cmd::Maniac_GetGameInfo:
 			return CmdSetup<&Game_Interpreter::CommandManiacGetGameInfo, 8>(com);
+		case Cmd::Maniac_EditTile:
+			return CommandManiacDrawTileOnPicture(com);
 		case Cmd::Maniac_EditPicture:
-			return CmdSetup<&Game_Interpreter::CommandManiacEditPicture, 8>(com);
+			return CommandManiacEditPicture(com);
 		case Cmd::Maniac_WritePicture:
-			return CmdSetup<&Game_Interpreter::CommandManiacWritePicture, 5>(com);
+			return CommandManiacWritePicture(com);
+		case Cmd::Maniac_ControlTextProcessing:
+			return CommandManiacControlTextProcessing(com);
+		case Cmd::Maniac_Zoom:
+			return CommandManiacZoomScreen(com);
+		case Cmd::Maniac_JavaScript:
+			return CommandManiacJavaScript(com);
+		case Cmd::Maniac_JavaScriptContinuation:
+			return true;
+		case Cmd::Maniac_Console:
+			return CommandManiacConsole(com);
+		case Cmd::Maniac_Selfvar:
+			return CommandManiacSelfvar(com);
+		case Cmd::Maniac_ChangeTroopMember:
+			return CommandManiacChangeTroopMember(com);
+		case Cmd::Maniac_ControlMediaOption:
+			return CommandManiacControlMediaOption(com);
 		case Cmd::EasyRpg_SetInterpreterFlag:
 			return CmdSetup<&Game_Interpreter::CommandEasyRpgSetInterpreterFlag, 2>(com);
 		case Cmd::EasyRpg_ProcessJson:
@@ -835,6 +1071,7 @@ bool Game_Interpreter::ExecuteCommand(lcf::rpg::EventCommand const& com) {
 		case Cmd::EasyRpg_DestroyMapEvent:
 			return CmdSetup<&Game_Interpreter::CommandEasyRpgDestroyMapEvent, 2>(com);
 		default:
+			if (Player::IsPatchManiac()) maniac_dispatch = ManiacDispatch::Continue;
 			return true;
 	}
 }
@@ -888,11 +1125,11 @@ std::vector<std::string> Game_Interpreter::GetChoices(int max_num_choices) {
 	// Let's find the choices
 	if (index + 1 >= static_cast<int>(list.size())) return {};
 
-	int current_indent = ResolveEventCommand(list[index + 1]).indent;
+	int current_indent = list[index + 1].indent;
 
 	std::vector<std::string> s_choices;
 	for (int index_temp = index + 1; index_temp < static_cast<int>(list.size()); ++index_temp) {
-		const auto& com = ResolveEventCommand(list[index_temp]);
+		const auto& com = list[index_temp];
 
 		if (com.indent != current_indent) {
 			continue;
@@ -930,7 +1167,7 @@ bool Game_Interpreter::CommandShowMessage(lcf::rpg::EventCommand const& com) { /
 		return false;
 	}
 
-	PendingMessage pm(Game_Message::CommandCodeInserter);
+	PendingMessage pm(Game_Message::MakeCommandCodeInserter(*this));
 	pm.SetIsEventMessage(true);
 	pm.SetFromForegroundInterpreter(main_flag);
 
@@ -941,7 +1178,7 @@ bool Game_Interpreter::CommandShowMessage(lcf::rpg::EventCommand const& com) { /
 
 	// Check for continued lines via ShowMessage_2
 	while (index < static_cast<int>(list.size())) {
-		const auto& next_cmd = ResolveEventCommand(list[index]);
+		const auto& next_cmd = list[index];
 
 		if (static_cast<Cmd>(next_cmd.code) == Cmd::ShowMessage_2) {
 			pm.PushLine(ToString(next_cmd.string));
@@ -955,7 +1192,7 @@ bool Game_Interpreter::CommandShowMessage(lcf::rpg::EventCommand const& com) { /
 	// Handle Choices or number
 	if (index < static_cast<int>(list.size())) {
 		// If next event command is show choices
-		const auto& next_cmd = ResolveEventCommand(list[index]);
+		const auto& next_cmd = list[index];
 
 		if (static_cast<Cmd>(next_cmd.code) == Cmd::ShowChoice) {
 			std::vector<std::string> s_choices = GetChoices(4);
@@ -978,7 +1215,7 @@ bool Game_Interpreter::CommandShowMessage(lcf::rpg::EventCommand const& com) { /
 		}
 	}
 
-	Game_Message::SetPendingMessage(std::move(pm));
+	_async_op = Game_Message::SetPendingMessage(std::move(pm), this);
 	_state.show_message = true;
 
 	return true;
@@ -1001,6 +1238,40 @@ bool Game_Interpreter::CommandMessageOptions(lcf::rpg::EventCommand const& com) 
 }
 
 bool Game_Interpreter::CommandChangeFaceGraphic(lcf::rpg::EventCommand const& com) { // Code 10130
+	if (Player::IsPatchManiac()) {
+		const auto parameter = [&](size_t index) -> int32_t {
+			return index < com.parameters.size() ? com.parameters[index] : 0;
+		};
+		auto& system = *Main_Data::game_system;
+		const int32_t flags = parameter(5);
+		// The native command writes flags even when it then waits for the message.
+		system.SetManiacFaceAnimationFlags(flags);
+		if ((flags & 1) == 0 && !Game_Message::CanShowMessage(main_flag)) return false;
+		const uint32_t modes = static_cast<uint32_t>(parameter(3));
+		const auto number = [&](int index, int shift) -> int32_t {
+			const int mode = (modes >> (shift * 4)) & 15;
+			const int32_t value = parameter(index);
+			return mode == 0 ? value : mode == 1 ? ReadVariable(value) : ReadVariableIndirect(value);
+		};
+		const int file_mode = modes & 15;
+		const int file_id = parameter(4);
+		system.SetMessageFaceName(file_mode == 0 ? ToString(com.string)
+			: ToString(ReadString(file_mode == 1 ? file_id : ResolveVariableIndirectAddress(file_id))));
+		system.SetMessageFaceIndex(number(0, 1));
+		system.SetMessageFaceRightPosition(parameter(1) != 0);
+		system.SetMessageFaceFlipped(static_cast<uint8_t>(parameter(2)) != 0);
+		if ((flags & 2) != 0) {
+			const int end = number(6, 2);
+			const int interval = number(7, 3);
+			const int interval_range = number(8, 4);
+			const int frame_delay = number(9, 5);
+			const int frame_delay_range = number(10, 6);
+			system.SetManiacFaceAnimation(end, interval, interval_range, frame_delay, frame_delay_range);
+		}
+		system.ResetManiacFaceAnimation();
+		if (auto* window = Game_Message::GetWindow()) window->ReloadManiacFace();
+		return true;
+	}
 	if (!Game_Message::CanShowMessage(main_flag)) {
 		return false;
 	}
@@ -1036,7 +1307,7 @@ bool Game_Interpreter::CommandShowChoices(lcf::rpg::EventCommand const& com) { /
 		return false;
 	}
 
-	PendingMessage pm(Game_Message::CommandCodeInserter);
+	PendingMessage pm(Game_Message::MakeCommandCodeInserter(*this));
 	pm.SetIsEventMessage(true);
 	pm.SetFromForegroundInterpreter(main_flag);
 
@@ -1045,7 +1316,7 @@ bool Game_Interpreter::CommandShowChoices(lcf::rpg::EventCommand const& com) { /
 	pm.SetChoiceCancelType(com.parameters[0]);
 	SetupChoices(choices, com.indent, pm);
 
-	Game_Message::SetPendingMessage(std::move(pm));
+	_async_op = Game_Message::SetPendingMessage(std::move(pm), this);
 	_state.show_message = true;
 
 	++index;
@@ -1067,7 +1338,7 @@ bool Game_Interpreter::CommandInputNumber(lcf::rpg::EventCommand const& com) { /
 		return false;
 	}
 
-	PendingMessage pm(Game_Message::CommandCodeInserter);
+	PendingMessage pm(Game_Message::MakeCommandCodeInserter(*this));
 	pm.SetIsEventMessage(true);
 	pm.SetFromForegroundInterpreter(main_flag);
 
@@ -1076,7 +1347,7 @@ bool Game_Interpreter::CommandInputNumber(lcf::rpg::EventCommand const& com) { /
 
 	pm.PushNumInput(variable_id, digits);
 
-	Game_Message::SetPendingMessage(std::move(pm));
+	_async_op = Game_Message::SetPendingMessage(std::move(pm), this);
 	_state.show_message = true;
 
 	// Continue
@@ -1084,6 +1355,41 @@ bool Game_Interpreter::CommandInputNumber(lcf::rpg::EventCommand const& com) { /
 }
 
 bool Game_Interpreter::CommandControlSwitches(lcf::rpg::EventCommand const& com) { // code 10210
+	if (Player::IsPatchManiac()) {
+		const int mode = com.parameters[0];
+		int first = com.parameters[1];
+		int last = first;
+		if (mode == 1) {
+			last = com.parameters[2];
+		} else if (mode != 0) {
+			first = ResolveVariableIndirectAddress(first);
+			last = first;
+		}
+		if ((first < 0) != (last < 0)) last = first;
+		const int64_t first_slot = first < 0 ? -static_cast<int64_t>(first) : first;
+		const int64_t last_slot = last < 0 ? -static_cast<int64_t>(last) : last;
+		const int64_t low = std::min(first_slot, last_slot);
+		const int64_t high = std::max(first_slot, last_slot);
+		const int operation = com.parameters[3];
+		if (first < 0) {
+			const auto* frame = GetFramePtr();
+			auto* state = Main_Data::game_maniac_self_variables.get();
+			auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope,
+				frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (!bank) return true;
+			bank->switches.resize(std::max(bank->switches.size(), static_cast<size_t>(high + 2)));
+			for (int64_t slot = low; slot <= high; ++slot) {
+				auto& value = bank->switches[static_cast<size_t>(slot)];
+				value = operation == 0 ? 1 : operation == 1 ? 0 : value == 0 ? 1 : 0;
+			}
+		} else {
+			if (operation == 0) Main_Data::game_switches->SetRange(static_cast<int>(low), static_cast<int>(high), true);
+			else if (operation == 1) Main_Data::game_switches->SetRange(static_cast<int>(low), static_cast<int>(high), false);
+			else Main_Data::game_switches->FlipRange(static_cast<int>(low), static_cast<int>(high));
+		}
+		Game_Map::RefreshAfterManiacChange();
+		return true;
+	}
 	int start, end;
 	bool target_eval_result = DecodeTargetEvaluationMode<
 		/* validate_patches */ true,
@@ -1122,14 +1428,146 @@ bool Game_Interpreter::CommandControlSwitches(lcf::rpg::EventCommand const& com)
 }
 
 bool Game_Interpreter::CommandControlVariables(lcf::rpg::EventCommand const& com) { // code 10220
+	int start = 0, end = 0;
+	const int target_mode = com.parameters[0];
+	const bool resolved_maniac_target = Player::IsPatchManiac();
+	if (resolved_maniac_target) {
+		// Maniac resolves the destination before evaluating the operand.
+		if (target_mode >= 0 && target_mode <= 3) {
+			start = target_mode >= 2 ? ResolveVariableIndirectAddress(com.parameters[1]) : com.parameters[1];
+			end = (target_mode & 1) != 0
+				? (target_mode == 3 ? ResolveVariableIndirectAddress(com.parameters[2]) : com.parameters[2]) : start;
+		} else {
+			const int32_t index = com.parameters.size() > 1 ? com.parameters[1] : 0;
+			if (index >= 0 && static_cast<size_t>(index) < com.parameters.size()) {
+				const size_t payload = static_cast<size_t>(index) + 1;
+				const int32_t words = com.parameters[index];
+				const size_t count = words > 0 ? std::min(static_cast<size_t>(words), com.parameters.size() - payload) : 0;
+				const auto bounds = ManiacPatch::ParseExpressionPair(MakeSpan(com.parameters).subspan(payload, count), *this);
+				start = bounds.first;
+				end = bounds.second;
+			}
+			if (target_mode != 4) {
+				start = start < 0 ? start : -start;
+				end = end < 0 ? end : -end;
+			}
+		}
+		if ((start < 0) != (end < 0)) end = start;
+	}
+	const int operand = com.parameters[4], operation = com.parameters[3];
+	if (resolved_maniac_target && Player::IsPatchManiac() && start == end && start >= 0
+			&& operation >= 0 && operation <= 10
+			&& ((operand >= 0 && operand <= 2) || (operand == 19 && com.parameters.size() >= 9))) {
+		Main_Data::game_variables->EnsureSize(static_cast<size_t>(start) + 1);
+		const int64_t minimum = Main_Data::game_variables->GetMinValue(), maximum = Main_Data::game_variables->GetMaxValue();
+		int value;
+		if (operand == 19) {
+			const int lhs = ValueOrVariableBitfield(com.parameters[8], 0, com.parameters[6]);
+			const int rhs = ValueOrVariableBitfield(com.parameters[8], 1, com.parameters[7]);
+			value = ControlVariables::Binary(com.parameters[5], lhs, rhs);
+		} else {
+			const int raw = com.parameters[5];
+			value = operand == 0 ? raw : operand == 1 ? ReadVariable(raw) : ReadVariableIndirect(raw);
+		}
+		auto& destination = *Main_Data::game_variables->GetManiacWritable(start);
+		int64_t result = 0;
+		switch (operation) {
+			case 0: destination = value; break;
+			case 1: result = static_cast<int64_t>(destination) + value; break;
+			case 2: result = static_cast<int64_t>(destination) - value; break;
+			case 3: result = static_cast<int64_t>(destination) * value; break;
+			case 4: result = static_cast<int64_t>(destination) / (value == 0 ? 1 : value); break;
+			case 5: result = static_cast<int64_t>(destination) % (value == 0 ? 1 : value); break;
+			default: {
+				const uint32_t lhs = static_cast<uint32_t>(destination), rhs = static_cast<uint32_t>(value);
+				const uint32_t bits = operation == 6 ? lhs | rhs : operation == 7 ? lhs & rhs
+					: operation == 8 ? lhs ^ rhs : operation == 9 ? lhs << (rhs & 31) : lhs >> (rhs & 31);
+				std::memcpy(&destination, &bits, sizeof(bits));
+				break;
+			}
+		}
+		if (operation >= 1 && operation <= 5) destination = static_cast<int32_t>(std::clamp(result, minimum, maximum));
+		Game_Map::RefreshAfterManiacChange();
+		return true;
+	}
+	return CommandControlVariablesGeneral(com, start, end, resolved_maniac_target);
+}
+
+#ifdef __EMSCRIPTEN__
+__attribute__((noinline))
+#endif
+bool Game_Interpreter::CommandControlVariablesGeneral(lcf::rpg::EventCommand const& com, int start, int end, bool resolved_maniac_target) {
+
 	int value = 0;
 	int operand = com.parameters[4];
+	const auto parameter = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	const auto numeric = [&](int32_t raw, int mode) -> int32_t {
+		return mode == 0 ? raw : mode == 1 ? ReadVariable(raw) : ReadVariableIndirect(raw);
+	};
+	const auto evaluate_lerp = [&]() -> int32_t {
+		const uint32_t modes = static_cast<uint32_t>(parameter(5));
+		const double a = numeric(parameter(6), modes & 15);
+		const double b = numeric(parameter(7), (modes >> 4) & 15);
+		const double c = numeric(parameter(8), (modes >> 8) & 15);
+		const double raw_d = numeric(parameter(9), (modes >> 12) & 15);
+		const double result = a + (b - a) * (c / (raw_d == 0 ? 1 : raw_d));
+		if (!std::isfinite(result) || result < static_cast<double>(INT32_MIN) || result >= 2147483648.0) {
+			return INT32_MIN; // CVTTSD2SI with the usual masked invalid-operation exception.
+		}
+		return static_cast<int32_t>(std::trunc(result));
+	};
+	const auto evaluate_array = [&]() -> int32_t {
+		const uint32_t modes = static_cast<uint32_t>(parameter(5));
+		const int base_mode = modes & 15;
+		int32_t base = parameter(6);
+		if (operand == 23) {
+			base = numeric(base, base_mode);
+		} else if (base_mode == 1) {
+			base = ReadVariable(base);
+			if (parameter(6) < 0) base = static_cast<int32_t>(-std::abs(static_cast<int64_t>(base)));
+		} else if (base_mode != 0) {
+			base = ResolveVariableIndirectAddress(ResolveVariableIndirectAddress(base));
+		}
+		const int32_t raw_count = numeric(parameter(7), (modes >> 4) & 15);
+		const int64_t count = std::max<int64_t>(raw_count, operand == 23 ? 0 : 1);
+		const bool self_array = base < 0;
+		const int64_t first_slot = self_array ? -static_cast<int64_t>(base) : base;
+		const int64_t last_slot = first_slot + count;
+		if (self_array) {
+			const auto* frame = GetFramePtr();
+			auto* state = Main_Data::game_maniac_self_variables.get();
+			auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope,
+				frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (!bank) return 0;
+			bank->numbers.resize(std::max(bank->numbers.size(), static_cast<size_t>(last_slot + 1)));
+		} else {
+			Main_Data::game_variables->GetManiacWritable(static_cast<int>(last_slot + 1));
+		}
+		uint32_t sum = 0;
+		int32_t extremum = operand == 24 ? INT32_MAX : INT32_MIN;
+		const int64_t read_count = operand == 25 ? count - 1 : count;
+		for (int64_t index = 0; index < read_count; ++index) {
+			const int id = static_cast<int>(self_array ? -(first_slot + index) : first_slot + index);
+			const int32_t element = id == 0
+				? Main_Data::game_variables->GetManiacRawSlot(0) : ReadVariable(id);
+			if (operand == 23) sum += static_cast<uint32_t>(element);
+			else if (operand == 24) extremum = std::min(extremum, element);
+			else extremum = std::max(extremum, element);
+		}
+		if (operand != 23) return extremum;
+		int32_t result;
+		std::memcpy(&result, &sum, sizeof(result));
+		return result;
+	};
 
 	if (EP_UNLIKELY(operand >= 9 && !Player::IsPatchManiac())) {
 		Output::Warning("ControlVariables: Unsupported operand {}", operand);
 		return true;
 	}
 
+	const auto evaluate_operand = [&](int32_t& value) -> bool {
 	switch (operand) {
 		case 0:
 			// Constant
@@ -1137,11 +1575,11 @@ bool Game_Interpreter::CommandControlVariables(lcf::rpg::EventCommand const& com
 			break;
 		case 1:
 			// Var A ops B
-			value = Main_Data::game_variables->Get(com.parameters[5]);
+			value = ReadVariable(com.parameters[5]);
 			break;
 		case 2:
 			// Number of var A ops B
-			value = Main_Data::game_variables->GetIndirect(com.parameters[5]);
+			value = ReadVariableIndirect(com.parameters[5]);
 			break;
 		case 3: {
 			// Random between range
@@ -1207,11 +1645,8 @@ bool Game_Interpreter::CommandControlVariables(lcf::rpg::EventCommand const& com
 		case 10: {
 			// Switch (Maniac)
 			value = com.parameters[5];
-			if (com.parameters[6] == 0) {
-				value = Main_Data::game_switches->GetInt(value);
-			} else {
-				value = Main_Data::game_switches->GetInt(Main_Data::game_variables->Get(value));
-			}
+			value = com.parameters[6] == 0 ? ReadSwitch(value)
+				: ReadSwitch(ResolveVariableIndirectAddress(value));
 			break;
 		}
 		case 11: {
@@ -1224,7 +1659,7 @@ bool Game_Interpreter::CommandControlVariables(lcf::rpg::EventCommand const& com
 		case 12: {
 			// Sqrt (Maniac)
 			int arg = ValueOrVariableBitfield(com.parameters[7], 0, com.parameters[5]);
-			int mul = com.parameters[6];
+			int mul = ValueOrVariableBitfield(com.parameters[7], 1, com.parameters[6]);
 			value = ControlVariables::Sqrt(arg, mul);
 			break;
 		}
@@ -1232,7 +1667,7 @@ bool Game_Interpreter::CommandControlVariables(lcf::rpg::EventCommand const& com
 			// Sin (Maniac)
 			int arg1 = ValueOrVariableBitfield(com.parameters[7], 0, com.parameters[5]);
 			int arg2 = ValueOrVariableBitfield(com.parameters[7], 1, com.parameters[8]);
-			float mul = static_cast<float>(com.parameters[6]);
+			int mul = com.parameters[6];
 			value = ControlVariables::Sin(arg1, arg2, mul);
 			break;
 		}
@@ -1292,59 +1727,94 @@ bool Game_Interpreter::CommandControlVariables(lcf::rpg::EventCommand const& com
 			}
 			break;
 		}
-		case 21:
-			// Expression (Maniac)
-			value = ManiacPatch::ParseExpression(MakeSpan(com.parameters).subspan(6, com.parameters[5]), *this);
-			break;
-		case 22: {
-			// Lerp (Maniac)
-			int mode = com.parameters[5];
-			int arg1 = ValueOrVariableBitfield(mode, 0, com.parameters[6]);
-			int arg2 = ValueOrVariableBitfield(mode, 1, com.parameters[7]);
-			int arg3 = ValueOrVariableBitfield(mode, 2, com.parameters[8]);
-			int arg4 = ValueOrVariableBitfield(mode, 3, com.parameters[9]);
-			value = ControlVariables::Lerp(arg1, arg2, arg3, arg4);
+		case 21: {
+			// The operand envelope has a separate length header at A5.
+			const int32_t words = parameter(5);
+			const size_t available = com.parameters.size() > 6 ? com.parameters.size() - 6 : 0;
+			const size_t count = words > 0 ? std::min(static_cast<size_t>(words), available) : 0;
+			value = ManiacPatch::ParseExpression(MakeSpan(com.parameters).subspan(6, count), *this);
 			break;
 		}
-		case 23: {
-			// ArraySum (Maniac)
-			int mode = com.parameters[5];
-			int arg1 = ValueOrVariableBitfield(mode, 0, com.parameters[6]);
-			int arg2 = ValueOrVariableBitfield(mode, 1, com.parameters[7]);
-			value = ControlVariables::ArraySum(arg1, arg2);
+		case 22:
+			value = evaluate_lerp();
 			break;
-		}
-		case 24: {
-			// ArrayMin (Maniac)
-			int mode = com.parameters[5];
-			int arg1 = ValueOrVariableBitfield(mode, 0, com.parameters[6]);
-			int arg2 = ValueOrVariableBitfield(mode, 1, com.parameters[7]);
-			value = ControlVariables::ArrayMin(arg1, arg2);
+		case 23: case 24: case 25:
+			value = evaluate_array();
 			break;
-		}
-		case 25: {
-			// ArrayMax (Maniac)
-			int mode = com.parameters[5];
-			int arg1 = ValueOrVariableBitfield(mode, 0, com.parameters[6]);
-			int arg2 = ValueOrVariableBitfield(mode, 1, com.parameters[7]);
-			value = ControlVariables::ArrayMax(arg1, arg2);
-			break;
-		}
 		default:
 			Output::Warning("ControlVariables: Unsupported operand {}", operand);
-			return true;
+			return false;
 	}
+	return true;
+	};
+	if (!resolved_maniac_target && !evaluate_operand(value)) return true;
 
-	int start, end;
-	bool target_eval_result = DecodeTargetEvaluationMode<
+	bool target_eval_result = true;
+	if (!resolved_maniac_target) {
+		target_eval_result = DecodeTargetEvaluationMode<
 		/* validate_patches */ true,
 		/* support_range_indirect */ true,
 		/* support_expressions */ true,
 		/* support_bitmask */ false,
 		/* support_scopes */ false
 	>(com, start, end);
+	}
 	if (!target_eval_result) {
 		Output::Warning("ControlVariables: Unsupported target evaluation mode {}", com.parameters[0]);
+		return true;
+	}
+	if (Player::IsPatchManiac() && start >= 0 && end >= 0 && end < start) std::swap(start, end);
+	if (Player::IsPatchManiac()) {
+		if ((start < 0) != (end < 0)) end = start;
+		const bool self_target = start < 0;
+		const int64_t first_slot = self_target ? -static_cast<int64_t>(start) : start;
+		const int64_t last_slot = self_target ? -static_cast<int64_t>(end) : end;
+		const int64_t low = std::min(first_slot, last_slot);
+		const int64_t high = std::max(first_slot, last_slot);
+		Game_ManiacSelfVariables::Bank* bank = nullptr;
+		if (self_target) {
+			const auto* frame = GetFramePtr();
+			auto* state = Main_Data::game_maniac_self_variables.get();
+			bank = frame && state ? state->Ensure(frame->easyrpg_self_scope,
+				frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (!bank) return true;
+			// 8c800 prepares through the endpoint plus one extra physical slot.
+			bank->numbers.resize(std::max(bank->numbers.size(), static_cast<size_t>(high + 2)));
+		} else {
+			// The global physical slot zero is stored separately from this vector.
+			Main_Data::game_variables->EnsureSize(static_cast<size_t>(high + 1));
+		}
+		const int operation = com.parameters[3];
+		const int64_t min_value = Main_Data::game_variables->GetMinValue();
+		const int64_t max_value = Main_Data::game_variables->GetMaxValue();
+		for (int64_t slot = low; slot <= high; ++slot) {
+			int32_t operand_value = 0;
+			if (!evaluate_operand(operand_value)) return true;
+			int32_t* destination_ptr = self_target ? &bank->numbers[static_cast<size_t>(slot)]
+				: Main_Data::game_variables->GetManiacWritable(static_cast<int>(slot));
+			if (!destination_ptr) continue;
+			auto& destination = *destination_ptr;
+			int64_t result = 0;
+			switch (operation) {
+				case 0: destination = operand_value; continue;
+				case 1: result = static_cast<int64_t>(destination) + operand_value; break;
+				case 2: result = static_cast<int64_t>(destination) - operand_value; break;
+				case 3: result = static_cast<int64_t>(destination) * operand_value; break;
+				case 4: result = static_cast<int64_t>(destination) / (operand_value == 0 ? 1 : operand_value); break;
+				case 5: result = static_cast<int64_t>(destination) % (operand_value == 0 ? 1 : operand_value); break;
+				case 6: case 7: case 8: case 9: case 10: {
+					const uint32_t lhs = static_cast<uint32_t>(destination);
+					const uint32_t rhs = static_cast<uint32_t>(operand_value);
+					uint32_t bits = operation == 6 ? lhs | rhs : operation == 7 ? lhs & rhs
+						: operation == 8 ? lhs ^ rhs : operation == 9 ? lhs << (rhs & 31) : lhs >> (rhs & 31);
+					std::memcpy(&destination, &bits, sizeof(bits));
+					continue;
+				}
+				default: continue;
+			}
+			destination = static_cast<int32_t>(std::clamp(result, min_value, max_value));
+		}
+		Game_Map::RefreshAfterManiacChange();
 		return true;
 	}
 
@@ -1593,9 +2063,9 @@ std::vector<Game_Actor*> Game_Interpreter::GetActors(int mode, int id) {
 		break;
 	case 2:
 		// Var hero
-		actor = Main_Data::game_actors->GetActor(Main_Data::game_variables->Get(id));
+		actor = Main_Data::game_actors->GetActor(ReadVariable(id));
 		if (!actor) {
-			Output::Warning("Invalid actor ID {}", Main_Data::game_variables->Get(id));
+			Output::Warning("Invalid actor ID {}", ReadVariable(id));
 			return actors;
 		}
 
@@ -1652,6 +2122,7 @@ bool Game_Interpreter::CommandTimerOperation(lcf::rpg::EventCommand const& com) 
 	default:
 		return false;
 	}
+	if (Player::IsPatchManiac()) Game_Map::RefreshAfterManiacChange();
 	return true;
 }
 
@@ -1701,7 +2172,8 @@ bool Game_Interpreter::CommandChangeItems(lcf::rpg::EventCommand const& com) { /
 			value
 		);
 	}
-	Game_Map::SetNeedRefresh(true);
+	if (Player::IsPatchManiac()) Game_Map::RefreshAfterManiacChange();
+	else Game_Map::SetNeedRefresh(true);
 	// Continue
 	return true;
 }
@@ -1733,7 +2205,8 @@ bool Game_Interpreter::CommandChangePartyMember(lcf::rpg::EventCommand const& co
 	}
 
 	CheckGameOver();
-	Game_Map::SetNeedRefresh(true);
+	if (Player::IsPatchManiac()) Game_Map::RefreshAfterManiacChange();
+	else Game_Map::SetNeedRefresh(true);
 
 	// Continue
 	return true;
@@ -1743,7 +2216,7 @@ void Game_Interpreter::ForegroundTextPush(PendingMessage pm) {
 	auto& fg_interp = GetForegroundInterpreter();
 	fg_interp._state.show_message = true;
 
-	Game_Message::SetPendingMessage(std::move(pm));
+	_async_op = Game_Message::SetPendingMessage(std::move(pm), this);
 }
 
 bool Game_Interpreter::CommandChangeExp(lcf::rpg::EventCommand const& com) { // Code 10410
@@ -1758,7 +2231,7 @@ bool Game_Interpreter::CommandChangeExp(lcf::rpg::EventCommand const& com) { // 
 		com.parameters[4]
 	);
 
-	PendingMessage pm(Game_Message::CommandCodeInserter);
+	PendingMessage pm(Game_Message::MakeCommandCodeInserter(*this));
 	pm.SetEnableFace(false);
 	pm.SetFromForegroundInterpreter(main_flag);
 
@@ -1789,7 +2262,7 @@ bool Game_Interpreter::CommandChangeLevel(lcf::rpg::EventCommand const& com) { /
 		com.parameters[4]
 	);
 
-	PendingMessage pm(Game_Message::CommandCodeInserter);
+	PendingMessage pm(Game_Message::MakeCommandCodeInserter(*this));
 	pm.SetEnableFace(false);
 	pm.SetFromForegroundInterpreter(main_flag);
 
@@ -1938,11 +2411,13 @@ bool Game_Interpreter::CommandChangeHP(lcf::rpg::EventCommand const& com) { // C
 
 	for (const auto& actor : GetActors(com.parameters[0], com.parameters[1])) {
 		actor->ChangeHp(amount, lethal);
+		if (Game_Battle::IsManiacBattleCancelled()) return false;
 
 		auto& scene = Scene::instance;
 		if (scene) {
 			scene->OnEventHpChanged(actor, amount);
 		}
+		if (Game_Battle::IsManiacBattleCancelled()) return false;
 
 		if (actor->IsDead() && actor->GetActorBattleSprite()) {
 			actor->GetActorBattleSprite()->DetectStateChange();
@@ -1973,9 +2448,15 @@ bool Game_Interpreter::CommandChangeSP(lcf::rpg::EventCommand const& com) { // C
 
 bool Game_Interpreter::CommandChangeCondition(lcf::rpg::EventCommand const& com) { // Code 10480
 	bool remove = com.parameters[2] != 0;
-	int state_id = com.parameters[3];
+	const int mode = Player::IsPatchManiac() && com.parameters.size() > 4 ? com.parameters[4] & 15 : 0;
+	const int raw_state = com.parameters[3];
+	// State has an indirect actor selector distinct from its state-ID mode.
+	const int target_mode = Player::IsPatchManiac() && com.parameters[0] > 2 ? 1 : com.parameters[0];
+	const int target = Player::IsPatchManiac() && com.parameters[0] > 2
+		? ReadVariableIndirect(com.parameters[1]) : com.parameters[1];
 
-	for (const auto& actor : GetActors(com.parameters[0], com.parameters[1])) {
+	for (const auto& actor : GetActors(target_mode, target)) {
+		const int state_id = mode == 0 ? raw_state : mode == 1 ? ReadVariable(raw_state) : ReadVariableIndirect(raw_state);
 		if (remove) {
 			// RPG_RT: On the map, will remove battle states even if actor has
 			// state inflicted by equipment.
@@ -1984,6 +2465,7 @@ bool Game_Interpreter::CommandChangeCondition(lcf::rpg::EventCommand const& com)
 			// RPG_RT always adds states from event commands, even battle states.
 			actor->AddState(state_id, true);
 		}
+		if (Game_Battle::IsManiacBattleCancelled()) return false;
 		if (actor->GetActorBattleSprite()) {
 			actor->GetActorBattleSprite()->DetectStateChange();
 		}
@@ -2037,6 +2519,29 @@ bool Game_Interpreter::CommandWait(lcf::rpg::EventCommand const& com) { // code 
 	auto& index = GetFrame().current_command;
 
 	bool maniac = Player::IsPatchManiac();
+	if (maniac || Player::IsRPG2k3ECommands()) {
+		// Look only through a short, straight sequence without control flow.
+		// Names depending on variables must be resolved when the command executes.
+		const auto& commands = GetFrame().commands;
+		for (size_t i = index + 1; i < commands.size() && i <= index + 16; ++i) {
+			const auto& next = commands[i];
+			const auto code = static_cast<Cmd>(next.code);
+			if (code == Cmd::ShowPicture) {
+				const auto& p = next.parameters;
+				if (p.size() >= 30 && (p[17] & 0xF00) == 0 && p[19] == 0
+						&& p[22] > 0 && p[23] > 0 && (p[22] > 1 || p[23] > 1)
+						&& p[24] == 2 && p[25] > 0 && !next.string.empty()) {
+					Cache::PreloadPicture(ToString(next.string), p[7] > 0);
+				}
+				break;
+			}
+			if (code != Cmd::Wait && code != Cmd::PlayBGM && code != Cmd::PlaySound
+					&& code != Cmd::Comment && code != Cmd::Comment_2 && code != Cmd::ErasePicture
+					&& code != Cmd::ChangePBG && code != Cmd::Maniac_ShowStringPicture) {
+				break;
+			}
+		}
+	}
 
 	// Wait a given time
 	if (com.parameters.size() <= 1 || (!maniac && !Player::IsRPG2k3Commands())) {
@@ -2089,13 +2594,15 @@ bool Game_Interpreter::CommandPlayBGM(lcf::rpg::EventCommand const& com) { // co
 	music.tempo = ValueOrVariableBitfield(com, 4, 3, 2);
 	music.balance = ValueOrVariableBitfield(com, 4, 4, 3);
 
-	Main_Data::game_system->BgmPlay(music);
+	if (!Game_Netplay::QueueAudio(music)) Main_Data::game_system->BgmPlay(music);
 	return true;
 }
 
 bool Game_Interpreter::CommandFadeOutBGM(lcf::rpg::EventCommand const& com) { // code 11520
-	int fadeout = com.parameters[0];
-	Main_Data::game_system->BgmFade(fadeout);
+	const int mode = Player::IsPatchManiac() && com.parameters.size() > 1 ? com.parameters[1] & 15 : 0;
+	const int raw = com.parameters[0];
+	const int fadeout = mode == 0 ? raw : mode == 1 ? ReadVariable(raw) : ReadVariableIndirect(raw);
+	if (!Game_Netplay::QueueAudio(fadeout)) Main_Data::game_system->BgmFade(fadeout);
 	return true;
 }
 
@@ -2107,11 +2614,185 @@ bool Game_Interpreter::CommandPlaySound(lcf::rpg::EventCommand const& com) { // 
 	sound.tempo = ValueOrVariableBitfield(com, 3, 2, 1);
 	sound.balance = ValueOrVariableBitfield(com, 3, 3, 2);
 
-	Main_Data::game_system->SePlay(sound, true);
+	if (!Game_Netplay::QueueAudio(sound)) Main_Data::game_system->SePlay(sound, true);
 	return true;
 }
 
-bool Game_Interpreter::CommandEndEventProcessing(lcf::rpg::EventCommand const& /* com */) { // code 12310
+bool Game_Interpreter::CommandEndEventProcessing(lcf::rpg::EventCommand const& com) { // code 12310
+	if (Player::IsPatchManiac() && com.parameters.size() >= 2 && Main_Data::game_maniac_self_variables) {
+		const auto parse_decimal = [](std::string_view source) -> int32_t {
+			const auto units = Utils::DecodeUTF16(source, true);
+			const std::wstring wide(units.begin(), units.end());
+			const long parsed = std::wcstol(wide.c_str(), nullptr, 10);
+			return static_cast<int32_t>(std::clamp<long>(parsed, INT32_MIN, INT32_MAX));
+		};
+		const auto* frame = GetFramePtr();
+		if (frame && frame->easyrpg_maniac_return_address != 0) {
+			const int receiver_type = frame->easyrpg_maniac_return_type;
+			const bool numeric_receiver = receiver_type == 2 || receiver_type == 3;
+			const bool switch_receiver = receiver_type == 8 || receiver_type == 9;
+			const bool string_receiver = receiver_type == 5 || receiver_type == 6;
+			if (frame->easyrpg_maniac_return_address < 0 && _state.stack.size() >= 2
+				&& (numeric_receiver || switch_receiver || string_receiver)) {
+				// Native resolves the caller environment before converting the source.
+				// A battle page has no map/common self bank and must fail here.
+				const auto& caller = _state.stack[_state.stack.size() - 2];
+				if (!Main_Data::game_maniac_self_variables->Ensure(caller.easyrpg_self_scope,
+					caller.easyrpg_self_map_id, caller.easyrpg_self_event_id)) {
+					Output::Error("Failed to create self-variables.");
+				}
+			}
+			if (numeric_receiver || switch_receiver) {
+				const int32_t raw_address = frame->easyrpg_maniac_return_address;
+				const bool indirect = receiver_type == 3 || receiver_type == 9;
+				const int positive_address = raw_address > 0
+					? (indirect ? Main_Data::game_variables->Get(raw_address) : raw_address) : 0;
+				const int source_type = com.parameters[1];
+				const int32_t raw_source = com.parameters.size() >= 3 ? com.parameters[2] : 0;
+				int32_t result = 0;
+				switch (source_type) {
+					case 1: result = raw_source; break;
+					case 2: result = ReadVariable(raw_source); break;
+					case 3: result = ReadVariableIndirect(raw_source); break;
+					case 4: result = parse_decimal(com.string); break;
+					case 5: result = parse_decimal(ReadString(raw_source)); break;
+					case 6: result = parse_decimal(ReadString(ResolveVariableIndirectAddress(raw_source))); break;
+					case 7: result = raw_source != 0; break;
+					case 8: result = ReadSwitch(raw_source); break;
+					case 9: result = ReadSwitch(ResolveVariableIndirectAddress(raw_source)); break;
+					default: break;
+				}
+				if (raw_address > 0) {
+					const int address = positive_address;
+					if (address > 0) {
+						if (numeric_receiver) {
+							if (auto* value = Main_Data::game_variables->GetManiacWritable(address)) *value = result;
+						} else Main_Data::game_switches->Set(address, result != 0);
+					} else if (address < 0 && address != INT32_MIN) {
+						auto* bank = Main_Data::game_maniac_self_variables->Ensure(frame->easyrpg_self_scope,
+							frame->easyrpg_self_map_id, frame->easyrpg_self_event_id);
+						if (!bank) {
+							Output::Error("Failed to create self-variables.");
+						}
+						if (bank) {
+							const size_t slot = static_cast<size_t>(-static_cast<int64_t>(address));
+							if (numeric_receiver) {
+								bank->numbers.resize(std::max(bank->numbers.size(), slot + 1));
+								bank->numbers[slot] = result;
+							} else {
+								bank->switches.resize(std::max(bank->switches.size(), slot + 1));
+								bank->switches[slot] = result != 0;
+							}
+						}
+					}
+				} else if (_state.stack.size() >= 2) {
+					const auto& caller = _state.stack[_state.stack.size() - 2];
+					auto* bank = Main_Data::game_maniac_self_variables->Ensure(caller.easyrpg_self_scope,
+						caller.easyrpg_self_map_id, caller.easyrpg_self_event_id);
+					if (bank) {
+						const size_t reference = static_cast<size_t>(-static_cast<int64_t>(raw_address));
+						if (reference <= INT32_MAX) {
+							const int32_t value = indirect && reference < bank->numbers.size() ? bank->numbers[reference] : 0;
+							const size_t slot = indirect ? static_cast<size_t>(std::abs(static_cast<int64_t>(value))) : reference;
+							if (slot <= INT32_MAX) {
+								if (numeric_receiver) {
+									bank->numbers.resize(std::max(bank->numbers.size(), slot + 1));
+									bank->numbers[slot] = result;
+								} else {
+									bank->switches.resize(std::max(bank->switches.size(), slot + 1));
+									bank->switches[slot] = result != 0;
+								}
+							}
+						}
+					}
+				}
+			} else if (string_receiver && Main_Data::game_strings) {
+				const int32_t raw_address = frame->easyrpg_maniac_return_address;
+				const bool indirect = receiver_type == 6;
+				const int positive_address = raw_address > 0
+					? (indirect ? Main_Data::game_variables->Get(raw_address) : raw_address) : 0;
+				const int source_type = com.parameters[1];
+				const int32_t raw_source = com.parameters.size() >= 3 ? com.parameters[2] : 0;
+				std::string result;
+				bool result_present = false;
+				switch (source_type) {
+					case 1: result = std::to_string(raw_source); break;
+					case 2: result = std::to_string(ReadVariable(raw_source)); break;
+					case 3: result = std::to_string(ReadVariableIndirect(raw_source)); break;
+					case 4: result = ToString(com.string); break;
+					case 5:
+						result = ToString(ReadString(raw_source));
+						result_present = IsManiacStringPresent(raw_source);
+						break;
+					case 6: {
+						const int id = ResolveVariableIndirectAddress(raw_source);
+						result = ToString(ReadString(id));
+						result_present = IsManiacStringPresent(id);
+						break;
+					}
+					case 7: result = std::to_string(raw_source != 0); break;
+					case 8: result = std::to_string(ReadSwitch(raw_source) != 0); break;
+					case 9: result = std::to_string(ReadSwitch(ResolveVariableIndirectAddress(raw_source)) != 0); break;
+					default: break;
+				}
+				if (source_type != 5 && source_type != 6) result_present = !result.empty();
+				if (raw_address > 0) {
+					if (positive_address > 0) {
+						Main_Data::game_strings->SetManiacRawSlot(positive_address, result, result_present);
+					} else if (positive_address < 0 && positive_address != INT32_MIN) {
+						auto* bank = Main_Data::game_maniac_self_variables->Ensure(frame->easyrpg_self_scope,
+							frame->easyrpg_self_map_id, frame->easyrpg_self_event_id);
+						if (!bank) {
+							Output::Error("Failed to create self-variables.");
+						}
+						if (bank) {
+							const size_t slot = static_cast<size_t>(-static_cast<int64_t>(positive_address));
+							bank->strings.resize(std::max(bank->strings.size(), slot + 1));
+							bank->strings[slot] = lcf::DBString(result);
+							Game_ManiacSelfVariables::SetStringPresence(bank, slot, result_present);
+						}
+					}
+				} else if (_state.stack.size() >= 2) {
+					const auto& caller = _state.stack[_state.stack.size() - 2];
+					auto* bank = Main_Data::game_maniac_self_variables->Ensure(caller.easyrpg_self_scope,
+						caller.easyrpg_self_map_id, caller.easyrpg_self_event_id);
+					if (bank) {
+						const size_t reference = static_cast<size_t>(-static_cast<int64_t>(raw_address));
+						if (reference <= INT32_MAX) {
+							const int32_t value = indirect && reference < bank->numbers.size() ? bank->numbers[reference] : 0;
+							const size_t slot = indirect ? static_cast<size_t>(std::abs(static_cast<int64_t>(value))) : reference;
+							if (slot > 0 && slot <= INT32_MAX) {
+								bank->strings.resize(std::max(bank->strings.size(), slot + 1));
+								bank->strings[slot] = lcf::DBString(result);
+								Game_ManiacSelfVariables::SetStringPresence(bank, slot, result_present);
+							}
+						}
+					}
+				}
+			}
+			// Native return delivery refreshes map pages before callee cleanup.
+			// Unknown receiver kinds still take this branch.
+			if (frame->easyrpg_maniac_return_address > 0 || _state.stack.size() >= 2) {
+				Game_Map::RefreshAfterManiacChange();
+			}
+		}
+	}
+	if (Player::IsPatchManiac() && !com.parameters.empty() && Main_Data::game_maniac_self_variables) {
+		const int flags = com.parameters[0] & 7;
+		if (flags != 0) {
+			const auto* frame = GetFramePtr();
+			auto* bank = frame ? Main_Data::game_maniac_self_variables->FindMutable(
+				frame->easyrpg_self_scope, frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (bank) {
+				if ((flags & 1) != 0) bank->numbers.clear();
+				if ((flags & 2) != 0) {
+					bank->strings.clear();
+					bank->empty_string_slots.clear();
+				}
+				if ((flags & 4) != 0) bank->switches.clear();
+			}
+		}
+	}
 	EndEventProcessing();
 	return true;
 }
@@ -2138,7 +2819,7 @@ std::optional<bool> Game_Interpreter::HandleDynRpgScript(const lcf::rpg::EventCo
 
 		// Concat everything that is not another command or a new comment block
 		for (size_t i = index + 1; i < list.size(); ++i) {
-			const auto& cmd = ResolveEventCommand(list[i]);
+			const auto& cmd = list[i];
 			if (cmd.code == static_cast<uint32_t>(Cmd::Comment_2) &&
 					!cmd.string.empty() && cmd.string[0] != '@') {
 				command += ToString(cmd.string);
@@ -2166,6 +2847,10 @@ std::optional<bool> Game_Interpreter::HandleDestinyScript(const lcf::rpg::EventC
 }
 
 bool Game_Interpreter::CommandComment(const lcf::rpg::EventCommand &com) {
+	if (Player::game_config.netplay_enabled && StartsWith(com.string, "@netplay ")) {
+		Game_Netplay::Command(ToString(com.string));
+		return true;
+	}
 	if (auto handled = HandleDynRpgScript(com); handled.has_value()) {
 		return handled.value();
 	}
@@ -2205,7 +2890,11 @@ bool Game_Interpreter::CommandChangeHeroName(lcf::rpg::EventCommand const& com) 
 		return true;
 	}
 
-	actor->SetName(ToString(CommandStringOrVariableBitfield(com, 1, 1, 2)));
+	const auto name = CommandStringOrVariableBitfield(com, 1, 1, 2);
+	const int mode = com.parameters.size() > 2 ? (com.parameters[1] >> 4) & 15 : 0;
+	const bool present = !name.empty() || (mode != 0 && Player::IsPatchManiac()
+		&& IsManiacStringPresent(mode == 1 ? com.parameters[2] : ResolveVariableIndirectAddress(com.parameters[2])));
+	actor->SetName(ToString(name), present);
 	return true;
 }
 
@@ -2218,7 +2907,11 @@ bool Game_Interpreter::CommandChangeHeroTitle(lcf::rpg::EventCommand const& com)
 		return true;
 	}
 
-	actor->SetTitle(ToString(CommandStringOrVariableBitfield(com, 1, 1, 2)));
+	const auto title = CommandStringOrVariableBitfield(com, 1, 1, 2);
+	const int mode = com.parameters.size() > 2 ? (com.parameters[1] >> 4) & 15 : 0;
+	const bool present = !title.empty() || (mode != 0 && Player::IsPatchManiac()
+		&& IsManiacStringPresent(mode == 1 ? com.parameters[2] : ResolveVariableIndirectAddress(com.parameters[2])));
+	actor->SetTitle(ToString(title), present);
 	return true;
 }
 
@@ -2391,14 +3084,20 @@ bool Game_Interpreter::CommandSetVehicleLocation(lcf::rpg::EventCommand const& c
 }
 
 bool Game_Interpreter::CommandChangeEventLocation(lcf::rpg::EventCommand const& com) { // Code 10860
-	int event_id = com.parameters[0];
+	const int raw_mode = com.parameters[1];
+	// Maniac packs the coordinate evaluation mode in the low byte and the
+	// event-id evaluation mode in the low nibble of the high byte. The
+	// receiver must be resolved before looking it up as a map event.
+	const int event_mode = Player::IsPatchManiac()
+		? (static_cast<uint32_t>(raw_mode) >> 8) & 0xF : 0;
+	const int coordinate_mode = Player::IsPatchManiac()
+		? static_cast<uint32_t>(raw_mode) & 0xFF : (raw_mode == 0x1000 ? 0 : raw_mode);
+	const int event_id = Player::IsPatchManiac()
+		? ValueOrVariable(event_mode, com.parameters[0]) : com.parameters[0];
 	Game_Character *event = GetCharacter(event_id, "ChangeEventLocation");
 	if (event != nullptr) {
-		// Some maps use 0x1000 for constant coordinates. Accept this exact
-		// mode here without changing how other commands evaluate values.
-		const auto mode = com.parameters[1] == 0x1000 ? 0 : com.parameters[1];
-		const auto x = ValueOrVariable(mode, com.parameters[2]);
-		const auto y = ValueOrVariable(mode, com.parameters[3]);
+		const auto x = ValueOrVariable(coordinate_mode, com.parameters[2]);
+		const auto y = ValueOrVariable(coordinate_mode, com.parameters[3]);
 		event->MoveTo(event->GetMapId(), x, y);
 
 		// RPG2k3 feature
@@ -2408,7 +3107,7 @@ bool Game_Interpreter::CommandChangeEventLocation(lcf::rpg::EventCommand const& 
 		}
 
 		// Only for the constant case, not for variables
-		if (mode == 0 && direction != -1) {
+		if (coordinate_mode == 0 && direction != -1) {
 			event->SetDirection(direction);
 			event->UpdateFacing();
 		}
@@ -2834,30 +3533,37 @@ namespace PicPointerPatch {
 }
 
 bool Game_Interpreter::CommandShowPicture(lcf::rpg::EventCommand const& com) { // code 11110
+	const auto parameter = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
 	// Older versions of RPG_RT block pictures when message active.
-	if (!Player::IsEnglish() && !Player::IsPatchUnlockPics() && Game_Message::IsMessageActive()) {
+	if (!Player::IsPatchManiac() && !Player::IsEnglish() && !Player::IsPatchUnlockPics() && Game_Message::IsMessageActive()) {
 		return false;
 	}
 
-	int pic_id = com.parameters[0];
+	int pic_id = parameter(0);
 
 	Game_Pictures::ShowParams params = {};
+	bool maniac_name_present = true;
 	params.name = ToString(com.string);
 	// Maniac Patch uses the upper bits for X/Y origin, mask it away
-	int pos_mode = ManiacBitmask(com.parameters[1], 0xFF);
-	params.position_x = ValueOrVariable(pos_mode, com.parameters[2]);
-	params.position_y = ValueOrVariable(pos_mode, com.parameters[3]);
-	params.fixed_to_map = com.parameters[4] > 0;
-	params.magnify_width = com.parameters[5];
+	int pos_mode = ManiacBitmask(parameter(1), 0xFF);
+	params.position_x = ValueOrVariable(pos_mode, parameter(2));
+	params.position_y = ValueOrVariable(pos_mode, parameter(3));
+	params.fixed_to_map = Player::IsPatchManiac() ? (parameter(4) & 255) != 0 : parameter(4) > 0;
+	params.position_scaled = Player::IsPatchManiac() && (parameter(4) & 256);
+	params.maniac_image_flags = static_cast<uint32_t>(parameter(4)) & 255;
+	params.magnify_width = parameter(5);
 	params.magnify_height = params.magnify_width;
-	params.use_transparent_color = com.parameters[7] > 0;
-	params.top_trans = com.parameters[6];
-	params.red = com.parameters[8];
-	params.green = com.parameters[9];
-	params.blue = com.parameters[10];
-	params.saturation = com.parameters[11];
-	params.effect_mode = com.parameters[12];
-	params.effect_power = com.parameters[13];
+	params.use_transparent_color = Player::IsPatchManiac() ? (parameter(7) & 255) != 0 : parameter(7) > 0;
+	params.maniac_transparency_flags = static_cast<uint32_t>(parameter(7)) & 255;
+	params.top_trans = parameter(6);
+	params.red = parameter(8);
+	params.green = parameter(9);
+	params.blue = parameter(10);
+	params.saturation = parameter(11);
+	params.effect_mode = parameter(12);
+	params.effect_power = parameter(13);
 
 	size_t param_size = com.parameters.size();
 
@@ -2866,69 +3572,114 @@ bool Game_Interpreter::CommandShowPicture(lcf::rpg::EventCommand const& com) { /
 		// transparency. >= 1.12 Editor only let you set one transparency field but it affects
 		// both chunks here.
 		// Maniac Patch uses the upper bits for flags, mask it away
-		params.bottom_trans = ManiacBitmask(com.parameters[14], 0xFF);
+		params.bottom_trans = ManiacBitmask(parameter(14), 0xFF);
 	} else if (Player::IsRPG2k3() && !Player::IsRPG2k3E()) {
 		// Corner case when 2k maps are used in 2k3 (pre-1.10) and don't contain this chunk
 		params.bottom_trans = params.top_trans;
 	}
 
-	if (param_size > 16 && (Player::IsRPG2k3ECommands() || Player::IsPatchManiac())) {
-		if (param_size < 30) {
+	if (Player::IsPatchManiac() || (param_size > 16 && Player::IsRPG2k3ECommands())) {
+		if (!Player::IsPatchManiac() && param_size < 30) {
 			// Ensure correct size
 			return CmdSetup<&Game_Interpreter::CommandShowPicture, 30>(com);
 		}
 
 		// Handling of RPG2k3 1.12 chunks
 		if (Player::IsPatchManiac()) {
-			pic_id = ValueOrVariableBitfield(com.parameters[17], 0, pic_id);
-			params.name = ToString(CommandStringOrVariableBitfield(com, 17, 2, 30));
+			pic_id = ValueOrVariable(parameter(17) & 255, pic_id);
+			const int name_mode = (static_cast<uint32_t>(parameter(17)) >> 8) & 15;
+			params.name = name_mode == 0 ? ToString(com.string)
+				: ToString(ReadString(name_mode == 1 ? parameter(30) : ResolveVariableIndirectAddress(parameter(30))));
+			maniac_name_present = name_mode == 0 ? !com.string.empty()
+				: IsManiacStringPresent(name_mode == 1 ? parameter(30) : ResolveVariableIndirectAddress(parameter(30)));
 		} else {
-			pic_id = ValueOrVariable(com.parameters[17], pic_id);
+			pic_id = ValueOrVariable(parameter(17), pic_id);
 		}
-		if (com.parameters[19] != 0) {
-			int var = Main_Data::game_variables->Get(com.parameters[19]);
-			params.name = PicPointerPatch::ReplaceName(params.name, var, com.parameters[18]);
+		if (Player::IsPatchManiac() && parameter(19) > 0) {
+			// 06e050 is a GLOBAL-only filename helper, measured in UTF16 units.
+			const int value = Main_Data::game_variables->Get(parameter(19));
+			auto name = Utils::DecodeUTF16(params.name, true);
+			const int digits = parameter(18);
+			if (digits > 0 || !maniac_name_present) {
+				if (digits > 0 && static_cast<size_t>(digits) < name.size()) name.resize(name.size() - digits);
+				else name.clear();
+				auto number = std::to_string(value);
+				const int width = Utils::Clamp(static_cast<int64_t>(digits) - (value < 0), int64_t{1}, int64_t{9});
+				if (number.size() < static_cast<size_t>(width)) number.insert(value < 0 ? 1 : 0, width - number.size(), '0');
+				name += Utils::DecodeUTF16(number, true);
+			} else if (name.size() < 16) {
+				// The native <=0 branch copies the filename again. Its >=16-unit
+				// unterminated memory scan has no deterministic compatibility value.
+				name += name;
+			}
+			params.name = Utils::EncodeUTF(name, true);
+			maniac_name_present = true;
+		} else if (!Player::IsPatchManiac() && parameter(19) != 0) {
+			int var = 0;
+			if (Main_Data::game_variables->IsValid(parameter(19))) {
+				var = Main_Data::game_variables->Get(parameter(19));
+			}
+			params.name = PicPointerPatch::ReplaceName(params.name, var, parameter(18));
 		}
 
 		if (Player::IsPatchManiac()) {
 			// Color tint using variables
-			params.red = ValueOrVariableBitfield(com.parameters[17], 3, params.red);
-			params.green = ValueOrVariableBitfield(com.parameters[17], 3,  params.green);
-			params.blue = ValueOrVariableBitfield(com.parameters[17], 3, params.blue);
-			params.saturation = ValueOrVariableBitfield(com.parameters[17], 3,  params.saturation);
+			params.red = ValueOrVariableBitfield(parameter(17), 3, params.red);
+			params.green = ValueOrVariableBitfield(parameter(17), 3,  params.green);
+			params.blue = ValueOrVariableBitfield(parameter(17), 3, params.blue);
+			params.saturation = ValueOrVariableBitfield(parameter(17), 3,  params.saturation);
 		}
 
-		params.magnify_width = ValueOrVariableBitfield(com.parameters[20], 0, params.magnify_width);
-		if (Player::IsPatchManiac() && com.parameters.size() > 31 && com.parameters[20] >= 16) {
-			// The >= 16 check is needed because this bit is set when independent width/height scaling is used
-			// Since version 240423, Maniacs supports width/height scaling for special effects pictures.
-			params.magnify_height = ValueOrVariableBitfield((com.parameters[20] >> 1), 1, com.parameters[31]);
+		params.magnify_width = ValueOrVariableBitfield(parameter(20), 0, params.magnify_width);
+		if (Player::IsPatchManiac() && ((static_cast<uint32_t>(parameter(20)) >> 4) & 15)) {
+			const int mode = (static_cast<uint32_t>(parameter(20)) >> 4) & 15;
+			params.magnify_height = mode == 1 ? parameter(31) : mode == 2 ? ReadVariable(parameter(31)) : ReadVariableIndirect(parameter(31));
 		} else {
 			params.magnify_height = params.magnify_width;
 		}
 
-		params.top_trans = ValueOrVariable(com.parameters[21], params.top_trans);
-		if (com.parameters[22] > 0) {
+		params.top_trans = ValueOrVariable(parameter(21), params.top_trans);
+		if (Player::IsPatchManiac() && parameter(22) != 0) {
+			params.spritesheet_cols = ValueOrVariableBitfield(parameter(17), 4, parameter(22));
+			params.spritesheet_rows = ValueOrVariableBitfield(parameter(17), 5, parameter(23));
+			const int32_t last = static_cast<int32_t>(static_cast<uint32_t>(params.spritesheet_cols) * static_cast<uint32_t>(params.spritesheet_rows) - 1u);
+			if (parameter(24) == 2 || parameter(24) == 3) {
+				params.spritesheet_speed = parameter(25);
+				params.maniac_spritesheet_finish = parameter(26);
+				params.spritesheet_play_once = parameter(26) == 1;
+				const auto endpoint = [last](int32_t value) {
+					const int32_t frame = static_cast<int32_t>(static_cast<uint32_t>(value) - 1u);
+					return frame < 0 ? 0 : std::min(frame, last);
+				};
+				params.maniac_spritesheet_start = parameter(24) == 3 ? endpoint(ValueOrVariableBitfield(parameter(17), 6, parameter(32))) : 0;
+				params.maniac_spritesheet_end = parameter(24) == 3 ? endpoint(ValueOrVariableBitfield(parameter(17), 7, parameter(33))) : last;
+				params.spritesheet_frame = params.maniac_spritesheet_start;
+			} else {
+				const int32_t frame = parameter(24) == 1 ? ReadVariable(parameter(25)) : parameter(25);
+				params.spritesheet_frame = static_cast<int32_t>(static_cast<uint32_t>(frame) - 1u);
+			}
+		} else if (!Player::IsPatchManiac() && parameter(22) > 0) {
 			// If spritesheet is enabled
-			params.spritesheet_cols = com.parameters[22];
-			params.spritesheet_rows = com.parameters[23];
+			params.spritesheet_cols = parameter(22);
+			params.spritesheet_rows = parameter(23);
 
 			// Animate and index selection are exclusive
-			if (com.parameters[24] == 2) {
-				params.spritesheet_speed = com.parameters[25];
-				params.spritesheet_play_once = com.parameters[26];
+			if (parameter(24) == 2) {
+				params.spritesheet_speed = parameter(25);
+				params.spritesheet_play_once = parameter(26);
 			} else {
 				// Picture data / LSD data frame number is 0 based, while event parameter counts from 1.
-				params.spritesheet_frame = ValueOrVariable(com.parameters[24], com.parameters[25]) - 1;
+				params.spritesheet_frame = ValueOrVariable(parameter(24), parameter(25)) - 1;
 			}
 		}
 
-		params.map_layer = com.parameters[27];
-		params.battle_layer = com.parameters[28];
-		params.flags = com.parameters[29];
+		params.map_layer = parameter(27);
+		params.battle_layer = parameter(28);
+		params.flags = Player::IsPatchManiac() && param_size < 30 ? 0x61 : parameter(29);
 
 		if (Player::IsPatchManiac()) {
-			int flags = com.parameters[14] >> 8;
+			params.maniac_style = static_cast<uint32_t>(parameter(14));
+			int flags = parameter(14) >> 8;
 			int blend_mode = flags & 3;
 			if (blend_mode == 1) {
 				params.blend_mode = (int)Bitmap::BlendMode::Multiply;
@@ -2939,33 +3690,38 @@ bool Game_Interpreter::CommandShowPicture(lcf::rpg::EventCommand const& com) { /
 			}
 			params.flip_x = (flags & 16) == 16;
 			params.flip_y = (flags & 32) == 32;
-			params.origin = com.parameters[1] >> 8;
+			params.origin = parameter(1) >> 8;
 
 			if (params.effect_mode == lcf::rpg::SavePicture::Effect_maniac_fixed_angle) {
-				params.effect_power = ValueOrVariableBitfield(com.parameters[16], 0, params.effect_power);
-				int divisor = ValueOrVariableBitfield(com.parameters[16], 1, com.parameters[15]);
+				params.effect_power = ValueOrVariableBitfield(parameter(16), 0, params.effect_power);
+				int divisor = ValueOrVariableBitfield(parameter(16), 1, parameter(15));
 				if (divisor == 0) {
 					divisor = 1;
 				}
-				params.effect_power /= divisor;
+				params.fixed_angle = ManiacFixedPictureAngle(params.effect_power, divisor);
 			}
 		}
 	}
 
-	PicPointerPatch::AdjustShowParams(pic_id, params);
+	if (Player::IsPatchManiac() && !maniac_name_present) {
+		Main_Data::game_pictures->Erase(pic_id);
+		return true;
+	}
+	if (!Player::IsPatchManiac()) PicPointerPatch::AdjustShowParams(pic_id, params);
 
-	// Sanitize input
-	params.magnify_width = std::max(0, std::min(params.magnify_width, 2000));
-	params.magnify_height = std::max(0, std::min(params.magnify_height, 2000));
-	params.top_trans = std::max(0, std::min(params.top_trans, 100));
-	params.bottom_trans = std::max(0, std::min(params.bottom_trans, 100));
+	if (!Player::IsPatchManiac()) {
+		// Sanitize input
+		params.magnify_width = std::max(0, std::min(params.magnify_width, 2000));
+		params.magnify_height = std::max(0, std::min(params.magnify_height, 2000));
+		params.top_trans = std::max(0, std::min(params.top_trans, 100));
+		params.bottom_trans = std::max(0, std::min(params.bottom_trans, 100));
+	}
 
 	if (pic_id <= 0) {
 		Output::Error("ShowPicture: Requested invalid picture id ({})", pic_id);
 	}
 
-	// RPG_RT will crash if you ask for a picture id greater than the limit that
-	// version of the engine allows. We allow an arbitrary number of pictures in Player.
+	// Maniac's configured pool is checked by Game_Pictures; other engines may grow lazily.
 
 	if (Main_Data::game_pictures->Show(pic_id, params)) {
 		if (params.origin > 0) {
@@ -2981,101 +3737,86 @@ bool Game_Interpreter::CommandShowPicture(lcf::rpg::EventCommand const& com) { /
 }
 
 bool Game_Interpreter::CommandMovePicture(lcf::rpg::EventCommand const& com) { // code 11120
+	const auto parameter = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
 	// Older versions of RPG_RT block pictures when message active.
-	if (!Player::IsEnglish() && !Player::IsPatchUnlockPics() && Game_Message::IsMessageActive()) {
+	if (!Player::IsPatchManiac() && !Player::IsEnglish() && !Player::IsPatchUnlockPics() && Game_Message::IsMessageActive()) {
 		return false;
 	}
 
-	int pic_id = com.parameters[0];
+	int pic_id = parameter(0);
 
 	Game_Pictures::MoveParams params;
 	// Maniac Patch uses the upper bits for X/Y origin, mask it away
-	int pos_mode = ManiacBitmask(com.parameters[1], 0xFF);
-	params.position_x = ValueOrVariable(pos_mode, com.parameters[2]);
-	params.position_y = ValueOrVariable(pos_mode, com.parameters[3]);
-	params.magnify_width = com.parameters[5];
+	int pos_mode = ManiacBitmask(parameter(1), 0xFF);
+	params.position_x = ValueOrVariable(pos_mode, parameter(2));
+	params.position_y = ValueOrVariable(pos_mode, parameter(3));
+	params.magnify_width = parameter(5);
 	params.magnify_height = params.magnify_width;
-	params.top_trans = com.parameters[6];
-	params.red = com.parameters[8];
-	params.green = com.parameters[9];
-	params.blue = com.parameters[10];
-	params.saturation = com.parameters[11];
-	params.effect_mode = com.parameters[12];
-	params.effect_power = com.parameters[13];
-	params.duration = com.parameters[14];
+	params.top_trans = parameter(6);
+	params.red = parameter(8);
+	params.green = parameter(9);
+	params.blue = parameter(10);
+	params.saturation = parameter(11);
+	params.effect_mode = parameter(12);
+	params.effect_power = parameter(13);
+	params.duration = parameter(14);
 
-	struct {
-		bool wait = false;
-		// Starting from here are Maniac Extensions
-		// TODO: The extensions are not implemented
-		bool relative = false; // new position is relative to current
-		// when true these values preserve the values from a previous Show/MovePicture call
-		bool preserve_tone = false;
-		bool preserve_effect_mode = false;
-		bool preserve_blend_mode = false;
-		bool preserve_flip = false;
-		bool preserve_duration = false;
-		// Coordinates consider the scaled picture (when the origin is not centered)
-		bool position_scaled = false;
-	} options;
+	bool wait = false;
 
 	if (Player::IsPatchManiac()) {
-		int opts = com.parameters[15];
-		options.wait = (opts & (1 << 0)) > 0;
-		options.relative = (opts & (1 << 1)) > 0;
-		options.preserve_tone = (opts & (1 << 2)) > 0;
-		options.preserve_effect_mode = (opts & (1 << 3)) > 0;
-		options.preserve_blend_mode = (opts & (1 << 4)) > 0;
-		options.preserve_flip = (opts & (1 << 5)) > 0;
-		options.preserve_duration = (opts & (1 << 6)) > 0;
-		// Bit 7 is unused
-		options.position_scaled = (opts & (1 << 8)) > 0;
+		int opts = parameter(15);
+		params.maniac_options = opts;
+		const uint32_t keep = 0xffu | ((opts & 16) ? 0xf00u : 0) | ((opts & 32) ? 0xf000u : 0);
+		params.maniac_style_mask = ~keep;
+		params.maniac_style = parameter(16);
+		wait = (opts & 1) != 0;
 	} else {
-		options.wait = com.parameters[15] != 0;
+		wait = parameter(15) != 0;
 	}
 
 	size_t param_size = com.parameters.size();
 
 	if (Player::IsRPG2k() || Player::IsRPG2k3E() || Player::IsPatchManiac()) {
-		if (param_size > 17 && (Player::IsRPG2k3ECommands() || Player::IsPatchManiac())) {
-			if (param_size < 22) {
+		if (Player::IsPatchManiac() || (param_size > 17 && Player::IsRPG2k3ECommands())) {
+			if (!Player::IsPatchManiac() && param_size < 22) {
 				// Ensure correct size
 				return CmdSetup<&Game_Interpreter::CommandMovePicture, 22>(com);
 			}
 
 			// Handling of RPG2k3 1.12 chunks
 			// Maniac Patch uses the upper bits for "wait is variable", mask it away
-			pic_id = ValueOrVariable(ManiacBitmask(com.parameters[17], 0xFF), pic_id);
+			pic_id = ValueOrVariable(ManiacBitmask(parameter(17), 0xFF), pic_id);
 			// Currently unused by RPG Maker
-			//int chars_to_replace = com.parameters[18];
-			//int replace_with = com.parameters[19];
+			//int chars_to_replace = parameter(18);
+			//int replace_with = parameter(19);
 
-			if (com.parameters[17] >= 4096 && Player::IsPatchManiac()) {
+			if (Player::IsPatchManiac()) {
 				// Color tint using variables
-				params.red = ValueOrVariableBitfield(com.parameters[17], 3, params.red);
-				params.green = ValueOrVariableBitfield(com.parameters[17], 3,  params.green);
-				params.blue = ValueOrVariableBitfield(com.parameters[17], 3, params.blue);
-				params.saturation = ValueOrVariableBitfield(com.parameters[17], 3,  params.saturation);
+				params.red = ValueOrVariableBitfield(parameter(17), 3, params.red);
+				params.green = ValueOrVariableBitfield(parameter(17), 3,  params.green);
+				params.blue = ValueOrVariableBitfield(parameter(17), 3, params.blue);
+				params.saturation = ValueOrVariableBitfield(parameter(17), 3,  params.saturation);
 			}
 
-			params.magnify_width = ValueOrVariableBitfield(com.parameters[20], 0, params.magnify_width);
+			params.magnify_width = ValueOrVariableBitfield(parameter(20), 0, params.magnify_width);
 
-			if (Player::IsPatchManiac() && com.parameters.size() > 20 && com.parameters[20] >= 16) {
-				// The >= 16 check is needed because this bit is set when independent width/height scaling is used
-				// Since version 240423, Maniacs supports width/height scaling for special effects pictures.
-				params.magnify_height = ValueOrVariableBitfield((com.parameters[20] >> 1), 1, com.parameters[18]);
+			if (Player::IsPatchManiac() && ((static_cast<uint32_t>(parameter(20)) >> 4) & 15)) {
+				const int mode = (static_cast<uint32_t>(parameter(20)) >> 4) & 15;
+				params.magnify_height = mode == 1 ? parameter(18) : mode == 2 ? ReadVariable(parameter(18)) : ReadVariableIndirect(parameter(18));
 			} else {
 				params.magnify_height = params.magnify_width;
 			}
 
-			params.top_trans = ValueOrVariable(com.parameters[21], params.top_trans);
+			params.top_trans = ValueOrVariable(parameter(21), params.top_trans);
 		}
 
 		// RPG2k and RPG2k3 1.10 do not support this option
 		params.bottom_trans = params.top_trans;
 
-		if (Player::IsPatchManiac() && param_size > 16) {
-			int flags = com.parameters[16] >> 8;
+		if (Player::IsPatchManiac()) {
+			int flags = parameter(16) >> 8;
 			int blend_mode = flags & 3;
 			if (blend_mode == 1) {
 				params.blend_mode = (int)Bitmap::BlendMode::Multiply;
@@ -3086,34 +3827,36 @@ bool Game_Interpreter::CommandMovePicture(lcf::rpg::EventCommand const& com) { /
 			}
 
 			if (param_size > 17) {
-				params.duration = ValueOrVariableBitfield(com.parameters[17], 2, params.duration);
+				params.duration = ValueOrVariableBitfield(parameter(17), 2, params.duration);
 			}
 			params.flip_x = (flags & 16) == 16;
 			params.flip_y = (flags & 32) == 32;
-			params.origin = com.parameters[1] >> 8;
+			params.origin = parameter(1) >> 8;
 
 			if (params.effect_mode == lcf::rpg::SavePicture::Effect_maniac_fixed_angle) {
-				params.effect_power = ValueOrVariableBitfield(com.parameters[4], 0, params.effect_power);
-				int divisor = ValueOrVariableBitfield(com.parameters[4], 1, com.parameters[7]);
+				params.effect_power = ValueOrVariableBitfield(parameter(4), 0, params.effect_power);
+				int divisor = ValueOrVariableBitfield(parameter(4), 1, parameter(7));
 				if (divisor == 0) {
 					divisor = 1;
 				}
-				params.effect_power /= divisor;
+				params.fixed_angle = ManiacFixedPictureAngle(params.effect_power, divisor);
 			}
 		}
 	} else {
 		// Corner case when 2k maps are used in 2k3 (pre-1.10) and don't contain this chunk
-		params.bottom_trans = param_size > 16 ? com.parameters[16] : params.top_trans;
+		params.bottom_trans = param_size > 16 ? parameter(16) : params.top_trans;
 	}
 
-	PicPointerPatch::AdjustMoveParams(pic_id, params);
+	if (!Player::IsPatchManiac()) PicPointerPatch::AdjustMoveParams(pic_id, params);
 
-	// Sanitize input
-	params.magnify_width = std::max(0, std::min(params.magnify_width, 2000));
-	params.magnify_height = std::max(0, std::min(params.magnify_height, 2000));
-	params.top_trans = std::max(0, std::min(params.top_trans, 100));
-	params.bottom_trans = std::max(0, std::min(params.bottom_trans, 100));
-	params.duration = std::max(Player::IsPatchManiac() ? -10000 : 0, std::min(params.duration, 10000));
+	if (!Player::IsPatchManiac()) {
+		// Sanitize input
+		params.magnify_width = std::max(0, std::min(params.magnify_width, 2000));
+		params.magnify_height = std::max(0, std::min(params.magnify_height, 2000));
+		params.top_trans = std::max(0, std::min(params.top_trans, 100));
+		params.bottom_trans = std::max(0, std::min(params.bottom_trans, 100));
+		params.duration = std::max(Player::IsPatchManiac() ? -10000 : 0, std::min(params.duration, 10000));
+	}
 
 	if (pic_id <= 0) {
 		Output::Error("MovePicture: Requested invalid picture id ({})", pic_id);
@@ -3129,8 +3872,15 @@ bool Game_Interpreter::CommandMovePicture(lcf::rpg::EventCommand const& com) { /
 		}
 	}
 
-	if (options.wait)
-		SetupWait(params.duration);
+	if (wait) {
+		if (Player::IsPatchManiac()) {
+			// The native command waits for the same normalized/retained frame
+			// count used by the picture, including negative-duration frame units.
+			SetupWaitFrames(Main_Data::game_pictures->GetPicture(pic_id).data.time_left);
+		} else {
+			SetupWait(params.duration);
+		}
+	}
 
 	return true;
 }
@@ -3456,6 +4206,7 @@ bool Game_Interpreter::CommandKeyInputProc(lcf::rpg::EventCommand const& com) { 
 	Main_Data::game_variables->Set(_keyinput.variable, key);
 	Game_Map::SetNeedRefreshForVarChange(_keyinput.variable);
 	RuntimePatches::OnVariableChanged(_keyinput.variable);
+	if (Player::IsPatchManiac()) Game_Map::RefreshAfterManiacChange();
 
 	return true;
 }
@@ -3563,6 +4314,10 @@ bool Game_Interpreter::CommandChangeEscapeAccess(lcf::rpg::EventCommand const& c
 }
 
 bool Game_Interpreter::CommandChangeSaveAccess(lcf::rpg::EventCommand const& com) { // code 11930
+	if (Player::IsPatchManiac() && com.parameters[0] == -1 && com.parameters.size() >= 2) {
+		Main_Data::game_system->SetManiacDisabledFeatures(com.parameters[1]);
+		return true;
+	}
 	Main_Data::game_system->SetAllowSave(com.parameters[0] != 0);
 	return true;
 }
@@ -3574,6 +4329,7 @@ bool Game_Interpreter::CommandChangeMainMenuAccess(lcf::rpg::EventCommand const&
 
 bool Game_Interpreter::CommandConditionalBranch(lcf::rpg::EventCommand const& com) { // Code 12010
 	const auto& frame = GetFrame();
+	const bool maniac = Player::IsPatchManiac();
 
 	bool result = false;
 	int value1, value2;
@@ -3584,12 +4340,12 @@ bool Game_Interpreter::CommandConditionalBranch(lcf::rpg::EventCommand const& co
 	switch (com.parameters[0]) {
 	case 0:
 		// Switch
-		result = Main_Data::game_switches->Get(com.parameters[1]) == (com.parameters[2] == 0);
+		result = (maniac ? ReadSwitch(com.parameters[1]) != 0 : Main_Data::game_switches->Get(com.parameters[1])) == (com.parameters[2] == 0);
 		break;
 	case 1:
 		// Variable
-		value1 = Main_Data::game_variables->Get(com.parameters[1]);
-		value2 = ValueOrVariable(com.parameters[2], com.parameters[3]);
+		value1 = maniac ? ReadVariable(com.parameters[1]) : Main_Data::game_variables->Get(com.parameters[1]);
+		value2 = maniac ? (com.parameters[2] == 0 ? com.parameters[3] : com.parameters[2] == 1 ? ReadVariable(com.parameters[3]) : ReadVariableIndirect(com.parameters[3])) : ValueOrVariable(com.parameters[2], com.parameters[3]);
 		result = CheckOperator(value1, value2, com.parameters[4]);
 		break;
 	case 2:
@@ -3644,6 +4400,7 @@ bool Game_Interpreter::CommandConditionalBranch(lcf::rpg::EventCommand const& co
 		actor = Main_Data::game_actors->GetActor(actor_id);
 
 		if (!actor) {
+			if (maniac) Output::Error("ConditionalBranch: Actor {} was not found.", actor_id);
 			Output::Warning("ConditionalBranch: Invalid actor ID {}", actor_id);
 			// Use Else Branch
 			SetSubcommandIndex(com.indent, 1);
@@ -3694,6 +4451,27 @@ bool Game_Interpreter::CommandConditionalBranch(lcf::rpg::EventCommand const& co
 	case 6: {
 		// Orientation of char
 		int chara_id = com.parameters[1];
+		if (maniac) {
+			const int mode = com.parameters[3] & 15;
+			chara_id = mode == 0 ? chara_id : mode == 1 ? ReadVariable(chara_id) : ReadVariableIndirect(chara_id);
+			if (com.parameters[4] == 1) {
+				if (chara_id == Game_Character::CharPlayer) result = true;
+				else if (chara_id >= Game_Character::CharBoat && chara_id <= Game_Character::CharAirship) {
+					const auto* vehicle = Game_Map::GetVehicle(static_cast<Game_Vehicle::Type>(chara_id - Game_Character::CharBoat + 1));
+					result = vehicle && vehicle->GetMapId() == Game_Map::GetMapId();
+				} else {
+					if (chara_id == Game_Character::CharThisEvent) {
+						chara_id = 0;
+						for (auto i = _state.stack.rbegin(); i != _state.stack.rend(); ++i) {
+							if (i->event_id > 0) { chara_id = i->event_id; break; }
+						}
+					}
+					result = Game_Map::GetEvent(chara_id) != nullptr;
+				}
+				break;
+			}
+			if (com.parameters[4] != 0) break;
+		} else
 
 		if (Player::IsPatchManiac()) {
 			chara_id = ValueOrVariable(com.parameters[3], chara_id);
@@ -3747,7 +4525,7 @@ bool Game_Interpreter::CommandConditionalBranch(lcf::rpg::EventCommand const& co
 		break;
 	case 11:
 		// RPG Maker 2003 v1.11 features
-		if (Player::IsRPG2k3ECommands()) {
+		if (maniac || Player::IsRPG2k3ECommands()) {
 			switch (com.parameters[1]) {
 				case 0:
 					// Any savestate available
@@ -3773,10 +4551,13 @@ bool Game_Interpreter::CommandConditionalBranch(lcf::rpg::EventCommand const& co
 		if (Player::IsPatchManiac()) {
 			switch (com.parameters[1]) {
 				case 0:
-					result = Main_Data::game_system->IsLoadedThisFrame();
+					result = maniac ? Main_Data::game_system->IsManiacLoadPending() : Main_Data::game_system->IsLoadedThisFrame();
 					break;
 				case 1:
-					// Joypad is active (We always read from Controller so simply report 'true')
+					if (maniac) {
+						result = DisplayUi && DisplayUi->IsJoystickAvailable();
+						break;
+					}
 #if defined(USE_JOYSTICK) && defined(SUPPORT_JOYSTICK)
 					result = true;
 #else
@@ -3784,16 +4565,10 @@ bool Game_Interpreter::CommandConditionalBranch(lcf::rpg::EventCommand const& co
 #endif
 					break;
 				case 2:
-					// FIXME: Window has focus. Needs function exposed in DisplayUi
-					// Assuming 'true' as Player usually suspends when loosing focus
-					result = true;
+					result = !maniac || (DisplayUi && DisplayUi->HasInputFocus());
 					break;
 				case 3:
-					// File Output available
-					// We return here whether the save directory is usable
-					// Maniacs has a rate limit for too many write operations and this condition
-					// is used to check if the rate limit is reached
-					result = static_cast<bool>(FileFinder::Save());
+					result = maniac && Output::IsManiacFileOutputAvailable();
 					break;
 				default:
 					Output::Warning("ConditionalBranch Maniac: Unknown Op {}", com.parameters[1]);
@@ -3803,33 +4578,51 @@ bool Game_Interpreter::CommandConditionalBranch(lcf::rpg::EventCommand const& co
 		break;
 	case 13:
 		// Maniac: Switch through Variable
-		if (Player::IsPatchManiac()) {
-			result = Main_Data::game_switches->Get(Main_Data::game_variables->Get(com.parameters[1])) == (com.parameters[2] == 0);
+		if (maniac) {
+			result = (ReadSwitch(ResolveVariableIndirectAddress(com.parameters[1])) != 0) == (com.parameters[2] == 0);
 		}
 		break;
 	case 14:
 		// Maniac: Variable indirect
-		if (Player::IsPatchManiac()) {
-			value1 = Main_Data::game_variables->GetIndirect(com.parameters[1]);
-			value2 = ValueOrVariable(com.parameters[2], com.parameters[3]);
+		if (maniac) {
+			value1 = ReadVariableIndirect(com.parameters[1]);
+			value2 = com.parameters[2] == 0 ? com.parameters[3] : com.parameters[2] == 1
+				? ReadVariable(com.parameters[3]) : ReadVariableIndirect(com.parameters[3]);
 			result = CheckOperator(value1, value2, com.parameters[4]);
 		}
 		break;
 	case 15:
 		// Maniac: String comparison
-		if (Player::IsPatchManiac()) {
-			int modes[] = {
-				(com.parameters[1]     ) & 15, //str_l mode: 0 = direct, 1 = indirect
-				(com.parameters[1] >> 4) & 15, //str_r mode: 0 = literal, 1 = direct, 2 = indirect
+		if (maniac) {
+			const uint32_t modes = static_cast<uint32_t>(com.parameters[1]);
+			const int left_id = (modes & 15) == 0 ? com.parameters[2] : ResolveVariableIndirectAddress(com.parameters[2]);
+			const int right_mode = (modes >> 4) & 15;
+			const int right_id = right_mode == 0 ? 0 : right_mode == 1 ? com.parameters[3] : ResolveVariableIndirectAddress(com.parameters[3]);
+			auto left = Utils::DecodeUTF16(ReadString(left_id), true);
+			auto right = Utils::DecodeUTF16(right_mode == 0 ? std::string_view(com.string) : ReadString(right_id), true);
+			bool left_present = IsManiacStringPresent(left_id);
+			bool right_present = right_mode == 0 ? !com.string.empty() : IsManiacStringPresent(right_id);
+			const uint32_t options = static_cast<uint32_t>(com.parameters[4]);
+			const bool fold = ((options >> 8) & 255) != 0;
+			if (fold) {
+				left_present = !left.empty(); right_present = !right.empty();
+				for (auto* text : {&left, &right}) for (auto& unit : *text) if (unit >= u'A' && unit <= u'Z') unit += u'a' - u'A';
+			}
+			const bool equal = left_present == right_present && left == right;
+			const auto contains = [&]() {
+				if (!right_present) return true;
+				if (!left_present || left.empty()) return false;
+				return std::u16string_view(left.data(), std::find(left.begin(), left.end(), u'\0') - left.begin()).find(
+					std::u16string_view(right.data(), std::find(right.begin(), right.end(), u'\0') - right.begin())) != std::u16string_view::npos;
 			};
-
-			int op = com.parameters[4] & 3;
-			int ignoreCase = com.parameters[4] >> 8 & 1;
-
-			std::string str_param = ToString(com.string);
-			std::string_view str_l = Main_Data::game_strings->GetWithMode(str_param, modes[0]+1, com.parameters[2], *Main_Data::game_variables);
-			std::string_view str_r = Main_Data::game_strings->GetWithMode(str_param, modes[1], com.parameters[3], *Main_Data::game_variables);
-			result = ManiacPatch::CheckString(str_l, str_r, op, ignoreCase);
+			switch (options & 255) {
+				case 0: result = equal; break;
+				case 1: result = !equal; break;
+				case 2: result = contains(); break;
+				case 3: result = !contains(); break;
+				default: result = fold && equal; break;
+			}
+			break;
 		}
 		break;
 	case 16:
@@ -3840,10 +4633,28 @@ bool Game_Interpreter::CommandConditionalBranch(lcf::rpg::EventCommand const& co
 		Output::Warning("ConditionalBranch: Branch {} unsupported", com.parameters[0]);
 	}
 
+	return CompleteConditionalBranch(com, result, maniac);
+}
+
+bool Game_Interpreter::CompleteConditionalBranch(lcf::rpg::EventCommand const& com, bool result, bool maniac) {
+
 	int sub_idx = subcommand_sentinel;
 	if (!result) {
 		sub_idx = eOptionBranchElse;
-		SkipToNextConditional({Cmd::ElseBranch, Cmd::EndBranch}, com.indent);
+		if (maniac) {
+			auto& mutable_frame = GetFrame();
+			for (int i = mutable_frame.current_command + 1; i < static_cast<int>(mutable_frame.commands.size()); ++i) {
+				const auto& marker = mutable_frame.commands[i];
+				if (marker.indent != com.indent) continue;
+				mutable_frame.current_command = i;
+				if (marker.code == static_cast<int>(Cmd::ElseBranch) || marker.code == static_cast<int>(Cmd::EndBranch)) {
+					// liblcf omits the serialized END sentinel. Reaching the end
+					// of this vector is normal completion, handled by Update().
+					++mutable_frame.current_command;
+				}
+				break;
+			}
+		} else SkipToNextConditional({Cmd::ElseBranch, Cmd::EndBranch}, com.indent);
 	}
 
 	SetSubcommandIndex(com.indent, sub_idx);
@@ -3852,6 +4663,13 @@ bool Game_Interpreter::CommandConditionalBranch(lcf::rpg::EventCommand const& co
 
 
 bool Game_Interpreter::CommandElseBranch(lcf::rpg::EventCommand const& com) { //code 22010
+	if (Player::IsPatchManiac()) {
+		auto& frame = GetFrame();
+		for (int i = frame.current_command + 1; i < static_cast<int>(frame.commands.size()); ++i) {
+			if (frame.commands[i].indent == com.indent) { frame.current_command = i; break; }
+		}
+		return true;
+	}
 	return CommandOptionGeneric(com, eOptionBranchElse, {Cmd::EndBranch});
 }
 
@@ -3864,15 +4682,19 @@ bool Game_Interpreter::CommandJumpToLabel(lcf::rpg::EventCommand const& com) { /
 	const auto& list = frame.commands;
 	auto& index = frame.current_command;
 
-	int label_id = com.parameters[0];
+	const bool maniac = Player::IsPatchManiac();
+	int label_id = com.parameters.empty() ? 0 : com.parameters[0];
 
 	for (int idx = 0; (size_t)idx < list.size(); idx++) {
-		const auto& next_cmd = ResolveEventCommand(list[idx]);
+		const auto& next_cmd = list[idx];
 
 		if (static_cast<Cmd>(next_cmd.code) != Cmd::Label)
 			continue;
-		if (next_cmd.parameters.empty() || next_cmd.parameters[0] != label_id)
+		if ((next_cmd.parameters.empty() ? 0 : next_cmd.parameters[0]) != label_id || (!maniac && next_cmd.parameters.empty()))
 			continue;
+		// Re-fetching the label uses the immediate skip and consumes no budget.
+		// Keep the cursor different from this jump even for Label; Jump pairs,
+		// so Update's automatic increment cannot skip a jump back to itself.
 		index = idx;
 		break;
 	}
@@ -3880,7 +4702,143 @@ bool Game_Interpreter::CommandJumpToLabel(lcf::rpg::EventCommand const& com) { /
 	return true;
 }
 
+bool Game_Interpreter::CommandManiacLoop(lcf::rpg::EventCommand const& com, bool end) {
+	auto& frame = GetFrame();
+	const auto arg = [&](int64_t i) -> int32_t {
+		return i >= 0 && static_cast<uint64_t>(i) < com.parameters.size() ? com.parameters[i] : 0;
+	};
+	const int type = arg(0);
+	const auto rewind = [&]() {
+		for (int i = frame.current_command - 1; i >= 0; --i) {
+			if (frame.commands[i].indent == com.indent && frame.commands[i].code == static_cast<int>(Cmd::Loop)) {
+				frame.current_command = i + 1;
+				break;
+			}
+		}
+	};
+	if (type == 0) {
+		if (end) rewind();
+		return true;
+	}
+	const auto offset = static_cast<size_t>(com.indent) * 2;
+	if (frame.maniac_loop_info.size() < offset + 2) frame.maniac_loop_info.resize(offset + 2);
+	frame.maniac_loop_info_size = static_cast<int32_t>(frame.maniac_loop_info.size() / 2);
+	auto& current = frame.maniac_loop_info[offset];
+	auto& bound = frame.maniac_loop_info[offset + 1];
+	const uint32_t modes = static_cast<uint32_t>(arg(1));
+	const auto scalar = [&](int32_t raw, int mode) -> int32_t {
+		if (mode == 0) return raw;
+		if (mode == 1) return ReadVariable(raw);
+		if (mode == 2) return ReadVariableIndirect(raw);
+		return ReadSwitch(mode == 3 ? raw : ResolveVariableIndirectAddress(raw));
+	};
+	const auto compare = [&]() {
+		const int op = (modes >> 8) & 255;
+		return op > 5 || CheckOperator(scalar(arg(2), modes & 15), scalar(arg(3), (modes >> 4) & 15), op);
+	};
+	const auto list_value = [&](int32_t i) {
+		const uint32_t packed = static_cast<uint32_t>(arg(static_cast<int64_t>(arg(2)) + i / 4));
+		const int mode = (packed >> ((static_cast<uint32_t>(i % 4) * 4) & 31)) & 15;
+		const int32_t raw = arg(static_cast<int64_t>(i) + 5);
+		return mode == 0 ? raw : mode == 1 ? ReadVariable(raw) : ReadVariableIndirect(raw);
+	};
+	const auto output = [&](int32_t value, bool pair) {
+		const int32_t destination = arg(4);
+		if (destination == 0) return;
+		const size_t slot = destination < 0 ? -static_cast<int64_t>(destination) : destination;
+		if (destination < 0) {
+			auto* state = Main_Data::game_maniac_self_variables.get();
+			auto* bank = state ? state->Ensure(frame.easyrpg_self_scope, frame.easyrpg_self_map_id, frame.easyrpg_self_event_id) : nullptr;
+			if (!bank) Output::Error("Failed to create self-variables.");
+			bank->numbers.resize(std::max(bank->numbers.size(), slot + (pair ? 3 : 1)));
+			bank->numbers[slot] = value;
+			if (pair) bank->numbers[slot + 1] = current;
+		} else {
+			Main_Data::game_variables->EnsureSize(slot + (pair ? 2 : 0));
+			*Main_Data::game_variables->GetManiacWritable(destination) = value;
+			if (pair) *Main_Data::game_variables->GetManiacWritable(destination + 1) = current;
+		}
+		Game_Map::RefreshAfterManiacChange();
+	};
+	const auto advance = [&](int change) {
+		current = static_cast<int32_t>(static_cast<uint32_t>(current) + static_cast<uint32_t>(change));
+	};
+	bool enter = true;
+	int32_t value = 0;
+	if (!end) {
+		switch (type) {
+			case 1:
+				value = static_cast<int32_t>(static_cast<uint32_t>(scalar(arg(2), modes & 15)) - 1);
+				enter = value >= 0;
+				if (enter) { current = 0; bound = value; }
+				value = 0;
+				break;
+			case 2: case 3: {
+				value = scalar(arg(2), modes & 15);
+				const int32_t limit = scalar(arg(3), (modes >> 4) & 15);
+				enter = type == 2 ? value <= limit : value >= limit;
+				if (enter) { current = value; bound = limit; }
+				break;
+			}
+			case 4: case 5:
+				enter = type == 5 || compare();
+				if (enter) current = 0;
+				break;
+			case 6:
+				enter = arg(3) > 0;
+				if (enter) { current = 0; bound = arg(3) - 1; value = list_value(0); }
+				break;
+			case 8:
+				current = 0;
+				bound = Game_Map::GetMapId();
+				enter = !Game_Map::GetEvents().empty();
+				if (enter) value = Game_Map::GetEvents().front().GetId();
+				break;
+			default:
+				value = scalar(arg(3), ((modes >> 4) & 15) == 0 ? 0 : ((modes >> 4) & 15) == 1 ? 1 : 2);
+				enter = value > 0;
+				if (enter) { current = 0; bound = value - 1; value = ReadVariableIndirect(arg(2)); }
+				break;
+		}
+		if (!enter) {
+			// Native skips the first equal-indent record, independently of opcode.
+			const int next = frame.current_command + 1;
+			frame.current_command += 2;
+			for (int i = next; i < static_cast<int>(frame.commands.size()); ++i) {
+				if (frame.commands[i].indent == com.indent) { frame.current_command = i + 1; break; }
+			}
+			return true;
+		}
+		output(value, type >= 6);
+		return true;
+	}
+	if (type == 4 || type == 5) {
+		if (!compare()) return true;
+		advance(1);
+	} else if (type == 8) {
+		if (bound != Game_Map::GetMapId()) return true;
+		advance(1);
+		if (static_cast<uint32_t>(current) >= Game_Map::GetEvents().size()) return true;
+	} else {
+		advance(type == 3 ? -1 : 1);
+		if (type == 3 ? current < bound : current > bound) return true;
+	}
+	if (type < 6) value = current;
+	else if (arg(4) != 0) {
+		if (type == 6) value = list_value(current);
+		else if (type == 8) value = Game_Map::GetEvents()[current].GetId();
+		else value = ReadVariableIndirect(static_cast<int32_t>(static_cast<uint32_t>(arg(2)) + static_cast<uint32_t>(current)));
+	}
+	// Type8's native end has a positive-only output gate; begin accepts SELF.
+	if (type != 8 || arg(4) > 0) output(value, type >= 6);
+	rewind();
+	return true;
+}
+
 bool Game_Interpreter::CommandLoop(lcf::rpg::EventCommand const& com) { // code 12210
+	if (Player::IsPatchManiac()) {
+		return CommandManiacLoop(com, false);
+	}
 	if (!Player::IsPatchManiac() || com.parameters.size() < 5 || com.parameters[0] == 0) {
 		// Infinite loop
 		return true;
@@ -3942,34 +4900,69 @@ bool Game_Interpreter::CommandLoop(lcf::rpg::EventCommand const& com) { // code 
 	return true;
 }
 
-bool Game_Interpreter::CommandBreakLoop(lcf::rpg::EventCommand const& /* com */) { // code 12220
+bool Game_Interpreter::CommandBreakLoop(lcf::rpg::EventCommand const& com) { // code 12220
 	auto& frame = GetFrame();
 	const auto& list = frame.commands;
 	auto& index = frame.current_command;
 
 	// BreakLoop will jump to the end of the event if there is no loop.
 
-	bool has_bug = !Player::IsPatchManiac();
-	if (!has_bug) {
-		SkipToNextConditional({ Cmd::EndLoop }, ResolveEventCommand(list[index]).indent - 1);
-		++index;
+	if (Player::IsPatchManiac()) {
+		// Maniac adds continue (type 1) and a zero-based enclosing-loop level.
+		// Find the open loop scopes first: a conditional or an already closed
+		// sibling loop must not count as an enclosing loop.
+		int level = std::max(0, com.parameters[1]);
+		int indent = com.indent;
+		int loop_indent = -1;
+		for (int idx = index - 1; idx >= 0; --idx) {
+			if (list[idx].indent >= indent) {
+				continue;
+			}
+			indent = list[idx].indent;
+			if (static_cast<Cmd>(list[idx].code) == Cmd::Loop && level-- == 0) {
+				loop_indent = indent;
+				break;
+			}
+		}
+
+		if (loop_indent < 0) {
+			index = static_cast<int>(list.size());
+			return true;
+		}
+
+		const bool is_continue = com.parameters[0] == 1;
+		SkipToNextConditional({ Cmd::EndLoop }, loop_indent);
+		// Continue executes EndLoop so counted loops advance and while loops
+		// recheck their condition. Break skips it entirely.
+		if (!is_continue && index < static_cast<int>(list.size())) {
+			++index;
+		}
+
+		const auto keep = static_cast<size_t>((loop_indent + (is_continue ? 1 : 0)) * 2);
+		if (frame.maniac_loop_info.size() > keep) {
+			frame.maniac_loop_info.resize(keep);
+			frame.maniac_loop_info_size = static_cast<int32_t>(keep / 2);
+		}
 		return true;
 	}
 
 	// This emulates an RPG_RT bug where break loop ignores scopes and
 	// unconditionally jumps to the next EndLoop command.
-	auto pcode = static_cast<Cmd>(ResolveEventCommand(list[index]).code);
+	auto pcode = static_cast<Cmd>(list[index].code);
 	for (++index; index < (int)list.size(); ++index) {
 		if (pcode == Cmd::EndLoop) {
 			break;
 		}
-		pcode = static_cast<Cmd>(ResolveEventCommand(list[index]).code);
+		pcode = static_cast<Cmd>(list[index].code);
 	}
 
 	return true;
 }
 
 bool Game_Interpreter::CommandEndLoop(lcf::rpg::EventCommand const& com) { // code 22210
+	if (Player::IsPatchManiac()) {
+		return CommandManiacLoop(com, true);
+	}
 	auto& frame = GetFrame();
 	const auto& list = frame.commands;
 	auto& index = frame.current_command;
@@ -4029,7 +5022,7 @@ bool Game_Interpreter::CommandEndLoop(lcf::rpg::EventCommand const& com) { // co
 
 	// Restart the loop
 	for (int idx = index; idx >= 0; idx--) {
-		const auto& next_cmd = ResolveEventCommand(list[idx]);
+		const auto& next_cmd = list[idx];
 
 		if (next_cmd.indent > indent)
 			continue;
@@ -4087,43 +5080,718 @@ bool Game_Interpreter::CommandEraseEvent(lcf::rpg::EventCommand const& com) { //
 	return true;
 }
 
+bool Game_Interpreter::CommandManiacSelfvar(lcf::rpg::EventCommand const& com) try { // code 3036
+	if (!Player::IsPatchManiac() || !Main_Data::game_maniac_self_variables) {
+		return true;
+	}
+	// The native dispatcher refreshes map pages after every 3036 helper path,
+	// including unknown operations and branches that did not write a value.
+	auto refresh_guard = lcf::makeScopeGuard([]() {
+		Game_Map::RefreshAfterManiacChange();
+	});
+	const auto param = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	const uint32_t mode = static_cast<uint32_t>(param(0));
+	const auto nibble = [&](unsigned index) -> int {
+		return static_cast<int>((mode >> (index * 4)) & 15);
+	};
+	const uint32_t options = static_cast<uint32_t>(param(7));
+	const int kind = (options >> 4) & 15;
+	const int array_mode = (options >> 8) & 15;
+	const int operation = param(9);
+	if (operation < 0 || operation > 2) {
+		return true;
+	}
+	if (operation == 1 && nibble(3) != 1 && nibble(3) != 2) {
+		// Clear checks its target ID selector before resolving an environment.
+		return true;
+	}
+	// Runtime consumes the shared command text as UTF-16 units. The byte
+	// budget is an approximation and must not be measured in UTF-8 bytes.
+	const auto text_units = Utils::DecodeUTF16(com.string, Player::IsPatchManiac());
+	size_t text_cursor = 0;
+	const auto take_text = [&](int32_t budget) -> std::u16string {
+		const size_t begin = text_cursor;
+		while (budget > 0 && text_cursor < text_units.size()) {
+			const uint16_t unit = text_units[text_cursor];
+			const int cost = unit <= 0x00ff || (unit >= 0xff61 && unit <= 0xff9f) ? 1 : 2;
+			if (cost > budget) break;
+			budget -= cost;
+			++text_cursor;
+		}
+		return text_units.substr(begin, text_cursor - begin);
+	};
+
+	// The sign of a negative first reference is retained only when its result
+	// is used as an address for another read (or as a Set destination ID).
+	const auto propagate_negative_reference = [&](int32_t id) -> int32_t {
+		const int32_t value = ReadVariable(id);
+		if (id >= 0) {
+			return value;
+		}
+		const int64_t magnitude = std::abs(static_cast<int64_t>(value));
+		return static_cast<int32_t>(-magnitude);
+	};
+	const auto select = [&](int32_t raw, int selector) -> int32_t {
+		if (selector == 1) return ReadVariable(raw);
+		if (selector == 2) return ReadVariable(propagate_negative_reference(raw));
+		return raw;
+	};
+	const auto select_map_for_clear_or_init = [&](int32_t raw, int selector) -> int32_t {
+		if (operation != 0 && selector == 5) return propagate_negative_reference(raw);
+		return select(raw, selector);
+	};
+	const int count_mode = options & 15;
+	const auto read_count = [&]() -> int32_t {
+		return count_mode == 0 ? param(8) : count_mode == 1 ? ReadVariable(param(8)) : ReadVariable(propagate_negative_reference(param(8)));
+	};
+
+	struct Key { int scope, map_id, event_id; };
+	const auto resolve = [&](int env, int id_mode, int map_mode, int32_t raw_id, int32_t raw_map) -> std::optional<Key> {
+		if (env == 3 || env == 4) {
+			const size_t depth = env == 3 ? 1 : 2;
+			if (_state.stack.size() >= depth) {
+				const auto& frame = _state.stack[_state.stack.size() - depth];
+				if (frame.easyrpg_self_scope == 1 || frame.easyrpg_self_scope == 2) {
+					return Key{frame.easyrpg_self_scope, frame.easyrpg_self_map_id, frame.easyrpg_self_event_id};
+				}
+			}
+			if (operation == 0) Output::Error("Failed to create self-variables.");
+			return std::nullopt;
+		}
+		if (env == 1) {
+			// Literal and numeric-reference selectors are independent of the chosen bank.
+			int id = raw_id;
+			if (id_mode == 1 || id_mode == 2) id = select(raw_id, id_mode);
+			if (id_mode >= 3 && id_mode <= 5) {
+				if (id_mode == 3 && com.easyrpg_maniac_common_name_cache != 0) {
+					id = com.easyrpg_maniac_common_name_cache;
+				} else {
+					std::u16string name;
+					if (id_mode == 3) {
+						name = take_text(raw_id);
+					} else {
+						const auto value = ReadString(id_mode == 4 ? raw_id : ReadVariable(raw_id));
+						name = Utils::DecodeUTF16(value.substr(0, value.find('\0')), true);
+					}
+					id = 0;
+					for (const auto& candidate : lcf::Data::commonevents) {
+						if (Utils::DecodeUTF16(static_cast<std::string_view>(candidate.name), true) == name) {
+							id = candidate.ID;
+							break;
+						}
+					}
+					if (id == 0) Output::Error("Invalid Common Event: {}", Utils::EncodeUTF(name, true));
+					if (id_mode == 3 && id != 0) com.easyrpg_maniac_common_name_cache = id;
+				}
+			}
+			if (id == 0) {
+				for (auto it = _state.stack.rbegin(); it != _state.stack.rend(); ++it) {
+					if (it->easyrpg_self_scope == 1) { id = it->easyrpg_self_event_id; break; }
+				}
+			}
+			return Key{1, 0, id};
+		}
+		if (env == 2) {
+			int map_id = select_map_for_clear_or_init(raw_map, map_mode);
+			if (map_id == 0 && Main_Data::game_player) map_id = Main_Data::game_player->GetMapId();
+			int id = select_map_for_clear_or_init(raw_id, id_mode);
+			if (id == 0 || id == 10005) {
+				id = 0;
+				for (auto it = _state.stack.rbegin(); it != _state.stack.rend(); ++it) {
+					if (it->event_id > 0) {
+						id = it->event_id;
+						break;
+					}
+				}
+			}
+			return Key{2, map_id, id};
+		}
+		return Key{0, 0, 0};
+	};
+	const auto find_bank = [&](Key key) -> Game_ManiacSelfVariables::Bank* {
+		for (auto& bank : Main_Data::game_maniac_self_variables->MutableBanks()) {
+			if (bank.scope == key.scope && bank.map_id == key.map_id && bank.event_id == key.event_id) return &bank;
+		}
+		return nullptr;
+	};
+	// Clear reads its count and target ID before resolving the destination environment.
+	const int32_t clear_count = operation == 1 ? read_count() : 0;
+	const int32_t clear_target_id = operation == 1
+		? (nibble(3) == 1 ? param(3) : ReadVariable(param(3))) : 0;
+	const auto target = resolve(nibble(0), nibble(1), nibble(2), param(1), param(2));
+	if (!target) return true;
+	if (operation == 0 && target->scope != 0) {
+		Main_Data::game_maniac_self_variables->Ensure(target->scope, target->map_id, target->event_id);
+	}
+	std::optional<Key> source;
+	if (operation == 0) {
+		source = resolve(nibble(4), nibble(5), nibble(6), param(4), param(5));
+		if (source && source->scope != 0) {
+			Main_Data::game_maniac_self_variables->Ensure(source->scope, source->map_id, source->event_id);
+		}
+	}
+
+	if (operation == 2) {
+		if (target->scope == 0) {
+			Main_Data::game_variables->SetData({});
+			Main_Data::game_switches->SetData({});
+			Main_Data::game_strings->SetData(Game_Strings::Strings_t{});
+		} else {
+			const int32_t count = read_count();
+			for (auto& bank : Main_Data::game_maniac_self_variables->MutableBanks()) {
+				if (bank.scope != target->scope || (target->scope == 2 && target->map_id >= 0 && bank.map_id != target->map_id)) continue;
+				if (target->event_id >= 0) {
+					const int64_t offset = static_cast<int64_t>(bank.event_id) - target->event_id;
+					if (offset < 0 || (count >= 0 && offset >= count)) continue;
+				}
+				bank.numbers.clear();
+				bank.switches.clear();
+				bank.strings.clear();
+				bank.empty_string_slots.clear();
+			}
+		}
+		return true;
+	}
+
+	if (nibble(3) != 1 && nibble(3) != 2) return true;
+	int32_t target_id = operation == 1 ? clear_target_id : nibble(3) == 1 ? param(3) : propagate_negative_reference(param(3));
+	const int32_t count = operation == 1 ? clear_count : read_count();
+	if (operation == 1) {
+		const auto clear_bank = [&](Game_ManiacSelfVariables::Bank* bank) {
+			// Negative starts can address before native vectors. Skip that unsafe case.
+			if (!bank || target_id < 0) return;
+			const size_t start = static_cast<size_t>(target_id);
+			const auto clear = [&](auto& values) {
+				if (start >= values.size()) return;
+				const size_t length = count < 0 ? values.size() - start : std::min<size_t>(count, values.size() - start);
+				std::fill_n(values.begin() + start, length, typename std::decay_t<decltype(values)>::value_type{});
+			};
+			if (kind == 0 || kind == 3) clear(bank->numbers);
+			if (kind == 1 || kind == 3) {
+				clear(bank->strings);
+				bank->empty_string_slots.erase(std::remove_if(bank->empty_string_slots.begin(),
+					bank->empty_string_slots.end(), [&](int32_t id) {
+						return id >= 0 && static_cast<size_t>(id) >= start
+							&& (count < 0 || static_cast<int64_t>(id) < static_cast<int64_t>(start) + count);
+					}), bank->empty_string_slots.end());
+			}
+			if (kind == 2 || kind == 3) clear(bank->switches);
+		};
+		if (target->scope == 0) {
+			if (target_id < 0) return true; // Negative global starts can write before native vectors.
+			const int64_t start = target_id;
+			const int64_t end = count < 0 ? INT64_MAX : start + count;
+			if (kind == 0 || kind == 3) {
+				if (start == 0 && end > 0) *Main_Data::game_variables->GetManiacWritable(0) = 0;
+				for (int64_t id = std::max<int64_t>(start, 1); id <= Main_Data::game_variables->GetSize() && id < end; ++id) {
+					*Main_Data::game_variables->GetManiacWritable(static_cast<int>(id)) = 0;
+				}
+			}
+			if (kind == 1 || kind == 3) {
+				if (start == 0 && end > 0) Main_Data::game_strings->SetManiacZeroSaveData({});
+				const size_t vector_size = Main_Data::game_strings->GetManiacVectorSize();
+				auto values = Main_Data::game_strings->GetData();
+				for (auto it = values.begin(); it != values.end();) {
+					if (it->first >= start && it->first < end) it = values.erase(it);
+					else ++it;
+				}
+				const auto zero = Main_Data::game_strings->GetManiacZeroSaveData();
+				Main_Data::game_strings->SetData(std::move(values));
+				Main_Data::game_strings->EnsureSize(vector_size);
+				Main_Data::game_strings->SetManiacZeroSaveData(zero);
+			}
+			if (kind == 2 || kind == 3) {
+				if (start == 0 && end > 0) Main_Data::game_switches->SetManiacRaw(0, 0);
+				for (int64_t id = std::max<int64_t>(start, 1); id <= Main_Data::game_switches->GetSize() && id < end; ++id) {
+					Main_Data::game_switches->SetManiacRaw(static_cast<int>(id), 0);
+				}
+			}
+		} else if (target->event_id >= 0 && target->map_id >= 0) {
+			clear_bank(find_bank(*target));
+		} else {
+			for (auto& bank : Main_Data::game_maniac_self_variables->MutableBanks()) {
+				if (bank.scope == target->scope && (target->scope == 1 || target->map_id < 0 || bank.map_id == target->map_id)
+					&& (target->event_id < 0 || bank.event_id == target->event_id)) clear_bank(&bank);
+			}
+		}
+		return true;
+	}
+
+	if (!source) return true;
+	if (array_mode == 1) {
+		if (nibble(7) != 1 && nibble(7) != 2) return true;
+		const int32_t source_id = nibble(7) == 1 ? param(6) : propagate_negative_reference(param(6));
+		auto* source_bank = find_bank(*source);
+		auto* target_bank = find_bank(*target);
+		if ((source->scope != 0 && !source_bank) || (target->scope != 0 && !target_bank)) return true;
+		// Negative same-vector IDs address before the native buffer after its
+		// capacity check. Avoid reproducing that memory corruption.
+		const bool same_bank = target->scope == source->scope && target->map_id == source->map_id && target->event_id == source->event_id;
+		if (same_bank && (target_id < 0 || source_id < 0)) return true;
+		if (count < 0) {
+			const auto length = [&](int32_t id) {
+				return static_cast<uint64_t>(std::abs(static_cast<int64_t>(id)))
+					+ static_cast<uint32_t>(count) + 1;
+			};
+			const uint64_t required = same_bank ? length(std::max(target_id, source_id))
+				: std::max(length(target_id), length(source_id));
+			if (required > UINT32_MAX) Output::Error("Selfvar: Vector length exceeds uint32 range.");
+			const auto grow = [&](Key key, int32_t id) {
+				const auto size = static_cast<size_t>(length(id));
+				if (key.scope == 0) {
+					if (kind == 1) Main_Data::game_strings->EnsureSize(size - 1);
+					else if (kind == 2) Main_Data::game_switches->EnsureSize(size - 1);
+					else Main_Data::game_variables->EnsureSize(size - 1);
+				} else if (auto* bank = find_bank(key)) {
+					if (kind == 1) bank->strings.resize(std::max(bank->strings.size(), size));
+					else if (kind == 2) bank->switches.resize(std::max(bank->switches.size(), size));
+					else bank->numbers.resize(std::max(bank->numbers.size(), size));
+				}
+			};
+			if (same_bank) grow(*target, std::max(target_id, source_id));
+			else {
+				grow(*target, target_id);
+				grow(*source, source_id);
+			}
+			// Negative string counts skip their signed copy loop after growth.
+			// Wrapped-zero numeric copies are safe; other negative byte copies
+			// address outside storage in the fixed runtime.
+			return true;
+		}
+		const auto copy_array = [&](auto& global, auto bank_vector, bool global_has_zero = false) -> bool {
+			using Vector = std::decay_t<decltype(global)>;
+			using Value = typename Vector::value_type;
+			Vector* dst = target->scope == 0 ? &global : &bank_vector(*target_bank);
+			Vector* src = source->scope == 0 ? &global : &bank_vector(*source_bank);
+			const auto slot = [&](int32_t id, bool is_global) -> uint64_t {
+				const uint64_t value = static_cast<uint64_t>(std::abs(static_cast<int64_t>(id)));
+				return is_global && !global_has_zero && value > 0 ? value - 1 : value;
+			};
+			const uint64_t dst_index = slot(target_id, target->scope == 0);
+			const uint64_t src_index = slot(source_id, source->scope == 0);
+			const uint64_t dst_size = dst_index + static_cast<uint64_t>(count) + 1;
+			const uint64_t src_size = src_index + static_cast<uint64_t>(count) + 1;
+			if (dst_size > UINT32_MAX || src_size > UINT32_MAX) {
+				Output::Error("Selfvar: Vector length exceeds uint32 range.");
+			}
+			if (dst == src) {
+				dst->resize(std::max<size_t>(dst->size(), std::max(dst_size, src_size)));
+			} else {
+				dst->resize(std::max<size_t>(dst->size(), dst_size));
+				src->resize(std::max<size_t>(src->size(), src_size));
+			}
+			const auto d = static_cast<size_t>(dst_index);
+			const auto s = static_cast<size_t>(src_index);
+			const auto n = static_cast<size_t>(count);
+			if constexpr (std::is_same_v<Value, lcf::DBString>) {
+				// Native string arrays retain/release in forward order. Overlap can
+				// propagate a value that was written by an earlier iteration.
+				for (size_t i = 0; i < n; ++i) (*dst)[d + i] = (*src)[s + i];
+			} else if (dst == src && d > s && d < s + n) {
+				std::copy_backward(src->begin() + s, src->begin() + s + n, dst->begin() + d + n);
+			} else {
+				std::copy_n(src->begin() + s, n, dst->begin() + d);
+			}
+			return true;
+		};
+		bool copied = false;
+		if (kind == 1) {
+			const auto previous_zero = Main_Data::game_strings->GetManiacZeroSaveData();
+			auto global = Main_Data::game_strings->GetLcfData();
+			global.insert(global.begin(), lcf::DBString(Main_Data::game_strings->GetManiacRawSlot(0)));
+			std::vector<uint8_t> present(global.size());
+			present[0] = !previous_zero.empty();
+			for (const auto& [id, value] : Main_Data::game_strings->GetData()) {
+				if (id > 0 && static_cast<size_t>(id) < present.size()) present[static_cast<size_t>(id)] = 1;
+			}
+			const auto bank_presence = [](const Game_ManiacSelfVariables::Bank* bank) {
+				std::vector<uint8_t> flags(bank ? bank->strings.size() : 0);
+				for (size_t id = 0; id < flags.size(); ++id) flags[id] = Game_ManiacSelfVariables::IsStringPresent(bank, id);
+				return flags;
+			};
+			auto source_present = source->scope == 0 ? std::vector<uint8_t>{} : bank_presence(source_bank);
+			auto target_present = target->scope == 0 ? std::vector<uint8_t>{} : bank_presence(target_bank);
+			copied = copy_array(global, [](auto& bank) -> auto& { return bank.strings; }, true);
+			if (copied) {
+				present.resize(global.size());
+				if (source->scope != 0) source_present.resize(source_bank->strings.size());
+				if (target->scope != 0) target_present.resize(target_bank->strings.size());
+				const size_t dst = static_cast<size_t>(std::abs(static_cast<int64_t>(target_id)));
+				const size_t src = static_cast<size_t>(std::abs(static_cast<int64_t>(source_id)));
+				for (int32_t offset = 0; offset < count; ++offset) {
+					const bool value = source->scope == 0 ? present[src + offset]
+						: same_bank ? target_present[src + offset] : source_present[src + offset];
+					if (target->scope == 0) present[dst + offset] = value;
+					else target_present[dst + offset] = value;
+				}
+				if (target->scope != 0) {
+					target_bank->empty_string_slots.clear();
+					for (size_t id = 0; id < target_present.size(); ++id) {
+						if (target_present[id] && target_bank->strings[id].empty())
+							target_bank->empty_string_slots.push_back(static_cast<int32_t>(id));
+					}
+				}
+				if (target->scope == 0 || source->scope == 0) {
+					Game_Strings::Strings_t empty_slots;
+					for (size_t id = 1; id < global.size(); ++id) {
+						if (present[id]) empty_slots[static_cast<int>(id)] = ToString(global[id]);
+					}
+					Main_Data::game_strings->SetData(std::move(empty_slots));
+					Main_Data::game_strings->EnsureSize(global.size() - 1);
+					if (present[0]) Main_Data::game_strings->SetManiacZeroSaveData({global[0]});
+				}
+			}
+		} else if (kind == 2) {
+			std::vector<uint8_t> global;
+			global.push_back(Main_Data::game_switches->GetManiacRawSlot(0));
+			for (int id = 1; id <= Main_Data::game_switches->GetSize(); ++id) {
+				global.push_back(static_cast<uint8_t>(Main_Data::game_switches->GetInt(id)));
+			}
+			copied = copy_array(global, [](auto& bank) -> auto& { return bank.switches; }, true);
+			if (copied && (target->scope == 0 || source->scope == 0)) {
+				Game_Switches::Switches_t values;
+				for (size_t index = 1; index < global.size(); ++index) values.push_back(global[index] != 0);
+				Main_Data::game_switches->SetData(std::move(values));
+				Main_Data::game_switches->SetManiacRaw(0, global[0]);
+				for (size_t index = 1; index < global.size(); ++index) {
+					if (global[index] > 1) Main_Data::game_switches->SetManiacRaw(static_cast<int>(index), global[index]);
+				}
+			}
+		} else {
+			Game_Variables::Variables_t global;
+			global.push_back(Main_Data::game_variables->GetManiacRawSlot(0));
+			const auto& ordinary = Main_Data::game_variables->GetData();
+			global.insert(global.end(), ordinary.begin(), ordinary.end());
+			copied = copy_array(global, [](auto& bank) -> auto& { return bank.numbers; }, true);
+			if (copied && (target->scope == 0 || source->scope == 0)) {
+				const int32_t zero = global[0];
+				Main_Data::game_variables->SetData(Game_Variables::Variables_t(global.begin() + 1, global.end()));
+				*Main_Data::game_variables->GetManiacWritable(0) = zero;
+			}
+		}
+		return true;
+	}
+	if (array_mode != 0 || (target->scope != 0 && (target->event_id <= 0 || target->map_id < 0))) return true;
+	const auto* source_bank = find_bank(*source);
+	const auto self_index = [](int32_t id) -> size_t { return static_cast<size_t>(std::abs(static_cast<int64_t>(id))); };
+	const auto self_number = [&](int32_t id) -> int32_t {
+		const size_t index = self_index(id);
+		return source_bank && index < source_bank->numbers.size() ? source_bank->numbers[index] : 0;
+	};
+	int32_t number = param(6);
+	std::string string_value;
+	bool string_present = false;
+	if (kind == 1) {
+		if (source->scope == 0) {
+			if (nibble(7) == 1 || nibble(7) == 2) {
+				const int id = nibble(7) == 1 ? ReadVariable(param(6))
+					: ReadVariable(propagate_negative_reference(param(6)));
+				string_value = ToString(ReadString(id));
+				string_present = IsManiacStringPresent(id);
+			} else {
+				string_value = Utils::EncodeUTF(take_text(param(6)), true);
+				string_present = !string_value.empty();
+			}
+		} else if (nibble(7) == 1 || nibble(7) == 2) {
+			const auto id = nibble(7) == 1 ? param(6) : self_number(param(6));
+			const size_t index = self_index(id);
+			if (source_bank && index < source_bank->strings.size()) string_value = ToString(source_bank->strings[index]);
+			string_present = Game_ManiacSelfVariables::IsStringPresent(source_bank, index);
+		} else {
+			string_value = Utils::EncodeUTF(take_text(param(6)), true);
+			string_present = !string_value.empty();
+		}
+	} else if (nibble(7) == 1 || nibble(7) == 2) {
+		if (source->scope == 0) number = ReadVariable(nibble(7) == 1 ? param(6) : propagate_negative_reference(param(6)));
+		else {
+			const auto id = nibble(7) == 1 ? param(6) : self_number(param(6));
+			const size_t index = self_index(id);
+			if (kind == 2) number = source_bank && index < source_bank->switches.size() ? source_bank->switches[index] : 0;
+			else number = self_number(id);
+		}
+	}
+	const size_t start = self_index(target_id);
+	const uint64_t required = static_cast<uint64_t>(start) + static_cast<uint32_t>(count) + 1;
+	if (required > UINT32_MAX) Output::Error("Selfvar: Vector length exceeds uint32 range.");
+	if (target->scope != 0) {
+		if (auto* bank = find_bank(*target)) {
+			if (kind == 1 && bank->strings.size() < required) bank->strings.resize(required);
+			else if (kind == 2 && bank->switches.size() < required) bank->switches.resize(required);
+			else if (kind != 1 && kind != 2 && bank->numbers.size() < required) bank->numbers.resize(required);
+		}
+	} else {
+		// Prepare the native extra slot even for zero count. Global ordinary
+		// vectors exclude the physical slot zero, unlike self vectors.
+		if (kind == 1) {
+			Main_Data::game_strings->EnsureSize(static_cast<size_t>(required - 1));
+		} else if (kind == 2) {
+			Main_Data::game_switches->EnsureSize(required - 1);
+		} else {
+			Main_Data::game_variables->EnsureSize(required - 1);
+		}
+	}
+	for (int32_t offset = 0; offset < count; ++offset) {
+		const size_t slot = start + offset;
+		if (target->scope == 0) {
+			const int64_t id = static_cast<int64_t>(start) + offset;
+			if (kind == 1) Main_Data::game_strings->SetManiacRawSlot(static_cast<int>(id), string_value, string_present);
+			else if (kind == 2) Main_Data::game_switches->SetManiacRaw(static_cast<int>(id), static_cast<uint8_t>(number));
+			else if (auto* destination = Main_Data::game_variables->GetManiacWritable(static_cast<int>(id))) *destination = number;
+		} else if (auto* bank = find_bank(*target)) {
+			if (kind == 1) {
+				if (bank->strings.size() <= slot) bank->strings.resize(slot + 1);
+				bank->strings[slot] = lcf::DBString(string_value);
+				Game_ManiacSelfVariables::SetStringPresence(bank, slot, string_present);
+			} else if (kind == 2) {
+				if (bank->switches.size() <= slot) bank->switches.resize(slot + 1);
+				bank->switches[slot] = static_cast<uint8_t>(number);
+			} else {
+				if (bank->numbers.size() <= slot) bank->numbers.resize(slot + 1);
+				bank->numbers[slot] = number;
+			}
+		}
+	}
+	return true;
+} catch (const std::bad_alloc&) {
+	Output::Error("Selfvar: bad allocation.");
+	return false;
+} catch (const std::length_error&) {
+	Output::Error("Selfvar: bad allocation.");
+	return false;
+}
+
+bool Game_Interpreter::CommandManiacCallCommonEvent(lcf::rpg::EventCommand const& com) { // code 1005
+	if (_state.stack.size() > 8192) {
+		Output::Error("Call Event limit (8192) has been exceeded");
+	}
+	const int operand = com.parameters.empty() ? 0 : com.parameters[0];
+	const int mode = com.parameters.size() > 1 ? com.parameters[1] & 0xf : 0;
+	const int event_id = mode == 0 ? operand : mode == 1
+		? ReadVariable(operand) : ReadVariableIndirect(operand);
+
+	// Unlike 12330, this call creates a fresh frame without arguments or a
+	// return destination. The original appends it before validating the ID.
+	lcf::rpg::SaveEventExecFrame frame;
+	frame.ID = _state.stack.size() + 1;
+	frame.maniac_event_id = event_id;
+	frame.maniac_event_info = 0x25;
+	frame.easyrpg_self_scope = 1;
+	frame.easyrpg_self_event_id = event_id;
+	_state.stack.push_back(std::move(frame));
+	Game_CommonEvent* common_event = lcf::ReaderUtil::GetElement(Game_Map::GetCommonEvents(), event_id);
+	if (!common_event) {
+		Output::Error("CallCommonEvent: Can't call invalid common event {}", event_id);
+	}
+	_state.stack.back().commands = common_event->GetList();
+	return true;
+}
+
 bool Game_Interpreter::CommandCallEvent(lcf::rpg::EventCommand const& com) { // code 12330
+	const bool maniac = Player::IsPatchManiac();
+	// The native check precedes frame allocation, target lookup and arguments.
+	if (maniac && _state.stack.size() > 8192) {
+		Output::Error("Call Event limit (8192) has been exceeded");
+	}
 	int evt_id;
 	int event_page;
+	const auto param = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	const auto text_units = Utils::DecodeUTF16(com.string, Player::IsPatchManiac());
+	size_t text_cursor = 0;
+	const auto take_text = [&](int32_t budget) -> std::u16string {
+		const size_t begin = text_cursor;
+		uint32_t remaining = static_cast<uint32_t>(budget);
+		while (text_cursor < text_units.size()) {
+			const char16_t unit = text_units[text_cursor];
+			const int cost = unit <= 0x00ff || (unit >= 0xff61 && unit <= 0xff9f) ? 1 : 2;
+			// The native wide-unit charge precedes the signed comparison. Preserve
+			// its INT_MIN wraparound without relying on signed C++ overflow.
+			if (cost == 2) --remaining;
+			int32_t signed_remaining;
+			std::memcpy(&signed_remaining, &remaining, sizeof(signed_remaining));
+			if (int64_t(signed_remaining) <= int64_t(text_cursor - begin)) break;
+			++text_cursor;
+		}
+		return text_units.substr(begin, text_cursor - begin);
+	};
+	const auto assign_arguments = [&](int scope, int map_id, int target_id) {
+		if (!Player::IsPatchManiac() || !Main_Data::game_maniac_self_variables) return;
+		const int32_t count = param(6);
+		if (count <= 0) return;
+		if (count > (INT32_MAX - 7) / 2) {
+			Output::Error("CallEvent: Argument count {} overflows the native argument index", count);
+		}
+		if (!Main_Data::game_maniac_self_variables->Ensure(scope, map_id, target_id)) return;
+		int number_slot = 0, string_slot = 0, switch_slot = 0;
+		for (int64_t index = 0; index < count; ++index) {
+			const int64_t type_index = 7 + index * 2;
+			const int type = type_index < static_cast<int64_t>(com.parameters.size()) ? param(static_cast<size_t>(type_index)) : 0;
+			const int32_t raw = type_index + 1 < static_cast<int64_t>(com.parameters.size()) ? param(static_cast<size_t>(type_index + 1)) : 0;
+			int32_t numeric_value = raw;
+			std::string string_value;
+			bool string_present = false;
+			if (type == 2) numeric_value = ReadVariable(raw);
+			else if (type == 3) numeric_value = ReadVariableIndirect(raw);
+			else if (type == 4) {
+				string_value = Utils::EncodeUTF(take_text(raw), true);
+				string_present = !string_value.empty();
+			} else if (type == 5 || type == 6) {
+				const int id = type == 5 ? raw : ResolveVariableIndirectAddress(raw);
+				string_value = ToString(ReadString(id));
+				string_present = IsManiacStringPresent(id);
+			}
+			else if (type == 8) numeric_value = ReadSwitch(raw);
+			else if (type == 9) numeric_value = ReadSwitch(ResolveVariableIndirectAddress(raw));
+			// Source reads precede this write. A recursive call may alias the same bank.
+			auto* bank = Main_Data::game_maniac_self_variables->Ensure(scope, map_id, target_id);
+			if (!bank) return;
+			if (type >= 4 && type <= 6) {
+				++string_slot;
+				bank->strings.resize(std::max(bank->strings.size(), static_cast<size_t>(string_slot + 1)));
+				bank->strings[string_slot] = lcf::DBString(string_value);
+				Game_ManiacSelfVariables::SetStringPresence(bank, string_slot, string_present);
+			} else if (type >= 7 && type <= 9) {
+				++switch_slot;
+				bank->switches.resize(std::max(bank->switches.size(), static_cast<size_t>(switch_slot + 1)));
+				bank->switches[switch_slot] = static_cast<uint8_t>(numeric_value);
+			} else {
+				++number_slot;
+				bank->numbers.resize(std::max(bank->numbers.size(), static_cast<size_t>(number_slot + 1)));
+				bank->numbers[number_slot] = numeric_value;
+			}
+		}
+	};
+	int32_t offset = 0;
+	if (Player::IsPatchManiac()) {
+		const int offset_mode = static_cast<uint32_t>(param(3)) & 15;
+		offset = offset_mode == 0 ? param(4) : offset_mode == 1
+			? ReadVariable(param(4)) : ReadVariableIndirect(param(4));
+	}
+	const auto add_offset = [&](int32_t id) -> int32_t {
+		const uint32_t bits = static_cast<uint32_t>(id) + static_cast<uint32_t>(offset);
+		int32_t result;
+		std::memcpy(&result, &bits, sizeof(result));
+		return result;
+	};
+	const auto set_return_destination = [&]() {
+		if (!Player::IsPatchManiac() || com.parameters.size() < 6 || _state.stack.empty()) return;
+		auto& frame = _state.stack.back();
+		frame.easyrpg_maniac_return_type = (static_cast<uint32_t>(param(3)) >> 4) & 15;
+		frame.easyrpg_maniac_return_address = param(5);
+	};
 
-	switch (com.parameters[0]) {
+	const int selector = Player::IsPatchManiac() && (param(0) < 0 || param(0) > 7)
+		? 0 : param(0);
+	switch (selector) {
 	case 0:
 	case 3:
-	case 4: { // Common Event
-		if (com.parameters[0] == 0) {
-			evt_id = com.parameters[1];
-		} else if (com.parameters[0] == 3 && Player::IsPatchManiac()) {
-			evt_id = Main_Data::game_variables->Get(com.parameters[1]);
-		} else if (com.parameters[0] == 4 && Player::IsPatchManiac()) {
-			evt_id = Main_Data::game_variables->GetIndirect(com.parameters[1]);
+	case 4:
+	case 5:
+	case 6:
+	case 7: { // Common Event
+		if (selector == 0) {
+			evt_id = param(1);
+		} else if (selector == 3 && Player::IsPatchManiac()) {
+			evt_id = ReadVariable(param(1));
+		} else if (selector == 4 && Player::IsPatchManiac()) {
+			evt_id = ReadVariableIndirect(param(1));
+		} else if (selector >= 5 && selector <= 7 && Player::IsPatchManiac()) {
+			std::u16string name;
+			if (selector == 5) {
+				name = take_text(param(1));
+			} else {
+				const int string_id = selector == 6 ? param(1) : ResolveVariableIndirectAddress(param(1));
+				const auto value = ReadString(string_id);
+				name = Utils::DecodeUTF16(value.substr(0, value.find('\0')), true);
+			}
+			evt_id = selector == 5 ? com.easyrpg_maniac_common_name_cache : 0;
+			if (evt_id == 0) {
+				for (const auto& candidate : lcf::Data::commonevents) {
+					if (Utils::DecodeUTF16(static_cast<std::string_view>(candidate.name), true) == name) {
+						evt_id = candidate.ID;
+						break;
+					}
+				}
+				if (evt_id == 0) {
+					Output::Error("CallEvent: Can't find common event named '{}'", Utils::EncodeUTF(name, true));
+				}
+				if (selector == 5 && evt_id != 0) com.easyrpg_maniac_common_name_cache = evt_id;
+			}
 		} else {
 			return true;
 		}
+		evt_id = add_offset(evt_id);
 
 		Game_CommonEvent* common_event = lcf::ReaderUtil::GetElement(Game_Map::GetCommonEvents(), evt_id);
 		if (!common_event) {
+			if (maniac) Output::Error("CallEvent: Can't call invalid common event {}", evt_id);
 			Output::Warning("CallEvent: Can't call invalid common event {}", evt_id);
 			return true;
 		}
 
+		assign_arguments(1, 0, evt_id);
+		const size_t old_stack_size = _state.stack.size();
 		Push<ExecutionType::Call>(common_event);
+		if (_state.stack.size() > old_stack_size) {
+			if (Player::IsPatchManiac()) {
+				auto& frame = _state.stack.back();
+				frame.maniac_event_id = evt_id;
+				frame.maniac_event_info = 0x25;
+			}
+			set_return_destination();
+		}
 
 		return true;
 	}
 	case 1: // Map Event
-		evt_id = com.parameters[1];
-		event_page = com.parameters[2];
+		evt_id = param(1);
+		if (maniac && evt_id == Game_Character::CharThisEvent) {
+			evt_id = 0;
+			for (auto it = _state.stack.rbegin(); it != _state.stack.rend(); ++it) {
+				if (it->event_id > 0) { evt_id = it->event_id; break; }
+			}
+		}
+		event_page = param(2);
 		break;
 	case 2: // Indirect
-		evt_id = Main_Data::game_variables->Get(com.parameters[1]);
-		event_page = Main_Data::game_variables->Get(com.parameters[2]);
+		evt_id = ReadVariable(param(1));
+		event_page = ReadVariable(param(2));
 		break;
 	default:
+		return true;
+	}
+	evt_id = add_offset(evt_id);
+
+	if (maniac) {
+		const auto& definitions = Game_Map::GetMap().events;
+		const auto find_definition = [&](int id) -> const lcf::rpg::Event* {
+			auto it = std::find_if(definitions.begin(), definitions.end(),
+				[id](const auto& definition) { return definition.ID == id; });
+			return it == definitions.end() ? nullptr : &*it;
+		};
+		const auto* definition = find_definition(evt_id);
+		if (!definition) {
+			if (auto* live = Game_Map::GetEvent(evt_id)) {
+				const int source_id = live->data()->easyrpg_clone_event_id;
+				definition = find_definition(source_id > 0 ? source_id : live->GetId());
+			}
+		}
+		if (!definition) Output::Error("CallEvent: Can't call non-existent event {}", evt_id);
+		auto page = std::find_if(definition->pages.begin(), definition->pages.end(),
+			[event_page](const auto& candidate) { return candidate.ID == event_page; });
+		if (page == definition->pages.end()) {
+			Output::Error("CallEvent: Can't call non-existent page {} of event {}", event_page, evt_id);
+		}
+		assign_arguments(2, Main_Data::game_player->GetMapId(), definition->ID);
+		Push<ExecutionType::Call, EventType::MapEvent>(page->event_commands, evt_id, event_page);
+		auto& frame = _state.stack.back();
+		frame.maniac_event_info = 0x15;
+		frame.maniac_event_id = definition->ID;
+		frame.easyrpg_self_event_id = definition->ID;
+		set_return_destination();
 		return true;
 	}
 
@@ -4139,7 +5807,7 @@ bool Game_Interpreter::CommandCallEvent(lcf::rpg::EventCommand const& com) { // 
 		return true;
 	}
 
-	Push<ExecutionType::Call, EventType::MapEvent>(page->event_commands, event->GetId(), page->ID);
+	Push<ExecutionType::Call>(event, page);
 
 	return true;
 }
@@ -4168,7 +5836,7 @@ bool Game_Interpreter::CommandChangeClass(lcf::rpg::EventCommand const& com) { /
 		return false;
 	}
 
-	PendingMessage pm(Game_Message::CommandCodeInserter);
+	PendingMessage pm(Game_Message::MakeCommandCodeInserter(*this));
 	pm.SetEnableFace(false);
 	pm.SetFromForegroundInterpreter(main_flag);
 
@@ -4269,120 +5937,179 @@ bool Game_Interpreter::CommandManiacGetGameInfo(lcf::rpg::EventCommand const& co
 	if (!Player::IsPatchManiac()) {
 		return true;
 	}
+	const uint32_t modes = com.parameters[0];
+	const bool dynamic_graphic = (com.parameters[6] & 1) != 0;
+	const auto number = [&](int field, int shift) {
+		const int mode = (modes >> (shift * 4)) & 15;
+		return mode == 0 ? com.parameters[field] : mode == 1
+			? ReadVariable(com.parameters[field]) : ReadVariableIndirect(com.parameters[field]);
+	};
+	const auto write_numbers = [&](int32_t destination, const auto& values) {
+		const size_t first = static_cast<size_t>(std::abs(static_cast<int64_t>(destination)));
+		if (destination < 0) {
+			const auto* frame = GetFramePtr();
+			auto* state = Main_Data::game_maniac_self_variables.get();
+			auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope,
+				frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (!bank) Output::Error("GetGameInfo: Self destination requires current self context.");
+			bank->numbers.resize(std::max(bank->numbers.size(), first + values.size() + 1));
+			std::copy(values.begin(), values.end(), bank->numbers.begin() + first);
+		} else {
+			Main_Data::game_variables->EnsureSize(first + values.size());
+			if (destination == 0) {
+				*Main_Data::game_variables->GetManiacWritable(0) = values[0];
+				std::copy(values.begin() + 1, values.end(), Main_Data::game_variables->GetManiacWritable(1));
+			} else {
+				std::copy(values.begin(), values.end(), Main_Data::game_variables->GetManiacWritable(destination));
+			}
+		}
+	};
+
+	const auto write_scalar = [&](int32_t destination, int32_t value) {
+		if (destination != 0) write_numbers(destination, std::array<int32_t, 1>{value});
+	};
+	const auto write_string = [&](int32_t destination, std::string_view value) {
+		if (destination > 0) {
+			Main_Data::game_strings->SetManiacRawSlot(destination, value, !value.empty());
+		} else if (destination < 0) {
+			const auto* frame = GetFramePtr();
+			auto* state = Main_Data::game_maniac_self_variables.get();
+			auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope,
+				frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (!bank) Output::Error("GetGameInfo: Self destination requires current self context.");
+			const size_t slot = static_cast<size_t>(-static_cast<int64_t>(destination));
+			bank->strings.resize(std::max(bank->strings.size(), slot + 1));
+			bank->strings[slot] = lcf::DBString(value);
+			Game_ManiacSelfVariables::SetStringPresence(bank, slot, !value.empty());
+		}
+	};
 
 	int event_id;
 	int var = com.parameters[2];
+	const auto write_pair = [&](int32_t first, int32_t second) {
+		write_numbers(var, std::array<int32_t, 2>{first, second});
+	};
 
 	switch (com.parameters[1]) {
 		case 0: // Get map size
-			Main_Data::game_variables->Set(var, Game_Map::GetTilesX());
-			Main_Data::game_variables->Set(var + 1, Game_Map::GetTilesY());
+			write_pair(Game_Map::GetTilesX(), Game_Map::GetTilesY());
 			break;
 		case 1: { // Get tile info
-			var = com.parameters[7];
-
-			int32_t tile_layer = com.parameters[2]; // 0: Lower || 1: Upper
-			Rect tile_coords;
-
-			tile_coords.x = ValueOrVariableBitfield(com.parameters[0], 0, com.parameters[3]);
-			tile_coords.y = ValueOrVariableBitfield(com.parameters[0], 1, com.parameters[4]);
-			tile_coords.width = ValueOrVariableBitfield(com.parameters[0], 2, com.parameters[5]);
-			tile_coords.height = ValueOrVariableBitfield(com.parameters[0], 3, com.parameters[6]);
-
-			if (tile_coords.width <= 0 || tile_coords.height <= 0) return true;
-
-			auto tiles = Game_Map::GetTilesIdAt(tile_coords, tile_layer);
-
-			for (int i = 0; i < tile_coords.width * tile_coords.height; i++) {
-				Main_Data::game_variables->Set(var + i, tiles[i]);
+			const int x = number(3, 0), y = number(4, 1);
+			const int width = number(5, 2), height = number(6, 3);
+			const int64_t count = static_cast<int64_t>(width) * height;
+			const int map_width = Game_Map::GetTilesX(), map_height = Game_Map::GetTilesY();
+			if (width <= 0 || height <= 0 || count > INT32_MAX || map_width <= 0 || map_height <= 0) return true;
+			const auto& layer = com.parameters[2] == 0 ? Game_Map::GetMapDataDown() : Game_Map::GetMapDataUp();
+			std::vector<int32_t> values(static_cast<size_t>(count), 0);
+			for (int row = 0; row < height; ++row) {
+				int64_t sy = static_cast<int64_t>(y) + row;
+				if (Game_Map::LoopVertical()) sy = (sy % map_height + map_height) % map_height;
+				for (int column = 0; column < width; ++column) {
+					int64_t sx = static_cast<int64_t>(x) + column;
+					if (Game_Map::LoopHorizontal()) sx = (sx % map_width + map_width) % map_width;
+					if (sx < 0 || sx >= map_width || sy < 0 || sy >= map_height) continue;
+					const int tile = static_cast<uint16_t>(layer[static_cast<size_t>(sy * map_width + sx)]);
+					const int index = tile < 3000 ? tile / 1000 : tile < 4000 ? 3 + (tile - 3000) / 50
+						: tile < 5000 ? 6 + (tile - 4000) / 50 : tile < 10000 ? tile - 4982 : std::min(tile - 10000, 143);
+					values[static_cast<size_t>(row) * width + column] = index;
+				}
 			}
+			write_numbers(com.parameters[7], values);
 			break;
 		}
 		case 2: // Get window size
-			Main_Data::game_variables->Set(var, Player::screen_width);
-			Main_Data::game_variables->Set(var + 1, Player::screen_height);
+			write_pair(Player::screen_width, Player::screen_height);
 			break;
-		case 3: // Get pixel info
-		{
-			// [0] Packing: x pos, y pos, width, height
-			int pic_x = ValueOrVariableBitfield(com.parameters[0], 0, com.parameters[3]);
-			int pic_y = ValueOrVariableBitfield(com.parameters[0], 1, com.parameters[4]);
-			int pic_w = ValueOrVariableBitfield(com.parameters[0], 2, com.parameters[5]);
-			int pic_h = ValueOrVariableBitfield(com.parameters[0], 3, com.parameters[6]);
-			int dst_var_id = com.parameters[7];
+		case 3: { // Get pixel info
 
-			// Bit 0: Ignore Alpha (return 0x00RRGGBB instead of 0xFFRRGGBB)
-			bool ignore_alpha = (com.parameters[2] & 1) != 0;
-
-			// Creates a snapshot of the current frame
-			BitmapRef screen = DisplayUi->CaptureScreen();
-			Rect frame_rect{pic_x, pic_y, pic_w, pic_h};
-
-			if (!ManiacPatch::WritePixelsFromBitmapToVariable(*screen, frame_rect, dst_var_id, ignore_alpha, *Main_Data::game_variables)) {
-				return true;
+			const int x = number(3, 0), y = number(4, 1);
+			const int width = number(5, 2), height = number(6, 3);
+			const int32_t destination = number(7, 4);
+			const int64_t count = static_cast<int64_t>(width) * height;
+			if (width <= 0 || height <= 0 || count > INT32_MAX
+				|| static_cast<int64_t>(x) + width <= 0 || static_cast<int64_t>(y) + height <= 0) return true;
+			const auto bitmap = DisplayUi ? DisplayUi->GetDisplaySurface() : BitmapRef{};
+			if (!bitmap) return true;
+			std::vector<int32_t> values(static_cast<size_t>(count), 0);
+			const int left = std::max(x, 0), top = std::max(y, 0);
+			const int64_t right = std::min(static_cast<int64_t>(x) + width, static_cast<int64_t>(bitmap->GetWidth()));
+			const int64_t bottom = std::min(static_cast<int64_t>(y) + height, static_cast<int64_t>(bitmap->GetHeight()));
+			for (int64_t sy = top; sy < bottom; ++sy) {
+				for (int64_t sx = left; sx < right; ++sx) {
+					const auto color = bitmap->GetManiacColorAt(static_cast<int>(sx), static_cast<int>(sy));
+					uint32_t pixel = (uint32_t(color.red) << 16) | (uint32_t(color.green) << 8) | color.blue;
+					if (com.parameters[2] == 0) pixel |= 0xff000000;
+					values[static_cast<size_t>((sy - y) * width + sx - x)] = static_cast<int32_t>(pixel);
+				}
 			}
-
+			write_numbers(destination, values);
 			break;
 		}
-		case 4: // Get command interpreter state
-		{
-			// Parameter "Nest" in the English version of Maniacs
-			// This value specifies how far you'd want to go back the stack
-			int peek = ValueOrVariableBitfield(com.parameters[0], 2, com.parameters[4]);
+		case 4: { // Get command interpreter state
 
-			//First set everything to '0'
-			Main_Data::game_variables->SetRange(var, var + 4, 0);
-
-			int stack_no = _state.stack.size() - peek;
-			if (stack_no > 0) {
-				auto frame = &_state.stack[stack_no - 1];
-
-				// Note: It looks like for Battles, Maniacs doesn't give out any detailed interpreter
-				// information via this command (only the current command line: frame->current_command)
-				// The others are implemented here nonetheless for consistency.
-				// (This is true for both the normal "Troop" events & the new "Battle Start"/"Battle Parallel" execution types)
-
-				Main_Data::game_variables->Set(var, static_cast<int>(ManiacEventType(*frame)));
-				Main_Data::game_variables->Set(var + 1, frame->maniac_event_id);
-				Main_Data::game_variables->Set(var + 2, frame->maniac_event_page_id);
-				Main_Data::game_variables->Set(var + 3, static_cast<int>(ManiacExecutionType(*frame)));
-				Main_Data::game_variables->Set(var + 4, frame->current_command + 1);
+			const int32_t destination = number(2, 0);
+			std::array<int32_t, 5> values{};
+			if (com.parameters[3] == 0) {
+				const int32_t nest = number(4, 2);
+				const uint32_t count = static_cast<uint32_t>(_state.stack.size());
+				const uint32_t index = nest < 0 ? count + static_cast<uint32_t>(nest) : static_cast<uint32_t>(nest);
+				if (index < count) {
+					const auto& frame = _state.stack[count - 1 - index];
+					const uint8_t info = static_cast<uint8_t>(frame.maniac_event_info);
+					values = {info >> 4, frame.maniac_event_id,
+						(info & 0x10) ? frame.maniac_event_page_id : 0,
+						info & 15, frame.current_command};
+				}
 			}
-		}
+			write_numbers(destination, values);
 			break;
+		}
 		case 5: // Get tileset ID
-			Main_Data::game_variables->Set(var, Game_Map::GetChipset());
+			write_scalar(var, Game_Map::GetChipset());
 			break;
 		case 6: // Get actor/message face graphic
+			event_id = number(5, 0);
+			if (com.parameters[4] != 0 && com.parameters[4] != 1) {
+				write_string(var, "");
+				write_scalar(com.parameters[3], 0);
+				break;
+			}
 			if (com.parameters[4] == 1) {
 				// Message
-				Main_Data::game_strings->Asg(var, Main_Data::game_system->GetMessageFaceName());
-				Main_Data::game_variables->Set(com.parameters[3], Main_Data::game_system->GetMessageFaceIndex());
+				write_string(var, Main_Data::game_system->GetMessageFaceName());
+				write_scalar(com.parameters[3], Main_Data::game_system->GetMessageFaceIndex());
 			} else {
 				// Actor
-				event_id = ValueOrVariableBitfield(com.parameters[0], 0, com.parameters[5]);
 
 				auto* actor = Main_Data::game_actors->GetActor(event_id);
 				if (!actor) {
+					Output::Error("GetGameInfo: Actor {} was not found.", event_id);
 					Output::Warning("GetGameInfo: Invalid actor ID {}", event_id);
 					return true;
 				}
 
-				if (com.parameters[6] == 1) {
+				if (dynamic_graphic) {
 					// Dynamic
-					Main_Data::game_strings->Asg(var, actor->GetFaceName());
-					Main_Data::game_variables->Set(com.parameters[3], actor->GetFaceIndex());
+					write_string(var, actor->GetFaceName());
+					write_scalar(com.parameters[3], actor->GetFaceIndex());
 				} else {
 					// Original
-					Main_Data::game_strings->Asg(var, actor->GetOriginalFaceName());
-					Main_Data::game_variables->Set(com.parameters[3], actor->GetOriginalFaceIndex());
+					write_string(var, actor->GetOriginalFaceName());
+					write_scalar(com.parameters[3], actor->GetOriginalFaceIndex());
 				}
 			}
 			break;
 		case 7: { // Get actor/event body graphic
-			event_id = ValueOrVariableBitfield(com.parameters[0], 0, com.parameters[5]);
-			auto* character = GetCharacter(event_id, "GetGameInfo");
-			if (!character) {
+			event_id = number(5, 0);
+			if (com.parameters[4] != 0 && com.parameters[4] != 1) {
+				write_string(var, "");
+				write_scalar(com.parameters[3], 0);
+				break;
+			}
+			auto* character = com.parameters[4] == 0 ? nullptr : GetCharacter(event_id, "GetGameInfo");
+			if (!character && (com.parameters[4] == 1)) {
+				Output::Error("GetGameInfo: Map Event {} was not found.", event_id);
 				return true;
 			}
 
@@ -4390,47 +6117,47 @@ bool Game_Interpreter::CommandManiacGetGameInfo(lcf::rpg::EventCommand const& co
 				// Get event graphic
 				// Bug: .static 10001 gives current sprite of Player. .dynamic 10001 gives out nothing.
 				// Bug: Cannot get .static 10005 sprite of self. .dynamic 10005 works however
-				if (com.parameters[6] == 1) {
+				if (dynamic_graphic) {
 					// Dynamic
 					if (event_id == Game_Character::CharPlayer) {
 							// Return nothing as per Maniac Patch
-							Main_Data::game_strings->Asg(var, "");
-							Main_Data::game_variables->Set(com.parameters[3], 0);
+							write_string(var, "");
+							write_scalar(com.parameters[3], 0);
 							break;
 					}
-					Main_Data::game_strings->Asg(var, std::string_view(character->GetSpriteName()));
-					Main_Data::game_variables->Set(com.parameters[3], character->GetSpriteIndex());
+					write_string(var, std::string_view(character->GetSpriteName()));
+					write_scalar(com.parameters[3], character->GetSpriteIndex());
 					break;
 				} else {
 					// Static
 					switch (event_id) {
 						case Game_Character::CharPlayer:
 							// Return dynamic player sprite
-							Main_Data::game_strings->Asg(var, std::string_view(character->GetSpriteName()));
-							Main_Data::game_variables->Set(com.parameters[3], character->GetSpriteIndex());
+							write_string(var, std::string_view(character->GetSpriteName()));
+							write_scalar(com.parameters[3], character->GetSpriteIndex());
 							break;
 						case Game_Character::CharBoat:
-							Main_Data::game_strings->Asg(var, std::string_view(lcf::Data::system.boat_name));
-							Main_Data::game_variables->Set(com.parameters[3], lcf::Data::system.boat_index);
+							write_string(var, std::string_view(lcf::Data::system.boat_name));
+							write_scalar(com.parameters[3], lcf::Data::system.boat_index);
 							break;
 						case Game_Character::CharShip:
-							Main_Data::game_strings->Asg(var, std::string_view(lcf::Data::system.ship_name));
-							Main_Data::game_variables->Set(com.parameters[3], lcf::Data::system.ship_index);
+							write_string(var, std::string_view(lcf::Data::system.ship_name));
+							write_scalar(com.parameters[3], lcf::Data::system.ship_index);
 							break;
 						case Game_Character::CharAirship:
-							Main_Data::game_strings->Asg(var, std::string_view(lcf::Data::system.airship_name));
-							Main_Data::game_variables->Set(com.parameters[3], lcf::Data::system.airship_index);
+							write_string(var, std::string_view(lcf::Data::system.airship_name));
+							write_scalar(com.parameters[3], lcf::Data::system.airship_index);
 							break;
 						default: {
 							auto* event = static_cast<Game_Event*>(character);
 							auto* page = event->GetActivePage();
 							if (page == nullptr) {
 								// return nothing
-								Main_Data::game_strings->Asg(var, "");
-								Main_Data::game_variables->Set(com.parameters[3], 0);
+								write_string(var, "");
+								write_scalar(com.parameters[3], 0);
 							} else {
-								Main_Data::game_strings->Asg(var, std::string_view(page->character_name));
-								Main_Data::game_variables->Set(com.parameters[3], page->character_index);
+								write_string(var, std::string_view(page->character_name));
+								write_scalar(com.parameters[3], page->character_index);
 							}
 						}
 					}
@@ -4439,40 +6166,38 @@ bool Game_Interpreter::CommandManiacGetGameInfo(lcf::rpg::EventCommand const& co
 				// Get actor graphic
 				auto* actor = Main_Data::game_actors->GetActor(event_id);
 				if (!actor) {
+					Output::Error("GetGameInfo: Actor {} was not found.", event_id);
 					Output::Warning("GetGameInfo: Invalid actor ID {}", event_id);
 					return true;
 				}
 
-				if (com.parameters[6] == 1) {
+				if (dynamic_graphic) {
 					// Dynamic
-					Main_Data::game_strings->Asg(var, actor->GetSpriteName());
-					Main_Data::game_variables->Set(com.parameters[3], actor->GetSpriteIndex());
+					write_string(var, actor->GetSpriteName());
+					write_scalar(com.parameters[3], actor->GetSpriteIndex());
 				} else {
 					// Default one
-					Main_Data::game_strings->Asg(var, actor->GetOriginalSpriteName());
-					Main_Data::game_variables->Set(com.parameters[3], actor->GetOriginalSpriteIndex());
+					write_string(var, actor->GetOriginalSpriteName());
+					write_scalar(com.parameters[3], actor->GetOriginalSpriteIndex());
 				}
 			}
 			break;
 		}
 		case 8:
 			// Screen position
-			Main_Data::game_variables->Set(var, Game_Map::GetPositionX() >> 4);
-			Main_Data::game_variables->Set(var + 1, Game_Map::GetPositionY() >> 4);
+			write_pair(Game_Map::GetPositionX() / 16, Game_Map::GetPositionY() / 16);
 			break;
 		case 9:
 			// Screen shake
-			Main_Data::game_variables->Set(var, Main_Data::game_screen->GetShakeOffsetX());
-			Main_Data::game_variables->Set(var + 1, Main_Data::game_screen->GetShakeOffsetY());
+			write_pair(Main_Data::game_screen->GetShakeOffsetX(), Main_Data::game_screen->GetShakeOffsetY());
 			break;
 		case 10: {
 			// Current BGM
 			const auto& bgm = Main_Data::game_system->GetCurrentBGM();
-			Main_Data::game_strings->Asg(var, bgm.name);
-			Main_Data::game_variables->Set(com.parameters[3], bgm.fadein);
-			Main_Data::game_variables->Set(com.parameters[3] + 1, bgm.volume);
-			Main_Data::game_variables->Set(com.parameters[3] + 2, bgm.tempo);
-			Main_Data::game_variables->Set(com.parameters[3] + 3, bgm.balance);
+			write_string(var, bgm.name);
+			if (com.parameters[3] != 0) {
+				write_numbers(com.parameters[3], std::array<int32_t, 4>{bgm.fadein, bgm.volume, bgm.tempo, bgm.balance});
+			}
 			break;
 		}
 	}
@@ -4486,14 +6211,39 @@ bool Game_Interpreter::CommandManiacGetSaveInfo(lcf::rpg::EventCommand const& co
 	if (!Player::IsPatchManiac()) {
 		return true;
 	}
+	auto refresh_guard = lcf::makeScopeGuard([]() {
+		Game_Map::RefreshAfterManiacChange();
+	});
 
-	int save_number = ValueOrVariable(com.parameters[0], com.parameters[1]);
+	const int mode = static_cast<uint32_t>(com.parameters[0]) & 15;
+	const int save_number = mode == 0 ? com.parameters[1] : mode == 1
+		? ReadVariable(com.parameters[1]) : ReadVariableIndirect(com.parameters[1]);
+	const auto self_bank = [&]() {
+		const auto* frame = GetFramePtr();
+		auto* state = Main_Data::game_maniac_self_variables.get();
+		auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope,
+			frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+		if (!bank) Output::Error("GetSaveInfo: Self destination requires current self context.");
+		return bank;
+	};
+	const auto write_number = [&](int id, int32_t value) {
+		if (id == 0) return;
+		if (id > 0) {
+			Main_Data::game_variables->Set(id, value);
+		} else {
+			auto* bank = self_bank();
+			const size_t slot = static_cast<size_t>(-static_cast<int64_t>(id));
+			bank->numbers.resize(std::max(bank->numbers.size(), slot + 2));
+			bank->numbers[slot] = value;
+			Game_Map::SetNeedRefresh(true);
+		}
+	};
 
 	// Error case, set later on success
-	Main_Data::game_variables->Set(com.parameters[2], 0);
-	Main_Data::game_variables->Set(com.parameters[3], 0);
-	Main_Data::game_variables->Set(com.parameters[4], 0);
-	Main_Data::game_variables->Set(com.parameters[5], 0);
+	write_number(com.parameters[2], 0);
+	write_number(com.parameters[3], 0);
+	write_number(com.parameters[4], 0);
+	write_number(com.parameters[5], 0);
 
 	if (save_number <= 0) {
 		Output::Debug("ManiacGetSaveInfo: Invalid save number {}", save_number);
@@ -4509,21 +6259,34 @@ bool Game_Interpreter::CommandManiacGetSaveInfo(lcf::rpg::EventCommand const& co
 		return true;
 	}
 
-	auto save = lcf::LSD_Reader::Load(save_stream, Player::encoding);
+	auto save = lcf::LSD_Reader::Load(save_stream, Player::encoding, true);
 	if (!save) {
 		Output::Debug("ManiacGetSaveInfo: Save corrupted {}", save_number);
 		// Maniac Patch writes this for whatever reason
-		Main_Data::game_variables->Set(com.parameters[2], 8991230);
+		write_number(com.parameters[2], 8991230);
 		return true;
 	}
 
 	std::time_t t = lcf::LSD_Reader::ToUnixTimestamp(save->title.timestamp);
 	std::tm* tm = std::gmtime(&t);
 
-	Main_Data::game_variables->Set(com.parameters[2], atoi(Utils::FormatDate(tm, Utils::DateFormat_YYMMDD).c_str()));
-	Main_Data::game_variables->Set(com.parameters[3], atoi(Utils::FormatDate(tm, Utils::DateFormat_HHMMSS).c_str()));
-	Main_Data::game_variables->Set(com.parameters[4], save->title.hero_level);
-	Main_Data::game_variables->Set(com.parameters[5], save->title.hero_hp);
+	const int date = ((tm->tm_year + 1900) % 1000 * 100 + tm->tm_mon + 1) * 100 + tm->tm_mday;
+	write_number(com.parameters[2], date);
+	write_number(com.parameters[3], atoi(Utils::FormatDate(tm, Utils::DateFormat_HHMMSS).c_str()));
+	write_number(com.parameters[4], save->title.hero_level);
+	write_number(com.parameters[5], save->title.hero_hp);
+	if ((com.parameters[0] & 0xf0) != 0) {
+		const int id = com.parameters[6];
+		const auto& name = save->title.hero_name;
+		if (id > 0) Main_Data::game_strings->SetManiacRawSlot(id, name, !name.empty());
+		else if (id < 0) {
+			auto* bank = self_bank();
+			const size_t slot = static_cast<size_t>(-static_cast<int64_t>(id));
+			bank->strings.resize(std::max(bank->strings.size(), slot + 1));
+			bank->strings[slot] = lcf::DBString(name);
+			Game_ManiacSelfVariables::SetStringPresence(bank, slot, !name.empty());
+		}
+	}
 	Game_Map::SetNeedRefresh(true);
 
 	auto face_ids = Utils::MakeArray(save->title.face1_id, save->title.face2_id, save->title.face3_id, save->title.face4_id);
@@ -4567,17 +6330,42 @@ bool Game_Interpreter::CommandManiacSave(lcf::rpg::EventCommand const& com) {
 		return true;
 	}
 
-	int slot = ValueOrVariable(com.parameters[0], com.parameters[1]);
+	// 250921 treats every nonzero A0 as the same indirect numeric lookup.
+	const int slot = com.parameters[0] == 0 ? com.parameters[1] : ReadVariable(com.parameters[1]);
+	const bool result_enabled = com.parameters[2] != 0;
+	const int out_var = result_enabled ? com.parameters[3] : 0;
+	const auto* frame = GetFramePtr();
+	const auto operation = AsyncOp::MakeSave(slot, out_var,
+		frame ? frame->easyrpg_self_scope : 0,
+		frame ? frame->easyrpg_self_map_id : 0,
+		frame ? frame->easyrpg_self_event_id : 0, result_enabled);
 	if (slot <= 0) {
 		Output::Debug("ManiacSave: Invalid save slot {}", slot);
+		// The original still writes result 0 after skipping the save.
+		if (result_enabled) {
+			if (out_var > 0) Main_Data::game_variables->Set(out_var, 0);
+			else ApplyManiacSaveResult(operation, false, Main_Data::game_maniac_self_variables.get());
+			Game_Map::RefreshAfterManiacChange();
+		}
 		return true;
 	}
 
-	int out_var = com.parameters[2] != 0 ? com.parameters[3] : -1;
+	Output::BeginManiacFileOutput();
+	if ((maniac_message_hook || Game_Battle::IsManiacHookPumping())) {
+		// Hook dispatch has no ordinary scene update between this command and
+		// its suffix. A subsequent Update would clear an unhandled async save.
+		// RPG_RT saves here, writes the result, then dispatches the next command.
+		const bool success = Scene_Save::Save(FileFinder::Save(), slot, true, slot <= 15);
+		if (result_enabled) {
+			if (out_var > 0) Main_Data::game_variables->Set(out_var, success ? 1 : 0);
+			else ApplyManiacSaveResult(operation, success, Main_Data::game_maniac_self_variables.get());
+			Game_Map::RefreshAfterManiacChange();
+		}
+		return true;
+	}
 
-	// Maniac Patch saves directly and game data could be in an undefined state
-	// We yield first to the Update loop and then do a save.
-	_async_op = AsyncOp::MakeSave(slot, out_var);
+	// Ordinary events yield to the update loop before saving their live state.
+	_async_op = operation;
 
 	return true;
 }
@@ -4587,7 +6375,9 @@ bool Game_Interpreter::CommandManiacLoad(lcf::rpg::EventCommand const& com) {
 		return true;
 	}
 
-	int slot = ValueOrVariable(com.parameters[0], com.parameters[1]);
+	// The 250921 load dispatcher uses the same single numeric lookup as Save:
+	// every nonzero A0 reads A1 once, including negative self addresses.
+	const int slot = com.parameters[0] == 0 ? com.parameters[1] : ReadVariable(com.parameters[1]);
 	if (slot <= 0) {
 		Output::Debug("ManiacLoad: Invalid save slot {}", slot);
 		return true;
@@ -4599,21 +6389,24 @@ bool Game_Interpreter::CommandManiacLoad(lcf::rpg::EventCommand const& com) {
 	auto savefs = FileFinder::Save();
 	std::string save_name = Scene_Save::GetSaveFilename(savefs, slot);
 	auto save_stream = FileFinder::Save().OpenInputStream(save_name);
-	std::unique_ptr<lcf::rpg::Save> save = lcf::LSD_Reader::Load(save_stream, Player::encoding);
+	std::unique_ptr<lcf::rpg::Save> save = lcf::LSD_Reader::Load(save_stream, Player::encoding, true);
 
 	if (!save) {
 		Output::Debug("ManiacLoad: Save not found {}", slot);
 		return true;
 	}
 
-	// FIXME: In Maniac the load causes a blackscreen followed by a fade-in that can be cancelled by a transition event
-	// This is not implemented yet, the loading is instant without fading
-	_async_op = AsyncOp::MakeLoad(slot);
+	// 250921 A3 skips the reset clear/F12-release/20-tick presentation only.
+	const int presentation = com.parameters.size() > 3 && com.parameters[3] != 0 ? 2 : 1;
+	_async_op = AsyncOp::MakeLoad(slot, presentation);
 
 	return true;
 }
 
 bool Game_Interpreter::CommandManiacEndLoadProcess(lcf::rpg::EventCommand const&) {
+	if (Player::IsPatchManiac()) {
+		Main_Data::game_system->EndManiacLoadProcess();
+	}
 	// no-op
 	return true;
 }
@@ -4634,311 +6427,187 @@ bool Game_Interpreter::CommandManiacGetMousePosition(lcf::rpg::EventCommand cons
 #endif
 
 	Point mouse_pos = Input::GetMousePosition();
+	if (DisplayUi && DisplayUi->GetMouseClientPosition(mouse_pos)) {
+		const bool raw = com.parameters.size() >= 4 && (com.parameters[3] & 1) != 0;
+		if (!raw) {
+			Point size = {};
+			DisplayUi->GetMouseClientSize(size);
+			mouse_pos.x = Utils::RoundTo<int>(mouse_pos.x * (size.x > 0 ? 320.0 / size.x : 1.0));
+			mouse_pos.y = Utils::RoundTo<int>(mouse_pos.y * (size.y > 0 ? 240.0 / size.y : 1.0));
+		}
+	}
+	const auto write_number = [&](int32_t id, int32_t value) {
+		if (id == 0) return;
+		if (id > 0) {
+			Main_Data::game_variables->Set(id, value);
+		} else {
+			const auto* frame = GetFramePtr();
+			auto* state = Main_Data::game_maniac_self_variables.get();
+			auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope,
+				frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (!bank) Output::Error("GetMousePosition: Self destination requires current self context.");
+			const size_t slot = static_cast<size_t>(-static_cast<int64_t>(id));
+			bank->numbers.resize(std::max(bank->numbers.size(), slot + 2));
+			bank->numbers[slot] = value;
+		}
+	};
+	write_number(com.parameters[0], mouse_pos.x);
+	write_number(com.parameters[1], mouse_pos.y);
 
-	Main_Data::game_variables->Set(com.parameters[0], mouse_pos.x);
-	Main_Data::game_variables->Set(com.parameters[1], mouse_pos.y);
-
-	Game_Map::SetNeedRefresh(true);
+	Game_Map::RefreshAfterManiacChange();
 
 	return true;
 }
 
-bool Game_Interpreter::CommandManiacSetMousePosition(lcf::rpg::EventCommand const&) {
+bool Game_Interpreter::CommandManiacSetMousePosition(lcf::rpg::EventCommand const& com) {
 	if (!Player::IsPatchManiac()) {
 		return true;
 	}
 
-	Output::Warning("Maniac Patch: Command SetMousePosition not supported");
+	const auto arg = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	const bool literal = arg(0) == 0;
+	const auto read_coordinate = [&](int32_t operand) -> int32_t {
+		if (literal) return operand;
+		// Every nonzero A0 selects one global or current-self lookup.
+		return ReadVariable(operand);
+	};
+	const int32_t x = read_coordinate(arg(1));
+	const int32_t y = read_coordinate(arg(2));
+
+	Point client_size = {};
+	if (!DisplayUi || !DisplayUi->GetMouseClientSize(client_size)) {
+		static bool warned = false;
+		if (!warned) {
+			Output::Warning("Maniac SetMousePosition: System cursor positioning is unsupported on this platform");
+			warned = true;
+		}
+		return true;
+	}
+	Point point = {};
+	if (com.parameters.size() >= 4 && (arg(3) & 1) != 0) {
+		const int scale = std::clamp(DisplayUi->GetManiacWindowZoom(), 1, 4);
+		point.x = std::clamp(x, 0, scale * 320 - 1);
+		point.y = std::clamp(y, 0, scale * 240 - 1);
+	} else {
+		const int clamped_x = std::clamp(x, 0, 319);
+		const int clamped_y = std::clamp(y, 0, 239);
+		const int width = client_size.x;
+		const int height = client_size.y;
+		// Original factors are 320/client_width and 240/client_height;
+		// nonpositive dimensions leave the factor at one.
+		const double x_factor = width > 0 ? 320.0 / width : 1.0;
+		const double y_factor = height > 0 ? 240.0 / height : 1.0;
+		point.x = static_cast<int>(std::nearbyint(clamped_x / x_factor));
+		point.y = static_cast<int>(std::nearbyint(clamped_y / y_factor));
+	}
+	DisplayUi->SetMouseClientPosition(point);
 	return true;
 }
 
-bool Game_Interpreter::CommandManiacShowStringPicture(lcf::rpg::EventCommand const& com) {
-	if (!Player::IsPatchManiac()) {
-		return true;
-	}
 
-	int pic_id = ValueOrVariableBitfield(com.parameters[0], 0, com.parameters[1]);
-
-	if (pic_id <= 0) {
-		Output::Error("ShowStringPic: Requested invalid picture id ({})", pic_id);
-		return true;
-	}
-
-	Game_Windows::WindowParams params = {};
-	Game_Windows::WindowText text;
-
-	params.position_x = ValueOrVariableBitfield(com.parameters[0], 1, com.parameters[2]);
-	params.position_y = ValueOrVariableBitfield(com.parameters[0], 1, com.parameters[3]);
-	params.magnify_width = ValueOrVariableBitfield(com.parameters[0], 2, com.parameters[4]);
-	params.top_trans = ValueOrVariableBitfield(com.parameters[0], 3, com.parameters[5]);
-	params.red = com.parameters[6];
-	params.green = com.parameters[7];
-	params.blue = com.parameters[8];
-	params.saturation = com.parameters[9];
-	params.effect_mode = com.parameters[10];
-	params.effect_power = com.parameters[11];
-
-	params.map_layer = com.parameters[15];
-	params.battle_layer = com.parameters[16];
-	params.flags = com.parameters[17];
-
-	params.magnify_width = ValueOrVariableBitfield(com.parameters[0], 2, com.parameters[4]);
-	if (com.parameters.size() > 23 && com.parameters[0] >= 0x10000000 && params.effect_mode == 0) {
-		// The >= 0x10000000 check is needed because this bit is set when independent width/height scaling is used
-		// When using special effects on Maniacs, Height is set to Width
-		params.magnify_height = ValueOrVariableBitfield((com.parameters[0] >> 1), 7, com.parameters[23]);
-	} else {
-		params.magnify_height = params.magnify_width;
-	}
-
-	int flags = com.parameters[12];
-	int blend_mode = flags & 0xF;
-	if (blend_mode == 1) {
-		params.blend_mode = (int)Bitmap::BlendMode::Multiply;
-	} else if (blend_mode == 2) {
-		params.blend_mode = (int)Bitmap::BlendMode::Additive;
-	} else if (blend_mode == 3) {
-		params.blend_mode = (int)Bitmap::BlendMode::Overlay;
-	}
-	params.flip_x = (flags & 16) == 16;
-	params.flip_y = (flags & 32) == 32;
-	params.origin = (com.parameters[0] & (0xF << 24)) >> 24;
-
-	flags = com.parameters[13];
-	if (params.effect_mode == lcf::rpg::SavePicture::Effect_maniac_fixed_angle) {
-		params.effect_power = ValueOrVariableBitfield(flags, 6, params.effect_power);
-		int divisor = ValueOrVariableBitfield(flags, 7, com.parameters[21]);
-		if (divisor == 0) {
-			divisor = 1;
-		}
-		params.effect_power /= divisor;
-	}
-
-	params.fixed_to_map = (flags & 0xFF) > 0;
-	params.message_stretch = (flags & 0xF00) >> 8;
-
-	// Shifting values around to match System::Stretch enum
-	if (params.message_stretch == 0) {
-		params.message_stretch = 2;
-	} else {
-		params.message_stretch -= 1;
-	}
-
-	params.draw_frame = (flags & (1 << 12)) == 0;
-	text.draw_gradient = (flags & (1 << 13)) == 0;
-	text.draw_shadow = (flags & (1 << 14)) == 0;
-	text.bold = (flags & (1 << 15)) > 0;
-	params.border_margin = (flags & (1 << 16)) == 0;
-
-	params.width = ValueOrVariableBitfield(com.parameters[0], 4, com.parameters[18]);
-	params.height = ValueOrVariableBitfield(com.parameters[0], 4, com.parameters[19]);
-
-	if (params.width < 0 || params.height < 0) {
-		Output::Warning("ShowStringPic: Invalid window dimension {}x{} (id={})", params.width, params.height, pic_id);
-		return true;
-	}
-
-	flags = com.parameters[14];
-	params.use_transparent_color = (flags & 0xFF) > 0;
-	text.letter_spacing = (flags & (0xFF << 8)) >> 8;
-	text.line_spacing = (flags & (0xFF << 16)) >> 16;
-	text.font_size = ValueOrVariableBitfield(com.parameters[0], 5, com.parameters[20]);
-
-
-	// maniacs stores string parsing modes in the delimiters
-	// x01 -> literal string
-	// x02 -> direct reference
-	// x03 -> indirect reference
-	// for the displayed string, the id argument is in com.parameters[22]
-	// here we are capturing all the delimiters, but currently only need to support reading the first one
-	std::vector<int> delims;
-	auto components = Utils::Tokenize(com.string, [p = &delims](char32_t ch) {
-		if (ch == '\x01' || ch == '\x02' || ch == '\x03') {
-			p->push_back(static_cast<int>(ch));
-			return true;
-		}
-		return false;
-	});
-
-	if (components.size() < 4) {
-		Output::Warning("ShowStringPic: Bad text arg (id={})", pic_id);
-		return true;
-	}
-
-	if (com.parameters.size() >= 23) {
-		text.text = ToString(Main_Data::game_strings->GetWithMode(
-			components[1],
-			delims[0] - 1,
-			com.parameters[22],
-			*Main_Data::game_variables
-		));
-	} else {
-		text.text = components[1];
-	}
-
-	params.system_name = components[2];
-	uint32_t var_id = 0;
-	auto mode = delims[1] - 1;
-	if (mode > 0) {
-		if (!ManiacPatch::DecodeStringToInt(params.system_name, var_id)) {
-			Output::Warning("ShowStringPic: Bad system name arg (id={}, arg={})", pic_id, components[2]);
-			return true;
-		}
-
-		params.system_name = Main_Data::game_strings->GetWithMode(
-			params.system_name, mode, var_id, *Main_Data::game_variables
-		);
-	}
-
-	text.font_name = components[3];
-	mode = delims[2] - 1;
-	if (mode > 0) {
-		if (!ManiacPatch::DecodeStringToInt(text.font_name, var_id)) {
-			Output::Warning("ShowStringPic: Bad font name arg (id={}, arg={})", pic_id, components[3]);
-			return true;
-		}
-
-		text.font_name = Main_Data::game_strings->GetWithMode(
-			text.font_name, mode, var_id, *Main_Data::game_variables
-		);
-	}
-
-	params.texts = {text};
-
-	bool async_wait;
-	Main_Data::game_windows->Create(pic_id, params, async_wait);
-
-	if (async_wait) {
-		_async_op = AsyncOp::MakeYield();
-	}
-
-	return true;
-}
 
 bool Game_Interpreter::CommandManiacGetPictureInfo(lcf::rpg::EventCommand const& com) {
 	if (!Player::IsPatchManiac()) {
 		return true;
 	}
 
-	int pic_id = ValueOrVariableBitfield(com.parameters[0], 0, com.parameters[3]);
-	if (pic_id <= 0) {
-		Output::Warning("ManiacGetPictureInfo: Invalid picture ID {}", pic_id);
-		return true;
-	}
+	const auto parameter = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	const uint32_t modes = static_cast<uint32_t>(parameter(0));
+	const auto number = [&](int index) -> int32_t {
+		const int mode = (modes >> ((index - 3) * 4)) & 15;
+		return mode == 0 ? parameter(index) : mode == 1
+			? ReadVariable(parameter(index)) : ReadVariableIndirect(parameter(index));
+	};
+	int pic_id = number(3);
+	if ((pic_id <= 0 || pic_id > Main_Data::game_pictures->GetMaxPictureId()))
+		Output::Error("GetPictureInfo: Invalid picture ID {}", pic_id);
+	auto& pic = Main_Data::game_pictures->GetPicture(pic_id);
 
-	auto* picture = Main_Data::game_pictures->GetPicturePtr(pic_id);
-
-	int info_type = com.parameters[1];
-
-	auto error_handler = lcf::makeScopeGuard([&]() {
-		if (info_type != 3) {
-			// In case of missing image the non-pixel functions set the
-			// output variables to 0
-			Main_Data::game_variables->Set(com.parameters[4], 0);
-			Main_Data::game_variables->Set(com.parameters[5], 0);
-			Main_Data::game_variables->Set(com.parameters[6], 0);
-			Main_Data::game_variables->Set(com.parameters[7], 0);
-
-			for (int i = 4; i <= 7; ++i) {
-				Game_Map::SetNeedRefreshForVarChange(com.parameters[i]);
-			}
-		}
-	});
-
-	if (!picture || !picture->Exists()) {
-		// Disabled as this command can be used to check whether a picture
-		// exists, making this diagnostic very spammy
-		//Output::Debug("ManiacGetPictureInfo: Picture {} does not exist", pic_id);
-		return true;
-	}
-
-	if (picture->IsRequestPending()) {
+	if (pic.IsRequestPending()) {
 		// Cannot do anything useful here without the dimensions
-		error_handler.Dismiss();
-		picture->MakeRequestImportant();
+		pic.MakeRequestImportant();
 		_async_op = AsyncOp::MakeYieldRepeat();
 		return true;
 	}
 
-	if (!picture->sprite) {
-		Output::Debug("ManiacGetPictureInfo: Picture {} has no sprite", pic_id);
+	const auto& data = pic.data;
+	if (parameter(1) == 3) {
+		const int x = number(4), y = number(5), width = number(6), height = number(7);
+		const int32_t destination = number(8);
+		const int64_t count = static_cast<int64_t>(width) * height;
+		if (width <= 0 || height <= 0 || count > INT32_MAX || !pic.sprite || !pic.sprite->GetBitmap()) return true;
+		auto& sprite = *pic.sprite;
+		const int frame_width = sprite.GetFrameWidth(), frame_height = sprite.GetFrameHeight();
+		const int left = std::max(x, 0), top = std::max(y, 0);
+		const int64_t right = std::min(static_cast<int64_t>(x) + width, static_cast<int64_t>(frame_width));
+		const int64_t bottom = std::min(static_cast<int64_t>(y) + height, static_cast<int64_t>(frame_height));
+		// A wholly clipped rectangle does not allocate or change the destination.
+		if (right <= left || bottom <= top) return true;
+		const bool processed = (parameter(2) & 1) != 0;
+		auto bitmap = pic.GetManiacReadBitmap(processed);
+		if (!bitmap) return true;
+		std::vector<int32_t> values(static_cast<size_t>(count), 0);
+		for (int64_t sy = top; sy < bottom; ++sy) {
+			for (int64_t sx = left; sx < right; ++sx) {
+				const auto color = pic.ReadManiacPixel(*bitmap, processed, static_cast<int>(sx), static_cast<int>(sy));
+				uint32_t pixel = (uint32_t(color.red) << 16) | (uint32_t(color.green) << 8) | color.blue;
+				if (!(parameter(2) & 2)) pixel |= uint32_t(color.alpha) << 24;
+				values[static_cast<size_t>((sy - y) * width + sx - x)] = static_cast<int32_t>(pixel);
+			}
+		}
+		const size_t first = static_cast<size_t>(std::abs(static_cast<int64_t>(destination)));
+		if (destination < 0) {
+			const auto* frame = GetFramePtr();
+			auto* state = Main_Data::game_maniac_self_variables.get();
+			auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope,
+				frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (!bank) Output::Error("GetPictureInfo: Self destination requires current self context.");
+			bank->numbers.resize(std::max(bank->numbers.size(), first + values.size() + 1));
+			std::copy(values.begin(), values.end(), bank->numbers.begin() + first);
+		} else {
+			Main_Data::game_variables->EnsureSize(first + values.size());
+			if (destination == 0) {
+				*Main_Data::game_variables->GetManiacWritable(0) = values[0];
+				std::copy(values.begin() + 1, values.end(), Main_Data::game_variables->GetManiacWritable(1));
+			} else {
+				std::copy(values.begin(), values.end(), Main_Data::game_variables->GetManiacWritable(destination));
+			}
+		}
 		return true;
 	}
 
-	error_handler.Dismiss();
-
-	auto* sprite = picture->sprite.get();
-	sprite->RefreshPictureState();
-
-	const auto& data = picture->data;
-
-	// Type 3: Pixel Data Extraction
-	if (info_type == 3) {
-		auto bitmap = sprite->GetBitmap();
-		// Determine Spritesheet frame
-		auto src_rect = sprite->GetSrcRect();
-
-		// Packing: x pos, y pos, width, height, var_id
-		int pic_x = ValueOrVariableBitfield(com.parameters[0], 1, com.parameters[4]);
-		int pic_y = ValueOrVariableBitfield(com.parameters[0], 2, com.parameters[5]);
-		int pic_w = ValueOrVariableBitfield(com.parameters[0], 3, com.parameters[6]);
-		int pic_h = ValueOrVariableBitfield(com.parameters[0], 4, com.parameters[7]);
-		int dst_var_id = ValueOrVariableBitfield(com.parameters[0], 5, com.parameters[8]);
-
-		bool apply_effects = (com.parameters[2] & 1) != 0;
-		// Bit 0: Ignore Alpha (return 0x00RRGGBB instead of 0xFFRRGGBB)
-		bool ignore_alpha = (com.parameters[2] & 2) != 0;
-
-		Rect frame_rect = src_rect;
-		frame_rect.width = pic_w;
-		frame_rect.height = pic_h;
-		frame_rect.x += pic_x;
-		frame_rect.y += pic_y;
-
-		if (apply_effects && sprite->IsSpriteEffectActive()) {
-			// .dynamic: Reflect color tone, flash, and other effects
-			bitmap = sprite->RefreshBitmap();
-		}
-
-		if (!ManiacPatch::WritePixelsFromBitmapToVariable(*bitmap, frame_rect, dst_var_id, ignore_alpha, *Main_Data::game_variables)) {
-			return true;
-		}
-
-		Game_Map::SetNeedRefresh(true);
-		return true;
-	}
-
-	// Logic for Info Types 0, 1, 2
+	const int type = parameter(1);
+	const bool active = pic.sprite && pic.sprite->GetBitmap();
+	if ((type < 0 || type > 2) && !(type < 3 && !active)) return true;
 	int x = 0;
 	int y = 0;
-	int width = sprite->GetWidth();
-	int height = sprite->GetHeight();
+	int width = active ? pic.sprite->GetFrameWidth() : 0;
+	int height = active ? pic.sprite->GetFrameHeight() : 0;
 
-	switch (info_type) {
+	if (active) switch (type) {
 		case 0:
-			x = Utils::RoundTo<int>(data.current_x);
-			y = Utils::RoundTo<int>(data.current_y);
+			x = ManiacPicture::Nearest(data.current_x);
+			y = ManiacPicture::Nearest(data.current_y);
 			break;
 		case 1:
-			x = Utils::RoundTo<int>(data.current_x);
-			y = Utils::RoundTo<int>(data.current_y);
-			width = Utils::RoundTo<int>(width * data.current_magnify / 100.0);
-			height = Utils::RoundTo<int>(height * data.maniac_current_magnify_height / 100.0);
+			x = ManiacPicture::Nearest(data.current_x);
+			y = ManiacPicture::Nearest(data.current_y);
+			width = ManiacPicture::Nearest(width * (data.current_magnify / 100.0));
+			height = ManiacPicture::Nearest(height * (data.maniac_current_magnify_height / 100.0));
 			break;
 		case 2:
-			x = Utils::RoundTo<int>(data.finish_x);
-			y = Utils::RoundTo<int>(data.finish_y);
-			width = Utils::RoundTo<int>(width * data.finish_magnify / 100.0);
-			height = Utils::RoundTo<int>(height * data.maniac_finish_magnify_height / 100.0);
+			x = ManiacPicture::Nearest(data.finish_x);
+			y = ManiacPicture::Nearest(data.finish_y);
+			width = ManiacPicture::Nearest(width * (data.finish_magnify / 100.0));
+			height = ManiacPicture::Nearest(height * (data.maniac_finish_magnify_height / 100.0));
 			break;
-		default:
-			Output::Warning("ManiacGetPictureInfo: Unknown info type {}", info_type);
 	}
 
 	switch (com.parameters[2]) {
-		case 0:
-			// X/Y is center
-			break;
 		case 1:
 			// X/Y is top-left corner
 			x -= (width / 2);
@@ -4952,18 +6621,29 @@ bool Game_Interpreter::CommandManiacGetPictureInfo(lcf::rpg::EventCommand const&
 			height += y;
 			break;
 		}
-		default:
-			Output::Warning("ManiacGetPictureInfo: Unknown origin {}", com.parameters[2]);
 	}
 
-	Main_Data::game_variables->Set(com.parameters[4], x);
-	Main_Data::game_variables->Set(com.parameters[5], y);
-	Main_Data::game_variables->Set(com.parameters[6], width);
-	Main_Data::game_variables->Set(com.parameters[7], height);
+	const auto write_number = [&](int32_t id, int32_t value) {
+		if (id == 0) return;
+		if (id > 0) {
+			Main_Data::game_variables->Set(id, value);
+		} else {
+			const auto* frame = GetFramePtr();
+			auto* state = Main_Data::game_maniac_self_variables.get();
+			auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope,
+				frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (!bank) Output::Error("GetPictureInfo: Self destination requires current self context.");
+			const size_t slot = static_cast<size_t>(-static_cast<int64_t>(id));
+			bank->numbers.resize(std::max(bank->numbers.size(), slot + 2));
+			bank->numbers[slot] = value;
+		}
+	};
+	write_number(parameter(4), x);
+	write_number(parameter(5), y);
+	write_number(parameter(6), width);
+	write_number(parameter(7), height);
 
-	for (int i = 4; i <= 7; ++i) {
-		Game_Map::SetNeedRefreshForVarChange(com.parameters[i]);
-	}
+	Game_Map::RefreshAfterManiacChange();
 
 	return true;
 }
@@ -4972,124 +6652,184 @@ bool Game_Interpreter::CommandManiacControlVarArray(lcf::rpg::EventCommand const
 	if (!Player::IsPatchManiac()) {
 		return true;
 	}
-
-	int op = com.parameters[0];
-	int mode = com.parameters[1];
-
-	int target_a = ValueOrVariableBitfield(mode, 0, com.parameters[2]);
-	int length = ValueOrVariableBitfield(mode, 1, com.parameters[3]);
-	int target_b = ValueOrVariableBitfield(mode, 2, com.parameters[4]);
-	int last_target_a = target_a + length - 1;
-
-	if (target_a < 1 || length <= 0) {
-		return true;
-	}
-
-	switch (op) {
-		case 0: {
-			// Copy, assigns left to right, the others apply right to left
-			int last_target_b = target_b + length - 1;
-			Main_Data::game_variables->SetArray(target_b, last_target_b, target_a);
-			break;
+	const auto parameter = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	const auto negative_abs = [](int32_t value) -> int32_t {
+		const uint32_t bits = value < 0 ? static_cast<uint32_t>(value) : uint32_t{0} - static_cast<uint32_t>(value);
+		int32_t result;
+		std::memcpy(&result, &bits, sizeof(result));
+		return result;
+	};
+	const auto negate32 = [](int32_t value) -> int32_t {
+		const uint32_t bits = uint32_t{0} - static_cast<uint32_t>(value);
+		int32_t result;
+		std::memcpy(&result, &bits, sizeof(result));
+		return result;
+	};
+	const auto numeric = [&](int32_t raw, int mode) -> int32_t {
+		return mode == 0 ? raw : mode == 1 ? ReadVariable(raw) : ReadVariableIndirect(raw);
+	};
+	const auto address = [&](int32_t raw, int mode) -> int32_t {
+		if (mode == 0) return raw;
+		if (mode == 1) {
+			const int32_t value = ReadVariable(raw);
+			return raw < 0 ? negative_abs(value) : value;
 		}
+		const int32_t first = raw < 0 ? negative_abs(ReadVariable(raw)) : ReadVariable(raw);
+		const int32_t second = ReadVariable(first);
+		return first < 0 ? negative_abs(second) : second;
+	};
+	const int operation = parameter(0);
+	const uint32_t modes = static_cast<uint32_t>(parameter(1));
+	const int32_t base = address(parameter(2), modes & 15);
+	const int32_t count = numeric(parameter(3), (modes >> 4) & 15);
+	if (base == 0 || count <= 0 || operation < 0 || operation > 22) return true;
+	const bool needs_array = operation == 0 || operation == 1 ||
+		(operation >= 6 && operation <= 19) || operation == 22;
+	const int32_t rhs = needs_array ? address(parameter(4), (modes >> 8) & 15)
+		: (operation == 5 || operation == 20 ? numeric(parameter(4), (modes >> 8) & 15) : 0);
+	const bool prepare_before_zero_rhs = operation == 0 || operation == 1 || operation == 22;
+	if (needs_array && rhs == 0 && !prepare_before_zero_rhs) return true;
+	const auto* frame = GetFramePtr();
+	auto* state = Main_Data::game_maniac_self_variables.get();
+	Game_ManiacSelfVariables::Bank* bank = nullptr;
+	const auto prepare = [&](int32_t first) -> bool {
+		const int64_t last = std::abs(static_cast<int64_t>(first)) + count;
+		// Prepare the same signed-address range as the variable accessors. A
+		// historical one-million cutoff silently rejected ordinary existing banks.
+		if (last >= std::numeric_limits<int32_t>::max()) {
+			Output::Warning("ManiacControlVarArray: Array exceeds signed address range");
+			return false;
+		}
+		if (first < 0) {
+			if (!bank && frame && state) {
+				bank = state->Ensure(frame->easyrpg_self_scope,
+					frame->easyrpg_self_map_id, frame->easyrpg_self_event_id);
+			}
+			if (!bank) return false;
+			bank->numbers.resize(std::max(bank->numbers.size(), static_cast<size_t>(last + 1)));
+		} else {
+			Main_Data::game_variables->GetManiacWritable(static_cast<int>(last + 1));
+		}
+		return true;
+	};
+	if (!prepare(base)) return true;
+	if (needs_array && rhs == 0) return true;
+	if (needs_array && !prepare(rhs)) return true;
+	const auto pointer = [&](int32_t first) -> int32_t* {
+		const int64_t physical = std::abs(static_cast<int64_t>(first));
+		return first < 0 ? &bank->numbers[static_cast<size_t>(physical)]
+			: Main_Data::game_variables->GetManiacWritable(static_cast<int>(physical));
+	};
+	int32_t* a = pointer(base);
+	int32_t* b = needs_array ? pointer(rhs) : nullptr;
+	if (!a || (needs_array && !b)) return true;
+	const auto assign_arithmetic = [&](int32_t old, int32_t value) -> int32_t {
+		int64_t result = 0;
+		switch (operation) {
+			case 6: result = static_cast<int64_t>(old) + value; break;
+			case 7: result = static_cast<int64_t>(old) - value; break;
+			case 8: result = static_cast<int64_t>(old) * value; break;
+			case 9: result = static_cast<int64_t>(old) / (value == 0 ? 1 : value); break;
+			case 10: result = static_cast<int64_t>(old) % (value == 0 ? 1 : value); break;
+			case 11: return old | value;
+			case 12: return old & value;
+			case 13: return old ^ value;
+			case 14: {
+				const uint32_t bits = static_cast<uint32_t>(old) << (static_cast<uint32_t>(value) & 31);
+				int32_t out; std::memcpy(&out, &bits, sizeof(out)); return out;
+			}
+			case 15: {
+				const uint32_t bits = static_cast<uint32_t>(old) >> (static_cast<uint32_t>(value) & 31);
+				int32_t out; std::memcpy(&out, &bits, sizeof(out)); return out;
+			}
+		}
+		return static_cast<int32_t>(std::clamp(result,
+			static_cast<int64_t>(Main_Data::game_variables->GetMinValue()),
+			static_cast<int64_t>(Main_Data::game_variables->GetMaxValue())));
+	};
+	switch (operation) {
+		case 0: std::memmove(b, a, static_cast<size_t>(count) * sizeof(int32_t)); break;
 		case 1:
-			// Swap
-			Main_Data::game_variables->SwapArray(target_a, last_target_a, target_b);
+			for (int i = 0; i < count; ++i) std::swap(a[i], b[i]);
 			break;
 		case 2:
-			// Sort asc
-			Main_Data::game_variables->SortRange(target_a, last_target_a, true);
-			break;
 		case 3:
-			// Sort desc
-			Main_Data::game_variables->SortRange(target_a, last_target_a, false);
+			if (base < 0) {
+				Output::Warning("ManiacControlVarArray: Unsafe native self sort skipped");
+				return true;
+			}
+			if (operation == 2) std::sort(a, a + count);
+			else std::sort(a, a + count, std::greater<int32_t>());
 			break;
 		case 4:
-			// Shuffle
-			Main_Data::game_variables->ShuffleRange(target_a, last_target_a);
+			for (int i = count; i > 0; --i) {
+				const int j = static_cast<int>((static_cast<uint64_t>(Main_Data::NextManiacRandom()) * i) >> 32);
+				std::swap(a[i - 1], a[j]);
+			}
 			break;
-		case 5:
-			// Enumerate (target_b is a single value here, not an array)
-			Main_Data::game_variables->EnumerateRange(target_a, last_target_a, target_b);
-			break;
-		case 6:
-			// Add
-			Main_Data::game_variables->AddArray(target_a, last_target_a, target_b);
-			break;
-		case 7:
-			// Sub
-			Main_Data::game_variables->SubArray(target_a, last_target_a, target_b);
-			break;
-		case 8:
-			// Mul
-			Main_Data::game_variables->MultArray(target_a, last_target_a, target_b);
-			break;
-		case 9:
-			// Div
-			Main_Data::game_variables->DivArray(target_a, last_target_a, target_b);
-			break;
-		case 10:
-			// Mod
-			Main_Data::game_variables->ModArray(target_a, last_target_a, target_b);
-			break;
-		case 11:
-			// OR
-			Main_Data::game_variables->BitOrArray(target_a, last_target_a, target_b);
-			break;
-		case 12:
-			// AND
-			Main_Data::game_variables->BitAndArray(target_a, last_target_a, target_b);
-			break;
-		case 13:
-			// XOR
-			Main_Data::game_variables->BitXorArray(target_a, last_target_a, target_b);
-			break;
-		case 14:
-			// Shift left
-			Main_Data::game_variables->BitShiftLeftArray(target_a, last_target_a, target_b);
-			break;
-		case 15:
-			// Shift right
-			Main_Data::game_variables->BitShiftRightArray(target_a, last_target_a, target_b);
-			break;
-		case 16: {
-			// Dereference
-			// Argument order is swapped, left is what to deref and right where to assign to
-			int last_target_b = target_b + length - 1;
-			Main_Data::game_variables->DerefArray(target_b, last_target_b, target_a);
+		case 5: {
+			uint32_t value = static_cast<uint32_t>(rhs);
+			for (int i = 0; i < count; ++i) {
+				std::memcpy(&a[i], &value, sizeof(value));
+				++value;
+			}
 			break;
 		}
+		case 6: case 7: case 8: case 9: case 10:
+		case 11: case 12: case 13: case 14: case 15:
+			for (int i = 0; i < count; ++i) a[i] = assign_arithmetic(a[i], b[i]);
+			break;
+		case 16:
+			for (int i = 0; i < count; ++i) {
+				const int32_t reference = base < 0 ? negate32(a[i]) : a[i];
+				b[i] = ReadVariable(reference);
+			}
+			return true;
 		case 17:
-			// Sort asc sync
-			Main_Data::game_variables->SortSyncRange(target_a, last_target_a, target_b, true);
+		case 18: {
+			const auto compare = [&](int32_t left, int32_t right) {
+				return operation == 17 ? left < right : left > right;
+			};
+			const auto paired_swap = [&](int left, int right) {
+				std::swap(a[left], a[right]);
+				std::swap(b[left], b[right]);
+			};
+			const auto sort = [&](const auto& recurse, int left, int right) -> void {
+				while (left < right) {
+					int low = left, high = right;
+					const int32_t pivot = a[left + (right - left) / 2];
+					while (low <= high) {
+						while (low <= right && compare(a[low], pivot)) ++low;
+						while (high >= left && compare(pivot, a[high])) --high;
+						if (low <= high) paired_swap(low++, high--);
+					}
+					if (left < high) recurse(recurse, left, high);
+					left = low;
+				}
+			};
+			sort(sort, 0, count - 1);
 			break;
-		case 18:
-			// Sort desc sync
-			Main_Data::game_variables->SortSyncRange(target_a, last_target_a, target_b, false);
-			break;
+		}
 		case 19:
-			// Shuffle sync
-			Main_Data::game_variables->ShuffleSyncRange(target_a, last_target_a, target_b);
+			for (int i = count; i > 0; --i) {
+				const int j = static_cast<int>((static_cast<uint64_t>(Main_Data::NextManiacRandom()) * i) >> 32);
+				std::swap(a[i - 1], a[j]);
+				std::swap(b[i - 1], b[j]);
+			}
 			break;
 		case 20:
-			// Repeat / Fill
-			// target_b evaluates to the scalar value in Repeat
-			Main_Data::game_variables->SetRange(target_a, last_target_a, target_b);
+			std::fill(a, a + count, rhs);
 			break;
 		case 21:
-			// Reverse
-			Main_Data::game_variables->ReverseRange(target_a, last_target_a);
-			break;
+			std::reverse(a, a + count);
+			return true;
 		case 22:
-			// Copy From (effectively SetArray mirrored)
-			Main_Data::game_variables->SetArray(target_a, last_target_a, target_b);
+			std::memmove(a, b, static_cast<size_t>(count) * sizeof(int32_t));
 			break;
-		default:
-			Output::Warning("ManiacControlVarArray: Unknown operation {}", op);
 	}
-
-	Game_Map::SetNeedRefresh(true);
-
+	Game_Map::RefreshAfterManiacChange();
 	return true;
 }
 
@@ -5126,8 +6866,500 @@ bool Game_Interpreter::CommandManiacKeyInputProcEx(lcf::rpg::EventCommand const&
 		Output::Warning("Maniac KeyInputProcEx: Joypad not supported");
 	}
 
-	Game_Map::SetNeedRefresh(true);
+	Game_Map::RefreshAfterManiacChange();
 
+	return true;
+}
+
+bool Game_Interpreter::CommandManiacEditPicture(lcf::rpg::EventCommand const& com) {
+	if (!Player::IsPatchManiac()) return true;
+	const auto parameter = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	const uint32_t modes = parameter(0);
+	const auto numeric = [&](size_t index) -> int32_t {
+		const int mode = (modes >> (4 * (index - 1))) & 15;
+		const int32_t raw = parameter(index);
+		return mode == 0 ? raw : mode == 1 ? ReadVariable(raw) : ReadVariableIndirect(raw);
+	};
+	const int pic_id = numeric(1), x = numeric(2), y = numeric(3);
+	const int width = numeric(4), height = numeric(5);
+	int32_t source = parameter(6);
+	const int source_mode = (modes >> 20) & 15;
+	if (source_mode == 1) source = ResolveVariableIndirectAddress(source);
+	else if (source_mode != 0) source = ResolveVariableIndirectAddress(ResolveVariableIndirectAddress(source));
+	if (pic_id <= 0 || pic_id > Main_Data::game_pictures->GetMaxPictureId())
+		Output::Error("ManiacEditPicture: Invalid picture ID {}", pic_id);
+	auto* picture = Main_Data::game_pictures->GetPicturePtr(pic_id);
+	if (!picture) return true;
+	if (picture->IsRequestPending()) {
+		picture->MakeRequestImportant();
+		_async_op = AsyncOp::MakeYieldRepeat();
+		return true;
+	}
+	// Native detaches the selected frame and clears animation even for an empty edit.
+	auto bitmap = picture->GetMutableBitmap(true);
+	if (!bitmap) return true;
+	const int64_t skip_x = x < 0 ? -static_cast<int64_t>(x) : 0;
+	const int64_t skip_y = y < 0 ? -static_cast<int64_t>(y) : 0;
+	// 0x6d60f expands the source stride for a negative X; do not substitute ordinary clipping.
+	const int64_t stride = static_cast<int64_t>(width) + skip_x;
+	const int64_t rows = static_cast<int64_t>(height) + skip_y;
+	const int64_t base = static_cast<int64_t>(source) + skip_x + skip_y * width;
+	if (stride <= 0 || rows <= 0) return true;
+	if (stride > INT32_MAX || rows > INT32_MAX || base < INT32_MIN || base > INT32_MAX) {
+		Output::Warning("ManiacEditPicture: Source rectangle exceeds signed dimensions");
+		return true;
+	}
+	const int64_t count = stride * rows;
+	const int64_t first = std::abs(base), last = first + count;
+	if (count > INT32_MAX || last > INT32_MAX) {
+		Output::Warning("ManiacEditPicture: Source range exceeds signed slot addresses");
+		return true;
+	}
+	// Native 0x8c800 exposes the whole adjusted range before clipping right/bottom.
+	if (base < 0) {
+		const auto* frame = GetFramePtr();
+		auto* state = Main_Data::game_maniac_self_variables.get();
+		auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope, frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+		if (!bank) return true;
+		bank->numbers.resize(std::max(bank->numbers.size(), static_cast<size_t>(last + 1)));
+	} else {
+		Main_Data::game_variables->GetManiacWritable(static_cast<int>(last));
+	}
+	const int dx = std::max(x, 0), dy = std::max(y, 0);
+	const int draw_width = static_cast<int>(std::min(stride, static_cast<int64_t>(bitmap->GetWidth()) - dx));
+	const int draw_height = static_cast<int>(std::min(rows, static_cast<int64_t>(bitmap->GetHeight()) - dy));
+	const int options = parameter(7);
+	for (int py = 0; py < draw_height; ++py) {
+		for (int px = 0; px < draw_width; ++px) {
+			const int64_t slot = first + static_cast<int64_t>(py) * stride + px;
+			uint32_t pixel = slot == 0 ? Main_Data::game_variables->GetManiacRawSlot(0)
+				: ReadVariable(static_cast<int>(base < 0 ? -slot : slot));
+			if (options & 1) pixel |= 0xff000000;
+			else if ((options & 2) && !(pixel & 0xff000000)) continue;
+			bitmap->SetManiacColorAt(dx + px, dy + py, Color(pixel >> 16, pixel >> 8, pixel, pixel >> 24));
+		}
+	}
+	return true;
+}
+
+AsyncOp Game_Interpreter::RunManiacMessageHook(int common_event_id, std::unique_ptr<Game_Interpreter>& invocation) {
+	const auto* event = lcf::ReaderUtil::GetElement(lcf::Data::commonevents, common_event_id);
+	if (!event) Output::Error("Maniac message hook: Invalid common event ID {}", common_event_id);
+	invocation = std::make_unique<Game_Interpreter>(false);
+	auto& hook = *invocation;
+	hook.maniac_message_hook = true;
+	hook.Push<ExecutionType::ManiacHook, EventType::CommonEvent>(event->event_commands, common_event_id);
+	if (!hook.IsRunning()) { invocation.reset(); return {}; }
+	auto& frame = hook._state.stack.back();
+	frame.easyrpg_self_scope = 1;
+	frame.easyrpg_self_map_id = 0;
+	frame.easyrpg_self_event_id = common_event_id;
+	frame.maniac_event_info = 0x28;
+	frame.maniac_event_id = common_event_id;
+	// Each invocation has its own budget. A wait/failed dispatch stops this
+	// invocation; do not spin until completion or consume the caller's budget.
+	hook.Update();
+	const auto operation = hook.GetAsyncOp();
+	if (operation.GetType() != AsyncOp::eYieldRepeat && operation.GetType() != AsyncOp::eYield) invocation.reset();
+	return operation;
+}
+
+AsyncOp Game_Interpreter::ResumeManiacMessageHook(std::unique_ptr<Game_Interpreter>& invocation) {
+	if (!invocation) return {};
+	// Only host acquisition retains an invocation. Script wait/busy/budget
+	// already ended the local slice and never reach this continuation.
+	invocation->Update(false);
+	const auto operation = invocation->GetAsyncOp();
+	if (operation.GetType() != AsyncOp::eYieldRepeat && operation.GetType() != AsyncOp::eYield) invocation.reset();
+	return operation;
+}
+
+bool Game_Interpreter::CommandManiacControlTextProcessing(lcf::rpg::EventCommand const& com) {
+	if (!Player::IsPatchManiac()) return true;
+	const auto parameter = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	const int selector = parameter(0) & 15;
+	int event_id = 0;
+	if (selector == 0) event_id = parameter(2);
+	else if (selector == 1) event_id = ReadVariable(parameter(2));
+	else if (selector == 2) event_id = ReadVariableIndirect(parameter(2));
+	else if (selector >= 3 && selector <= 5) {
+		event_id = selector == 3 ? com.easyrpg_maniac_common_name_cache : 0;
+		if (event_id == 0) {
+			const auto value = selector == 3 ? static_cast<std::string_view>(com.string)
+				: ReadString(selector == 4 ? parameter(2) : ResolveVariableIndirectAddress(parameter(2)));
+			const auto name = Utils::DecodeUTF16(value.substr(0, value.find('\0')), true);
+			for (const auto& candidate : lcf::Data::commonevents) {
+				const auto candidate_name = static_cast<std::string_view>(candidate.name);
+				if (Utils::DecodeUTF16(candidate_name.substr(0, candidate_name.find('\0')), true) == name) {
+					event_id = candidate.ID;
+					break;
+				}
+			}
+			if (selector == 3 && event_id != 0) com.easyrpg_maniac_common_name_cache = event_id;
+		}
+	}
+	Main_Data::game_system->SetManiacMessageHook(event_id, parameter(1),
+		parameter(3), parameter(4), parameter(5), parameter(6));
+	return true;
+}
+
+bool Game_Interpreter::CommandManiacWritePicture(lcf::rpg::EventCommand const& com) {
+	if (!Player::IsPatchManiac()) return true;
+	const auto parameter = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	const uint32_t modes = parameter(0);
+	const int filename_mode = (modes >> 4) & 15;
+	const int string_id = filename_mode == 0 ? 0
+		: filename_mode == 1 ? parameter(3) : ResolveVariableIndirectAddress(parameter(3));
+	std::string filename = filename_mode == 0 ? ToString(com.string) : ToString(ReadString(string_id));
+	const bool filename_present = filename_mode == 0 ? !com.string.empty() : IsManiacStringPresent(string_id);
+	const int picture_mode = modes & 15;
+	const int pic_id = picture_mode == 0 ? parameter(2)
+		: picture_mode == 1 ? ReadVariable(parameter(2)) : ReadVariableIndirect(parameter(2));
+	const auto game_fs = FileFinder::Game();
+	std::error_code path_error;
+	const auto game_path = game_fs.GetFullPath();
+	const auto absolute_root = std::filesystem::absolute(std::filesystem::u8path(game_path.empty() ? "." : game_path), path_error);
+	if (path_error) Output::Error("ManiacWritePicture: Cannot resolve game directory {}", game_path);
+	const auto root = absolute_root.lexically_normal().generic_u8string();
+	const auto prefix = EndsWith(root, '/') ? root : root + "/";
+	// Native appends the suffix before canonicalising and opening the file.
+	filename += ".png";
+	if (!filename_present || Utils::DecodeUTF16(prefix + filename, true).size() >= 1024)
+		Output::Error("ManiacWritePicture: Invalid file name {}", filename);
+	const auto terminator = filename.find('\0');
+	if (terminator != std::string::npos) filename.resize(terminator);
+	const auto canonical_path = FileFinder::MakeCanonical(prefix + filename);
+	if (!StartsWith(canonical_path, prefix) || canonical_path.size() == prefix.size())
+		Output::Error("ManiacWritePicture: Invalid file name {}", filename);
+	// A repeated asynchronous load attempt is still the same file output.
+	if (parameter(1) != 0 && pic_id > 0 && pic_id <= Main_Data::game_pictures->GetMaxPictureId()) {
+		auto* pending = Main_Data::game_pictures->GetPicturePtr(pic_id);
+		if (pending && pending->IsRequestPending()) {
+			pending->MakeRequestImportant();
+			_async_op = AsyncOp::MakeYieldRepeat();
+			return true;
+		}
+	}
+	Output::BeginManiacFileOutput();
+	filename = canonical_path.substr(prefix.size());
+	// Read-only archives/remote resources use the established per-game save filesystem.
+#ifdef EMSCRIPTEN
+	// The browser's writable game mount is temporary; only the save mount persists.
+	const auto output_fs = FileFinder::Save();
+#else
+	const auto output_fs = game_fs.IsFeatureSupported(Filesystem::Feature::Write) ? game_fs : FileFinder::Save();
+#endif
+	const auto directory = FileFinder::GetPathAndFilename(filename).first;
+	if (!directory.empty()) output_fs.MakeDirectory(directory, true);
+	auto stream = output_fs.OpenOutputStream(filename);
+	if (!stream) return true; // Native silently continues when opening fails, before validating the picture.
+	BitmapRef bitmap;
+	bool force_opaque = true;
+	if (parameter(1) == 0) {
+		if (DisplayUi) bitmap = DisplayUi->GetDisplaySurface();
+	} else {
+		if (pic_id <= 0 || pic_id > Main_Data::game_pictures->GetMaxPictureId())
+			Output::Error("ManiacWritePicture: Invalid picture ID {}", pic_id);
+		auto* picture = Main_Data::game_pictures->GetPicturePtr(pic_id);
+		if (picture && picture->sprite) {
+			const bool processed = (parameter(4) & 1) != 0;
+			const auto source = picture->GetManiacReadBitmap(processed);
+			if (!source) return true;
+			const int width = picture->sprite->GetFrameWidth(), height = picture->sprite->GetFrameHeight();
+			if (width <= 0 || height <= 0) return true;
+			bitmap = Bitmap::Create(width, height, true);
+			for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x)
+				bitmap->SetManiacColorAt(x, y, picture->ReadManiacPixel(*source, processed, x, y));
+		}
+		force_opaque = (parameter(4) & 2) != 0;
+	}
+	if (bitmap && !bitmap->WritePNG(stream, true, force_opaque))
+		Output::Warning("ManiacWritePicture: Could not write {}", filename);
+#ifdef EMSCRIPTEN
+	stream.Close();
+	AsyncHandler::SaveFilesystem();
+#endif
+	return true;
+}
+
+bool Game_Interpreter::CommandManiacZoomScreen(lcf::rpg::EventCommand const& com) {
+	if (!Player::IsPatchManiac()) return true;
+	const auto parameter = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	const uint32_t modes = static_cast<uint32_t>(parameter(0));
+	const auto number = [&](int index) -> int32_t {
+		const int mode = (modes >> ((index - 1) * 4)) & 15;
+		const int32_t value = parameter(index);
+		return mode == 0 ? value : mode == 1 ? ReadVariable(value) : ReadVariableIndirect(value);
+	};
+	const int x = number(1);
+	const int y = number(2);
+	const int scale = number(3);
+	const int frames = number(4);
+	const int layer = number(5);
+	const int duration = Main_Data::game_screen->ZoomScreen(x, y, scale, frames, layer);
+	if (parameter(6) != 0) SetupWaitFrames(duration);
+	return true;
+}
+
+bool Game_Interpreter::CommandManiacJavaScript(lcf::rpg::EventCommand const& com) {
+	if (!Player::IsPatchManiac()) return true;
+	const auto parameter = [&com](size_t i) { return i < com.parameters.size() ? com.parameters[i] : 0; };
+	std::string source;
+	if (parameter(0) == 0) {
+		source = ToString(com.string);
+		auto& frame = GetFrame();
+		// Consume the parent and its continuation records in one dispatch.
+		++frame.current_command;
+		while (frame.current_command < static_cast<int>(frame.commands.size())
+			&& frame.commands[frame.current_command].code == static_cast<int>(Cmd::Maniac_JavaScriptContinuation)) {
+			source += "\r\n";
+			source += ToString(frame.commands[frame.current_command++].string);
+		}
+	} else if (parameter(0) == 1 || parameter(0) == 2) {
+		source = ToString(ReadString(parameter(0) == 1 ? parameter(1) : ResolveVariableIndirectAddress(parameter(1))));
+	}
+	Game_ManiacJs::Execute(source, MakeSpan(com.parameters), *this);
+	return true;
+}
+
+bool Game_Interpreter::CommandManiacChangeTroopMember(lcf::rpg::EventCommand const& com) {
+	if (!Player::IsPatchManiac()) return true;
+	auto parameter = [&](size_t i) { return i < com.parameters.size() ? com.parameters[i] : 0; };
+	const auto flags = static_cast<uint32_t>(parameter(0));
+	auto number = [&](size_t i, unsigned nibble) {
+		const auto mode = (flags >> (4 * nibble)) & 0xf;
+		return mode == 0 ? parameter(i) : mode == 1 ? ReadVariable(parameter(i)) : ReadVariableIndirect(parameter(i));
+	};
+	auto& party = *Main_Data::game_enemyparty;
+	const int operation = parameter(1);
+	const int index = number(3, 0);
+	int enemy_id = number(4, 1);
+	if (operation == 2) {
+		party.RemoveEnemies(index, enemy_id);
+		return true;
+	}
+	if (operation < 0 || operation > 3) return true;
+	if ((operation == 1 && index < 0) || (operation == 3 && !party.GetEnemy(index))) {
+		Output::Warning("Maniac Change Troop Member: Invalid index {}", index);
+		return true;
+	}
+	const auto inherit_flags = static_cast<uint32_t>(parameter(2));
+	auto inherits = [&](unsigned nibble) { return ((inherit_flags >> (4 * nibble)) & 0xf) != 0; };
+	const auto* old = operation == 3 ? party.GetEnemy(index) : nullptr;
+	lcf::rpg::TroopMember member;
+	member.ID = party.GetNextTroopMemberId();
+	if (old && inherits(1)) enemy_id = old->GetId();
+	member.enemy_id = enemy_id;
+	member.x = number(5, 2);
+	member.y = number(6, 3);
+	if (Game_Battle::GetBattleCondition() == lcf::rpg::System::BattleCondition_back)
+		member.x = static_cast<int32_t>(320u - static_cast<uint32_t>(member.x));
+	if (old && inherits(2)) member.x = old->GetBattlePosition().x;
+	if (old && inherits(3)) member.y = old->GetBattlePosition().y;
+	// Native 05e6e0 resets Stat to visible after consuming parameter 7.
+	// Only replacement's inherited Stat survives that initialization.
+	member.invisible = old && inherits(4) && old->IsHidden();
+	const bool reversed = old && inherits(5) ? old->IsDirectionFlipped() : number(8, 5) != 0;
+	auto enemy = std::make_unique<Game_Enemy>(&member);
+	enemy->SetDirectionFlipped(reversed);
+	if (old) {
+		const auto mode = (flags >> 24) & 0xf;
+		const int name_id = mode == 1 ? parameter(9) : ResolveVariableIndirectAddress(parameter(9));
+		if (inherits(6)) enemy->SetName(ToString(old->GetName()));
+		else if (mode == 0) {
+			if (!com.string.empty()) enemy->SetName(ToString(com.string));
+		} else if (IsManiacStringPresent(name_id)) enemy->SetName(ToString(ReadString(name_id)));
+	}
+	if (Game_Battle::IsBattleRunning()) {
+		auto sprite = std::make_unique<Sprite_Enemy>(enemy.get());
+		sprite->ResetFixedFacingDirection();
+		sprite->SetVisible(true);
+		enemy->SetBattleSprite(std::move(sprite));
+	}
+	if (operation == 3) party.ReplaceEnemy(index, std::move(enemy));
+	else party.InsertEnemy(operation == 0 ? party.GetBattlerCount() : index, std::move(enemy));
+	return true;
+}
+
+bool Game_Interpreter::CommandManiacConsole(lcf::rpg::EventCommand const& com) {
+	if (!Player::IsPatchManiac()) return true;
+	const auto parameter = [&com](size_t i) { return i < com.parameters.size() ? com.parameters[i] : 0; };
+	const uint32_t modes = parameter(0);
+	const auto number = [&](size_t i) {
+		const auto mode = (modes >> ((i - 1) * 4)) & 15;
+		return mode == 0 ? parameter(i) : mode == 1 ? ReadVariable(parameter(i)) : ReadVariableIndirect(parameter(i));
+	};
+	const auto extract = [&](std::string value, uint32_t options) {
+		value.resize(value.find('\0') == std::string::npos ? value.size() : value.find('\0'));
+		return options & 1 ? Game_Strings::Extract(value, (options & 2) != 0, this) : value;
+	};
+	const int type = number(1);
+	if (type >= 0 && type <= 5 && type != 1) Output::ManiacConsoleOpen();
+	switch (type) {
+	case 0:
+		break;
+	case 1:
+		Output::ManiacConsoleClose();
+		break;
+	case 2: {
+		const uint32_t options = number(2);
+		const auto mode = (modes >> 8) & 15;
+		std::string text = mode == 0 ? ToString(com.string)
+			: ToString(ReadString(mode == 1 ? parameter(3) : ResolveVariableIndirectAddress(parameter(3))));
+		text = extract(std::move(text), options);
+		if (!(options & 4)) text += "\r\n";
+		if (!Output::ManiacConsoleWrite(text)) Output::Warning("Maniac Console: Output unavailable");
+		break;
+	}
+	case 3: {
+		const uint32_t options = number(2);
+		const int id = number(3);
+		std::string text;
+		if (!Output::ManiacConsoleRead(number(4), text)) {
+			Output::Warning("Maniac Console: Line input unavailable on this platform");
+			break;
+		}
+		text = extract(std::move(text), options);
+		if (id >= 0) Main_Data::game_strings->SetManiacRawSlot(id, text, !text.empty());
+		else {
+			if (!Main_Data::game_maniac_self_variables)
+				Main_Data::game_maniac_self_variables = std::make_unique<Game_ManiacSelfVariables>();
+			const auto& frame = GetFrame();
+			auto* bank = Main_Data::game_maniac_self_variables->Ensure(frame.easyrpg_self_scope,
+				frame.easyrpg_self_map_id, frame.easyrpg_self_event_id);
+			const size_t slot = static_cast<size_t>(-static_cast<int64_t>(id));
+			bank->strings.resize(std::max(bank->strings.size(), slot + 1));
+			bank->strings[slot] = lcf::DBString(text);
+			Game_ManiacSelfVariables::SetStringPresence(bank, slot, !text.empty());
+		}
+		break;
+	}
+	case 4:
+		if (!Output::ManiacConsoleColor(number(2), number(3), number(4)))
+			Output::Warning("Maniac Console: Color control unavailable on this platform");
+		break;
+	case 5:
+		if (!Output::ManiacConsoleFocus(number(3) != 0))
+			Output::Warning("Maniac Console: Window focus control unavailable on this platform");
+		break;
+	}
+	return true;
+}
+
+bool Game_Interpreter::CommandManiacDrawTileOnPicture(lcf::rpg::EventCommand const& com) {
+	if (!Player::IsPatchManiac()) return true;
+	const auto parameter = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	const uint32_t modes = parameter(0);
+	const auto numeric = [&](size_t index, int nibble) -> int32_t {
+		const int mode = (modes >> (4 * nibble)) & 15;
+		const int32_t raw = parameter(index);
+		return mode == 0 ? raw : mode == 1 ? ReadVariable(raw) : ReadVariableIndirect(raw);
+	};
+	const int pic_id = numeric(1, 0);
+	const int x = numeric(2, 1), y = numeric(3, 2);
+	const int width = numeric(4, 3), height = numeric(5, 4);
+	int tileset_id = numeric(10, 6);
+	int time = numeric(11, 7);
+	const bool range = parameter(8) != 0;
+	const int source_mode = (modes >> 20) & 15;
+	int32_t source;
+	if (range) {
+		source = parameter(6);
+		if (source_mode == 1) source = ResolveVariableIndirectAddress(source);
+		else if (source_mode != 0) source = ResolveVariableIndirectAddress(ResolveVariableIndirectAddress(source));
+	} else {
+		source = numeric(6, 5);
+	}
+	if (width <= 0 || height <= 0) return true;
+	if (pic_id <= 0 || pic_id > Main_Data::game_pictures->GetMaxPictureId()) {
+		Output::Error("ManiacDrawTileOnPicture: Invalid picture ID {}", pic_id);
+	}
+	auto* picture = Main_Data::game_pictures->GetPicturePtr(pic_id);
+	if (!picture) return true; // A valid, unused slot has no image backing.
+	if (picture->IsRequestPending()) {
+		picture->MakeRequestImportant();
+		_async_op = AsyncOp::MakeYieldRepeat();
+		return true;
+	}
+	if (!picture->sprite || !picture->sprite->GetBitmap()) return true;
+	const int64_t count = static_cast<int64_t>(width) * height;
+	const int64_t pixel_width = static_cast<int64_t>(width) * 16;
+	const int64_t pixel_height = static_cast<int64_t>(height) * 16;
+	if (count > INT32_MAX || pixel_width > INT32_MAX || pixel_height > INT32_MAX
+			|| static_cast<int64_t>(x) + pixel_width > INT32_MAX
+			|| static_cast<int64_t>(y) + pixel_height > INT32_MAX) {
+		Output::Warning("ManiacDrawTileOnPicture: Rectangle exceeds representable dimensions");
+		return true;
+	}
+	const bool current_chipset = tileset_id <= 0 || tileset_id == Game_Map::GetChipset();
+	if (current_chipset) tileset_id = Game_Map::GetChipset();
+	const auto* tileset = lcf::ReaderUtil::GetElement(lcf::Data::chipsets, tileset_id);
+	BitmapRef chipset;
+	if (tileset) {
+		const auto name = current_chipset ? Game_Map::GetChipsetName() : std::string_view(tileset->chipset_name);
+		auto* request = AsyncHandler::RequestFile("ChipSet", name);
+		request->SetGraphicFile(true);
+		request->SetImportantFile(true);
+		request->Start();
+		if (!request->IsReady()) {
+			_async_op = AsyncOp::MakeYieldRepeat();
+			return true;
+		}
+		chipset = request->IsSuccess() ? Cache::Chipset(name) : Bitmap::Create(480, 256, true);
+	}
+	auto bitmap = picture->GetMutableBitmap();
+	if (!bitmap) return true;
+	const int options = parameter(7);
+	if (options & 2) picture->ClearManiacTileRect(Rect(x, y, static_cast<int>(pixel_width), static_cast<int>(pixel_height)));
+	// Native 3028 clears the unoffset rectangle, then draws into the selected sheet frame.
+	int64_t draw_x = x, draw_y = y;
+	if (picture->NumSpriteSheetFrames() > 1) {
+		const auto& data = picture->data;
+		draw_x += static_cast<int64_t>(data.spritesheet_frame % data.spritesheet_cols) * picture->sprite->GetFrameWidth();
+		draw_y += static_cast<int64_t>(data.spritesheet_frame / data.spritesheet_cols) * picture->sprite->GetFrameHeight();
+	}
+	if (draw_x < INT32_MIN || draw_y < INT32_MIN || draw_x + pixel_width > INT32_MAX || draw_y + pixel_height > INT32_MAX) {
+		Output::Warning("ManiacDrawTileOnPicture: Sheet frame exceeds representable coordinates");
+		return true;
+	}
+	std::vector<int32_t> values(static_cast<size_t>(count), source);
+	if (range) {
+		const int64_t first = std::abs(static_cast<int64_t>(source));
+		// 0x8c800 / 0x8c900 also allocate the zero slot following the requested range.
+		const int64_t last = first + count;
+		if (last > INT32_MAX) {
+			Output::Warning("ManiacDrawTileOnPicture: Source range exceeds signed slot addresses");
+			return true;
+		}
+		if (source < 0) {
+			const auto* frame = GetFramePtr();
+			auto* state = Main_Data::game_maniac_self_variables.get();
+			auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope, frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (!bank) return true;
+			bank->numbers.resize(std::max(bank->numbers.size(), static_cast<size_t>(last + 1)));
+		} else if (last > 0) {
+			Main_Data::game_variables->GetManiacWritable(static_cast<int>(last));
+		}
+		for (int64_t i = 0; i < count; ++i)
+			values[static_cast<size_t>(i)] = first + i == 0 ? Main_Data::game_variables->GetManiacRawSlot(0)
+				: ReadVariable(static_cast<int>(source < 0 ? -first - i : first + i));
+	}
+	if (chipset && tileset) {
+		if (time == -1) time = Main_Data::game_system->GetFrameCounter();
+		TilemapLayer::DrawManiacTileRectangle(*picture, *chipset,
+			Rect(static_cast<int>(draw_x), static_cast<int>(draw_y), width, height), std::move(values),
+			parameter(9) != 0, options, time, tileset->animation_type, tileset->animation_speed, current_chipset);
+	}
 	return true;
 }
 
@@ -5135,36 +7367,53 @@ bool Game_Interpreter::CommandManiacRewriteMap(lcf::rpg::EventCommand const& com
 	if (!Player::IsPatchManiac()) {
 		return true;
 	}
-
-	int mode = com.parameters[0];
-	bool is_replace_range = com.parameters[1] != 0;
-	bool is_upper_layer = com.parameters[2] != 0;
-
-	int tile_index = ValueOrVariableBitfield(mode, 0, com.parameters[3]);
-	int x_start = ValueOrVariableBitfield(mode, 1, com.parameters[4]);
-	int y_start = ValueOrVariableBitfield(mode, 2, com.parameters[5]);
-	int width = ValueOrVariableBitfield(mode, 3, com.parameters[6]);
-	int height = ValueOrVariableBitfield(mode, 4, com.parameters[7]);
-
-	bool disable_autotile = com.parameters[8] != 0;
-
-	Scene_Map* scene = (Scene_Map*)Scene::Find(Scene::Map).get();
-	if (!scene)
-		return true;
-
-	for (auto y = y_start; y < y_start + height; ++y) {
-		for (auto x = x_start; x < x_start + width; ++x) {
-			int tid = tile_index;
-			if (is_replace_range) {
-				// Calculate offset based on row-major order
-				int var_offset = (y - y_start) * width + (x - x_start);
-				tid = Main_Data::game_variables->Get(tile_index + var_offset);
-			}
-
-			if (is_upper_layer) {
-				scene->spriteset->ReplaceUpAt(x, y, tid);
+	const bool range = (com.parameters[1] & 1) != 0;
+	const uint32_t modes = com.parameters[0];
+	const auto operand = [&](int field, int shift) {
+		const int mode = (modes >> (shift * 4)) & 0xf;
+		return mode == 0 ? com.parameters[field] : mode == 1
+			? ReadVariable(com.parameters[field]) : ReadVariableIndirect(com.parameters[field]);
+	};
+	// Native resolves the rectangle, and rejects empty sizes, before the source.
+	const int x_start = operand(4, 1), y_start = operand(5, 2);
+	const int width = operand(6, 3), height = operand(7, 4);
+	if (width <= 0 || height <= 0) return true;
+	const int source_mode = modes & 0xf;
+	const int source = range ? (source_mode == 0 ? com.parameters[3] : source_mode == 1
+		? ResolveVariableIndirectAddress(com.parameters[3]) : ReadVariableIndirect(com.parameters[3])) : operand(3, 0);
+	uint32_t source_index = static_cast<uint32_t>(std::abs(static_cast<int64_t>(source)));
+	const bool upper = (com.parameters[2] & 1) != 0;
+	const bool disable_autotile = com.parameters[8] != 0;
+	auto* scene = static_cast<Scene_Map*>(Scene::Find(Scene::Map).get());
+	const int map_width = Game_Map::GetTilesX(), map_height = Game_Map::GetTilesY();
+	if (map_width <= 0 || map_height <= 0) return true;
+	for (int row = 0; row < height; ++row) {
+		for (int column = 0; column < width; ++column, ++source_index) {
+			// Consume each source immediately, even for a skipped destination.
+			const int id = static_cast<int32_t>(source < 0 ? 0u - source_index : source_index);
+			int tile = range ? ReadVariable(id) : source;
+			int x = static_cast<int32_t>(static_cast<uint32_t>(x_start) + column);
+			int y = static_cast<int32_t>(static_cast<uint32_t>(y_start) + row);
+			if (Game_Map::LoopHorizontal()) x = Utils::PositiveModulo(x, map_width);
+			if (Game_Map::LoopVertical()) y = Utils::PositiveModulo(y, map_height);
+			if (!Game_Map::IsValid(x, y)) continue;
+			if (upper) {
+				if (static_cast<uint32_t>(tile) >= NUM_UPPER_TILES) tile = 0;
+				if (scene && scene->spriteset) scene->spriteset->ReplaceUpAt(x, y, tile);
+				else Game_Map::ReplaceTileAt(x, y, IndexToChipId(tile + BLOCK_F_INDEX), 1);
+			} else if (!range && disable_autotile) {
+				// The fixed native single/lower/direct branch stores startY,
+				// not the converted source tile, in its uint16 map cell.
+				const auto raw_tile = static_cast<uint16_t>(y_start);
+				if (scene && scene->spriteset) scene->spriteset->ReplaceDownTileAt(x, y, raw_tile, true);
+				else Game_Map::ReplaceTileAt(x, y, raw_tile, 0);
 			} else {
-				scene->spriteset->ReplaceDownAt(x, y, tid, disable_autotile);
+				if (static_cast<uint32_t>(tile) >= NUM_LOWER_TILES) tile = NUM_LOWER_TILES - 1;
+				// The fixed 250921 lower table stores 3074 for animated index 4.
+				// Its renderer groups both IDs alike, but retain the native raw cell.
+				const int raw_tile = tile == 4 ? 3074 : IndexToChipId(tile);
+				if (scene && scene->spriteset) scene->spriteset->ReplaceDownTileAt(x, y, raw_tile, disable_autotile);
+				else if (disable_autotile) Game_Map::ReplaceTileAt(x, y, raw_tile, 0);
 			}
 		}
 	}
@@ -5177,158 +7426,203 @@ bool Game_Interpreter::CommandManiacControlGlobalSave(lcf::rpg::EventCommand con
 		return true;
 	}
 
-	int operation = com.parameters[0];
+	const auto param = [&](size_t i) { return i < com.parameters.size() ? com.parameters[i] : 0; };
+	int operation = param(0);
 
 	if (operation == 0) {
-		// Open: Fill Global Save with data from Save.lgs
-		// Does nothing when already opened
 		ManiacPatch::GlobalSave::Load();
 	} else if (operation == 1) {
-		// Close
-		// Marks the file as closed and does nothing
 		ManiacPatch::GlobalSave::Close();
 	} else if (operation == 2 || operation == 3) {
-		// 2: Save (write to file)
-		// 3: Save and Close
 		ManiacPatch::GlobalSave::Save(operation == 3);
 	} else if (operation == 4 || operation == 5) {
 		// Reload the file when it was already closed
 		ManiacPatch::GlobalSave::Load();
 
-		int type = com.parameters[2];
-		int game_state_idx = ValueOrVariableBitfield(com.parameters[1], 0, com.parameters[3]);
-		int global_save_idx = ValueOrVariableBitfield(com.parameters[1], 1, com.parameters[4]);
-		int length = ValueOrVariableBitfield(com.parameters[1], 2, com.parameters[5]);
-
-		if (operation == 4) {
-			// Copy from global save to game state
-			for (int i = 0; i < length; ++i) {
-				if (type == 0) {
-					Main_Data::game_switches->Set(game_state_idx, Main_Data::game_switches_global->Get(global_save_idx));
-				} else if (type == 1) {
-					Main_Data::game_variables->Set(game_state_idx, Main_Data::game_variables_global->Get(global_save_idx));
-				}
-				++game_state_idx;
-				++global_save_idx;
-			}
-
-			Game_Map::SetNeedRefresh(true);
-		} else {
-			// Copy from game state to global save
-			for (int i = 0; i < length; ++i) {
-				if (type == 0) {
-					Main_Data::game_switches_global->Set(global_save_idx, Main_Data::game_switches->Get(game_state_idx));
-				} else if (type == 1) {
-					Main_Data::game_variables_global->Set(global_save_idx, Main_Data::game_variables->Get(game_state_idx));
-				}
-				++game_state_idx;
-				++global_save_idx;
-			}
+		int type = param(2);
+		const auto numeric = [&](int shift, int raw) {
+			const int mode = (param(1) >> (shift * 4)) & 15;
+			return mode == 0 ? raw : mode == 1 ? ReadVariable(raw) : ReadVariableIndirect(raw);
+		};
+		int length = numeric(2, param(5));
+		int game_state_idx;
+		{
+			const int mode = param(1) & 15;
+			game_state_idx = mode == 0 ? param(3) : mode == 1 ? ResolveVariableIndirectAddress(param(3))
+				: ResolveVariableIndirectAddress(ResolveVariableIndirectAddress(param(3)));
 		}
+		int global_save_idx = numeric(1, param(4));
+		if (length <= 0 || game_state_idx == 0 || global_save_idx <= 0) return true;
+		if (type < 0 || type > 2) return true;
+		const uint32_t local_start = game_state_idx < 0 ? 0u - static_cast<uint32_t>(game_state_idx) : game_state_idx;
+		const uint32_t shared_start = global_save_idx;
+		const size_t local_size = local_start + static_cast<uint32_t>(length) + 1u;
+		const size_t shared_size = shared_start + static_cast<uint32_t>(length) + 1u;
+		Game_ManiacSelfVariables::Bank* bank = nullptr;
+		if (game_state_idx < 0) {
+			const auto* frame = GetFramePtr();
+			if (frame && Main_Data::game_maniac_self_variables)
+				bank = Main_Data::game_maniac_self_variables->Ensure(frame->easyrpg_self_scope,
+					frame->easyrpg_self_map_id, frame->easyrpg_self_event_id);
+			if (!bank) return true;
+			if (type == 0) bank->switches.resize(std::max(bank->switches.size(), local_size));
+			else if (type == 1) bank->numbers.resize(std::max(bank->numbers.size(), local_size));
+			else bank->strings.resize(std::max(bank->strings.size(), local_size));
+		} else {
+			// Ordinary global vectors omit their reserved physical slot zero.
+			if (type == 0) Main_Data::game_switches->EnsureSize(local_size - 1);
+			else if (type == 1) Main_Data::game_variables->EnsureSize(local_size - 1);
+			else Main_Data::game_strings->EnsureSize(local_size - 1);
+		}
+		if (type == 0) Main_Data::game_switches_global->EnsureSize(shared_size - 1);
+		else if (type == 1) Main_Data::game_variables_global->EnsureSize(shared_size - 1);
+		else Main_Data::game_strings_global->EnsureSize(shared_size - 1);
+		for (uint32_t i = 0; i < static_cast<uint32_t>(length); ++i) {
+			const uint32_t local = local_start + i, shared = shared_start + i;
+			if (type == 0) {
+				if (operation == 4) {
+					const auto value = Main_Data::game_switches_global->GetManiacRawSlot(shared);
+					if (bank) bank->switches[local] = value;
+					else Main_Data::game_switches->SetManiacRaw(local, value);
+				} else Main_Data::game_switches_global->SetManiacRaw(shared,
+					bank ? bank->switches[local] : Main_Data::game_switches->GetManiacRawSlot(local));
+			} else if (type == 1) {
+				if (operation == 4) {
+					const auto value = Main_Data::game_variables_global->GetManiacRawSlot(shared);
+					if (bank) bank->numbers[local] = value;
+					else *Main_Data::game_variables->GetManiacWritable(local) = value;
+				} else *Main_Data::game_variables_global->GetManiacWritable(shared) =
+					bank ? bank->numbers[local] : Main_Data::game_variables->GetManiacRawSlot(local);
+			} else if (operation == 4) {
+				const auto value = Main_Data::game_strings_global->Get(shared);
+				const bool present = Main_Data::game_strings_global->GetData().count(shared) != 0;
+				if (bank) {
+					bank->strings[local] = lcf::DBString(value);
+					Game_ManiacSelfVariables::SetStringPresence(bank, local, present);
+				} else Main_Data::game_strings->SetManiacRawSlot(local, value, present);
+			} else Main_Data::game_strings_global->SetManiacRawSlot(shared,
+				bank ? static_cast<std::string_view>(bank->strings[local]) : Main_Data::game_strings->Get(local),
+				bank ? Game_ManiacSelfVariables::IsStringPresent(bank, local) : Main_Data::game_strings->IsPresent(local));
+		}
+		// The fixed native copy does not request a map refresh.
+
 	}
 
 	return true;
 }
 
-bool Game_Interpreter::CommandManiacChangePictureId(lcf::rpg::EventCommand const& com) {
-	/*
-		TPC Structure Reference:
-		@pic[target1].setId .move(target2, size) .ignoreError
-		@pic[target1].setId .swap(target2, size) .ignoreError
-		@pic[target1].setId .slide(distance, size) .ignoreError
-
-		Parameters:
-		[0] Operation: 0 = Move, 1 = Swap, 2 = Slide
-		[1] Packing:
-			Bits 0-3: Target 1 Mode (0: Const, 1: Var, 2: Indirect)
-			Bits 4-7: Size Mode (0: Const, 1: Var, 2: Indirect)
-			Bits 8-11: Object 2 / Distance Mode (0: Const, 1: Var, 2: Indirect)
-		[2] Target 1 Value
-		[3] Size Value
-		[4] Object 2 / Distance Value
-		[5] Ignore Error (1 = Ignore)
-	*/
-
-	if (!Player::IsPatchManiac()) {
-		return true;
-	}
-
-	enum class Op {
-		Move,
-		Swap,
-		Slide
+bool Game_Interpreter::CommandManiacChangePictureId(const lcf::rpg::EventCommand& com) {
+	if (!Player::IsPatchManiac()) return true;
+	const auto parameter = [&](size_t index) -> int32_t { return index < com.parameters.size() ? com.parameters[index] : 0; };
+	const uint32_t modes = parameter(1);
+	const auto numeric = [&](int32_t value, unsigned mode) {
+		return mode == 0 ? value : mode == 1 ? ReadVariable(value) : ReadVariableIndirect(value);
 	};
+	const int32_t count = numeric(parameter(3), (modes >> 4) & 15);
+	const int32_t target = numeric(parameter(4), (modes >> 8) & 255);
+	const int32_t source = numeric(parameter(2), modes & 15);
+	Main_Data::game_pictures->ChangeManiacIds(parameter(0), source, count, target, (parameter(5) & 1) != 0);
+	return true;
+}
 
-	int op = com.parameters[0];
-	int from_id = ValueOrVariableBitfield(com, 1, 0, 2);
-	int size = ValueOrVariableBitfield(com, 1, 1, 3);
-	int arg = ValueOrVariableBitfield(com, 1, 2, 4); // Target 2 or Distance
-
-	bool ignore_error = com.parameters.size() > 5 && com.parameters[5] != 0;
-
-	if (size <= 0) {
-		return true;
-	}
-
-	auto& pictures = *Main_Data::game_pictures;
-
-	auto checkValidId = [&](int id, const char* msg) {
-		bool valid = id > 0;
-
-		if (!valid) {
-			auto outmsg = fmt::format("Maniac ChangePictureId {}: Invalid Picture ID {}", msg, id);
-			if (ignore_error) {
-				Output::DebugStr(outmsg);
-			} else {
-				Output::WarningStr(outmsg);
-			}
-		}
-
-		return valid;
+bool Game_Interpreter::CommandManiacControlMediaOption(lcf::rpg::EventCommand const& com) {
+	if (!Player::IsPatchManiac()) return true;
+	const auto parameter = [&](size_t index) -> int32_t {
+		return index < com.parameters.size() ? com.parameters[index] : 0;
 	};
-
-	if (op < 0 || op > 2) {
-		Output::Warning("Maniac ChangePictureId: Unknown operation {}", op);
+	const uint32_t modes = static_cast<uint32_t>(parameter(0));
+	const auto number = [&](int index) -> int32_t {
+		const int mode = (modes >> ((index - 1) * 4)) & 15;
+		return mode == 0 ? parameter(index) : mode == 1
+			? ReadVariable(parameter(index)) : ReadVariableIndirect(parameter(index));
+	};
+	const int operation = number(1), type = number(2);
+	const int32_t value = number(3);
+	if (operation != 0 && operation != 1) return true;
+	if (type < 0 || type > 9) return true;
+	if (!DisplayUi) return true;
+	int32_t result = 0;
+	if (type == 8) {
+		if (operation == 1) {
+			DisplayUi->SetManiacSaveVideoDefaults(value != 0);
+			return true;
+		}
+		result = DisplayUi->GetManiacSaveVideoDefaults();
+	} else if (type == 4) {
+		if (operation == 1) {
+			DisplayUi->SetManiacFullscreenUnevenPixels(value != 0);
+			return true;
+		}
+		result = DisplayUi->GetManiacFullscreenUnevenPixels();
+	} else if (type == 9) {
+		if (operation == 1) {
+			Audio().SetManiacVolume(value);
+			return true;
+		}
+		result = Audio().GetManiacVolume();
+	} else if (type == 0) {
+		if (operation == 1) {
+			if (!DisplayUi->SetManiacScreenMode(value != 0))
+				Output::Warning("Maniac screen mode could not be applied");
+			Graphics::Update();
+			return true;
+		}
+		result = DisplayUi->GetManiacScreenMode();
+	} else if (type == 1) {
+		if (operation == 1) {
+			if (!DisplayUi->SetManiacWindowZoom(std::clamp(value, 1, 4)))
+				Output::Warning("Maniac window zoom could not be applied");
+			Graphics::Update();
+			return true;
+		}
+		result = DisplayUi->GetManiacWindowZoom();
+	} else if (type == 2) {
+		if (operation == 1) {
+			if (!DisplayUi->SetManiacWindowInterpolation(value != 0))
+				Output::Warning("Maniac window interpolation could not be applied");
+			return true;
+		}
+		result = DisplayUi->GetManiacWindowInterpolation();
+	} else if (type == 3) {
+		if (operation == 1) {
+			if (!DisplayUi->SetManiacWindowFit(value != 0))
+				Output::Warning("Maniac window fit could not be applied");
+			Graphics::Update();
+			return true;
+		}
+		result = DisplayUi->GetManiacWindowFit();
+	} else if (type == 5 || type == 6) {
+		if (operation == 1) {
+			DisplayUi->SetManiacFullscreenLayoutOption(type, value != 0);
+			return true;
+		}
+		result = DisplayUi->GetManiacFullscreenLayoutOption(type);
+	} else if (operation == 1) {
+#ifdef _WIN32
+		const auto shown = ConfigEnum::ShowFps::ON;
+#else
+		// Mobile and browser surfaces present the counter inside the game image.
+		const auto shown = ConfigEnum::ShowFps::Overlay;
+#endif
+		DisplayUi->SetShowFps(value != 0 ? shown : ConfigEnum::ShowFps::OFF);
+		Graphics::Update();
 		return true;
+	} else {
+		// Query active display state: menu config can hide an active overlay option.
+		result = DisplayUi->RenderFps() || DisplayUi->ShowFpsOnTitle();
 	}
-
-	auto operation = static_cast<Op>(op);
-
-	if (operation == Op::Slide) {
-		arg = from_id + arg;
+	if (value > 0) {
+		Main_Data::game_variables->Set(value, result);
+	} else if (value < 0) {
+		const auto* frame = GetFramePtr();
+		auto* state = Main_Data::game_maniac_self_variables.get();
+		auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope,
+			frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+		if (!bank) Output::Error("ControlMediaOption: Self destination requires current self context.");
+		const size_t slot = static_cast<size_t>(-static_cast<int64_t>(value));
+		bank->numbers.resize(std::max(bank->numbers.size(), slot + 2));
+		bank->numbers[slot] = result;
 	}
-
-	auto func = (operation == Op::Swap)
-		? &Game_Pictures::SwapPicture
-		: &Game_Pictures::MovePicture;
-
-	for (int i = 0; i < size; ++i) {
-		int idx = i;
-
-		// Handle overlapping ranges
-		if (arg > from_id) {
-			idx = size - 1 - i;
-		}
-
-		int src_id = from_id + idx;
-		int dst_id = arg + idx;
-
-		if (!checkValidId(src_id, (
-			operation == Op::Move ? "Move (Source)" :
-			operation == Op::Swap ? "Swap (Source)" : "Slide (Source)"))) {
-				if (operation == Op::Swap) {
-					// Based on tests swapping with an invalid src is a no-op
-					continue;
-				}
-		}
-
-		checkValidId(dst_id, (
-			operation == Op::Move ? "Move (Dest)" :
-			operation == Op::Swap ? "Swap (Dest)" : "Slide (Dest)"));
-
-		(pictures.*func)(src_id, dst_id);
-	}
-
 	return true;
 }
 
@@ -5337,102 +7631,48 @@ bool Game_Interpreter::CommandManiacSetGameOption(lcf::rpg::EventCommand const& 
 		return true;
 	}
 
-	const auto option_type = com.parameters[1];
-
-	switch (option_type) {
-	case 0: { // .runWhenInactive or .pauseWhenInactive
-		const bool run_when_inactive = (ValueOrVariable(com.parameters[0], com.parameters[2]) != 0);
-
-		if (DisplayUi) {
-			DisplayUi->SetPauseWhenFocusLost(!run_when_inactive);
-		}
+	if (com.parameters.size() < 2) {
+		Main_Data::game_system->SetManiacRunWhenInactive(0);
 		return true;
 	}
-	case 1: { // FatalMix: .fatal fps, testPlayMode, fastForwardText
-		int fps = ValueOrVariable(com.parameters[0], com.parameters[2]); // Game Speed
-		const int test_play_mode = com.parameters[3] & 3; // 0: Keep, 1: Off, 2: On
-		const bool enable_fast_forward_text = (com.parameters[3] & 16) != 0;
+	int operation = com.parameters[1];
+	const auto operand = [&](int index, int mode) {
+		if (index >= static_cast<int>(com.parameters.size())) return int32_t(0);
+		const auto value = com.parameters[index];
+		return mode == 0 ? value : mode == 1 ? ReadVariable(value) : ReadVariableIndirect(value);
+	};
 
-		// Implementation difference: We reset the frame rate when the game ends
-		if (fps > 0) {
-			Game_Clock::SetTargetGameFps(fps);
-		}
-
-		switch (test_play_mode) {
-		case 1:
-			Player::debug_flag = false;
-			break;
+	switch (operation) {
 		case 2:
-			Player::debug_flag = true;
+			Main_Data::game_pictures->SetManiacPictureLimit(operand(2, com.parameters[0]));
+			break;
+		case 4:
+			Main_Data::game_system->SetManiacMessageMouseFlags(operand(2, com.parameters[0]));
+			break;
+		case 5:
+			Main_Data::game_system->SetManiacBattleAlignment(operand(2, com.parameters[0]));
+			break;
+		case 7: {
+			Main_Data::game_system->SetManiacFaceSize(operand(2, com.parameters[0] & 15),
+				operand(3, (com.parameters[0] >> 4) & 15));
 			break;
 		}
+		case 0:
+			Main_Data::game_system->SetManiacRunWhenInactive(com.parameters.size() > 2 ? com.parameters[2] : 0);
+			break;
+		case 1:
+			Main_Data::game_system->SetManiacFps(operand(2, com.parameters[0]),
+				com.parameters.size() > 3, com.parameters.size() > 3 ? com.parameters[3] : 0);
+			break;
+		case 6:
+			Main_Data::game_screen->SetManiacAnimationBufferCount(operand(2, com.parameters[0]));
+			break;
+		default:
+			// Option3 and unknown options consume the raw operand; A0 is ignored.
+			Main_Data::game_system->SetManiacFrameSkip(com.parameters.size() > 2 ? com.parameters[2] : 0);
+	}
 
-		// Implementation difference: We always enable this while in TestPlay mode
-		// This option only configures the behaviour outside of TestPlay
-		Main_Data::game_system->SetFastForwardText(enable_fast_forward_text);
-		return true;
-	}
-	case 2: { // .picLimit limit
-		// Change Picture Limit (noop, we support arbitrary amount of pictures)
-		const int pic_limit = ValueOrVariable(com.parameters[0], com.parameters[2]);
-		Output::Debug("Maniac SetGameOption: Picture Limit set to {}", pic_limit);
-		return true;
-	}
-	case 3: { // .fullFrame, .oneFifth, .oneThird, .oneHalf
-		// Frame Skip
-		const int skip_mode = com.parameters[2];
-		int percentage = 100;
-		switch (skip_mode) {
-			case 1:
-				percentage = 20;
-				break; // 1/5
-			case 2:
-				percentage = 33;
-				break; // 1/3
-			case 3:
-				percentage = 50;
-				break; // 1/2
-		}
-		Player::SetFrameSkip(percentage);
-		return true;
-	}
-	case 4: { // .mouse.disableMsgProcession value
-		// Left Mouse button can continue messages
-		const bool enable_mouse_for_messages = (ValueOrVariable(com.parameters[0], com.parameters[2]) == 0);
-		Main_Data::game_system->SetMessageMouseEnabled(enable_mouse_for_messages);
-		return true;
-	}
-	case 5: { // .btlOrigin position
-		// Battle UI position
-		// 0: center, 1: topLeft, 2: bottomLeft, 3: topRight, 4: bottomRight,
-		// 5: top, 6: bottom, 7: left, 8: right
-		const int battle_origin = com.parameters[2];
-
-		// TODO: This sets the rendering location for the battle scene
-		// Needs modifying all the drawing code in the battle system
-		Output::Warning("Maniac SetGameOption: Reposition Battle UI (position: {}) not implemented.", battle_origin);
-		Main_Data::game_system->SetBattleOrigin(battle_origin);
-		return true;
-	}
-	case 6: { // .animLimit limit
-		// Battle Animation Limit
-		Output::Warning("Maniac SetGameOption: Battle Animation limit not implemented.");
-		return true;
-	}
-	case 7: { // .winFaceSize width, height
-		const int width = ValueOrVariable(com.parameters[0], com.parameters[2]);
-		const int height = ValueOrVariable(com.parameters[0], com.parameters[3]);
-
-		Output::Warning("Maniac SetGameOption: Custom WinFaceSize ({}x{}) not implemented.", width, height);
-		// TODO: Values must be used in OnFaceReady. Maniacs appears to not hardcode 4 faces per line so this needs
-		// further testing
-		Main_Data::game_system->SetMessageFaceSize(width, height);
-		return true;
-	}
-	default:
-		Output::Warning("Maniac SetGameOption: Unknown Operation {}", static_cast<int>(option_type));
-		return true;
-	}
+	return true;
 }
 
 bool Game_Interpreter::CommandManiacControlStrings(lcf::rpg::EventCommand const& com) {
@@ -5464,9 +7704,25 @@ bool Game_Interpreter::CommandManiacControlStrings(lcf::rpg::EventCommand const&
 	//		Flags, such as: extract, hex... There is also an edge case where the last argument of exRep is here
 	//
 	//*parameters 4..n - arguments
-	bool is_range = com.parameters[0] & 1;
-	int string_id_0, string_id_1;
-	DecodeTargetEvaluationMode<false, true, false, true, false>(com, string_id_0, string_id_1);
+	bool db_source_present = false;
+	const int target_mode = com.parameters[0] & 15;
+	const bool is_range = target_mode == 1 || target_mode >= 3;
+	const int string_id_0 = target_mode < 2 ? com.parameters[1] : ResolveVariableIndirectAddress(com.parameters[1]);
+	const int string_id_1 = target_mode == 1 ? com.parameters[2]
+		: target_mode >= 3 ? ResolveVariableIndirectAddress(com.parameters[2]) : string_id_0;
+	const bool self_target = string_id_0 < 0;
+	int64_t first_slot = std::abs(static_cast<int64_t>(string_id_0));
+	int64_t last_slot = first_slot;
+	if (is_range && self_target == (string_id_1 < 0)) {
+		last_slot = std::abs(static_cast<int64_t>(string_id_1));
+		if (last_slot < first_slot) std::swap(first_slot, last_slot);
+	}
+	if (last_slot - first_slot + 1 > INT32_MAX) return true;
+	// Native 8ce30 reserves a global tail even for SELF and no-op targets,
+	// before reading the operation or computing an aliased source.
+	if (last_slot + 1 > INT32_MAX) Output::Error("Failed to create string-variables.");
+	Main_Data::game_strings->SetManiacVectorSize(static_cast<int32_t>(last_slot + 1));
+	if ((com.parameters[3] & 255) == 6 || (com.parameters[3] & 255) > 10) return true;
 
 	int op = (com.parameters[3] >>  0) & 255;
 	int fn = (com.parameters[3] >>  8) & 255;
@@ -5495,61 +7751,138 @@ bool Game_Interpreter::CommandManiacControlStrings(lcf::rpg::EventCommand const&
 
 	std::string str_param = ToString(com.string);
 	std::string result;
+	const auto literal_units = Utils::DecodeUTF16(str_param, true);
+	const auto source_number = [&](int mode, int value) {
+		return mode == 0 ? value : mode == 1 ? ReadVariable(value) : ReadVariableIndirect(value);
+	};
+	const auto get_string_source = [&](int mode, int id) -> std::string_view {
+		return mode == 0 ? std::string_view(str_param)
+			: ReadString(mode == 1 ? id : ResolveVariableIndirectAddress(id));
+	};
+	const auto read_target = [&](int id) {
+		// Direct native arrays include physical global slot0. Whole S operands
+		// continue to use their separate checked lookup through ReadString.
+		return id < 0 ? ReadString(id) : Main_Data::game_strings->GetManiacRawSlot(id);
+	};
+	const auto get_string_source_with_pos = [&](int mode, int id, int& pos) -> std::string {
+		if (mode != 0) return ToString(get_string_source(mode, id));
+		const size_t start = static_cast<size_t>(pos);
+		size_t accepted = 0;
+		int32_t budget = id;
+		while (start + accepted < literal_units.size()) {
+			const char16_t unit = literal_units[start + accepted];
+			if (unit > 0x00ff && !(unit >= 0xff61 && unit <= 0xff9f))
+				budget = static_cast<int32_t>(static_cast<uint32_t>(budget) - 1);
+			if (static_cast<int64_t>(budget) <= static_cast<int64_t>(accepted)) break;
+			++accepted;
+		}
+		pos += static_cast<int>(accepted);
+		return Utils::EncodeUTF(literal_units.substr(start, accepted), true);
+	};
+	const auto expand_source = [&](std::string text) {
+		if (extract_flag) {
+			text.resize(text.find('\0') == std::string::npos ? text.size() : text.find('\0'));
+			text = Game_Strings::Extract(text, hex_flag, this);
+			text.resize(text.find('\0') == std::string::npos ? text.size() : text.find('\0'));
+		}
+		return text;
+	};
+	const auto unit_position = [](size_t length, int32_t index) {
+		int64_t position = index;
+		if (position < 0) position += static_cast<int64_t>(length);
+		return static_cast<size_t>(std::clamp<int64_t>(position, 0, static_cast<int64_t>(length)));
+	};
 	Game_Strings::Str_Params str_params = {
 		string_id_0,
 		hex_flag,
 		extract_flag,
+	};
+	const auto pad_native = [](std::string_view text, int32_t width) {
+		if (width == 0) return ToString(text);
+		// The formatter consumes a terminated string and measures UTF16 units.
+		text = text.substr(0, text.find('\0'));
+		const uint32_t minimum = width < 0 ? 0u - static_cast<uint32_t>(width) : static_cast<uint32_t>(width);
+		const size_t length = Utils::DecodeUTF16(text, true).size();
+		std::string padded = ToString(text);
+		if (minimum > length) {
+			if (width < 0) padded.append(minimum - length, ' ');
+			else padded.insert(0, minimum - length, ' ');
+		}
+		return padded;
 	};
 
 	switch (op)
 	{
 	case 0: //asg <fn(string text)>
 	case 1: //cat <fn(string text)>
+	{
 		switch (fn)
 		{
 		case 0: //String <fn(string text, int min_size)>
-			result = ToString(Main_Data::game_strings->GetWithMode(str_param, modes[0], args[0], *Main_Data::game_variables));
-			args[1] = ValueOrVariable(modes[1], args[1]);
+			result = ToString(get_string_source(modes[0], args[0]));
+			args[1] = source_number(modes[1], args[1]);
 
 			// min_size
-			result = Game_Strings::PrependMin(result, args[1], ' ');
+			if (extract_flag) {
+				result.resize(result.find('\0') == std::string::npos ? result.size() : result.find('\0'));
+				result = Game_Strings::Extract(result, hex_flag, this);
+				result.resize(result.find('\0') == std::string::npos ? result.size() : result.find('\0'));
+			}
+			result = pad_native(result, args[1]);
+			str_params.extract = 0;
 			break;
 		case 1: //Number <fn(int number, int min_size)>
-			args[0] = ValueOrVariable(modes[0], args[0]);
-			args[1] = ValueOrVariable(modes[1], args[1]);
+		{
+			args[0] = source_number(modes[0], args[0]);
+			args[1] = source_number(modes[1], args[1]);
 
-			result = std::to_string(args[0]);
-			result = Game_Strings::PrependMin(result, args[1], '0');
+			const int width = Utils::Clamp(args[1], 0, 12);
+			result = hex_flag ? fmt::format("{:0{}x}", static_cast<uint32_t>(args[0]), width)
+				: fmt::format("{:0{}d}", args[0], width);
+			str_params.extract = 0; // This source ignores bit18.
 			break;
+		}
 		case 2: //Switch <fn(int number, int min_size)>
 		{
-			if (modes[0] == 1) args[0] = Main_Data::game_variables->Get(args[0]);
-			args[1] = ValueOrVariable(modes[1], args[1]);
+			// Every nonzero mode resolves one address, including SELF references.
+			if (modes[0] != 0) args[0] = ResolveVariableIndirectAddress(args[0]);
+			args[1] = source_number(modes[1], args[1]);
 
-			if (Main_Data::game_switches->Get(args[0])) {
+			if (ReadSwitch(args[0]) != 0) {
 				result = "ON";
 			} else {
 				result = "OFF";
 			}
-			result = Game_Strings::PrependMin(result, args[1], ' ');
+			result = pad_native(result, args[1]);
+			str_params.extract = 0; // This source ignores bit18.
 			break;
 		}
-		case 3: //Database Names <fn(int database_id, int entity_id, bool dynamic)>
-			args[1] = ValueOrVariable(modes[1], args[1]);
-			result = ToString(ManiacPatch::GetLcfName(args[0], args[1], (bool)args[2]));
+		case 3: //Database Names <fn(int database_id, int entity_id, int flags)>
+		case 4: //Database Descriptions
+		{
+			args[1] = source_number(modes[1], args[1]);
+			result = ToString(fn == 3 ? ManiacPatch::GetLcfName(args[0], args[1], args[2] != 0, &db_source_present)
+				: ManiacPatch::GetLcfDescription(args[0], args[1], args[2] != 0, &db_source_present));
+			// These sources expand only for A6 bit4, independently of bit18.
+			if (args[2] & 4) {
+				result.resize(result.find('\0') == std::string::npos ? result.size() : result.find('\0'));
+				result = Game_Strings::Extract(result, hex_flag, this);
+				result.resize(result.find('\0') == std::string::npos ? result.size() : result.find('\0'));
+			}
+			str_params.extract = 0;
 			break;
-		case 4: //Database Descriptions <fn(int id, bool dynamic)>
-			args[1] = ValueOrVariable(modes[1], args[1]);
-			result = ToString(ManiacPatch::GetLcfDescription(args[0], args[1], (bool)args[2]));
-			break;
+		}
 		case 6: //Concatenate (cat) <fn(int id_or_length_a, int id_or_length_b, int id_or_length_c)>
 		{
 			int pos = 0;
 			std::string op_string;
 			for (int i = 0; i < 3; i++) {
-				op_string += Main_Data::game_strings->GetWithModeAndPos(str_param, modes[i], args[i], pos, *Main_Data::game_variables);
+				auto part = get_string_source_with_pos(modes[i], args[i], pos);
+				op_string += expand_source(std::move(part));
 			}
-			result = std::move(op_string);
+			// Slices can leave adjacent surrogate halves in separate operands.
+			result = Utils::EncodeUTF(Utils::DecodeUTF16(op_string, true), true);
+			str_params.extract = 0;
 			break;
 		}
 		case 7: //Insert (ins) <fn(string base, int index, string insert)>
@@ -5557,11 +7890,14 @@ bool Game_Interpreter::CommandManiacControlStrings(lcf::rpg::EventCommand const&
 			int pos = 0;
 			std::string base, insert;
 
-			args[1] = ValueOrVariable(modes[1], args[1]);
-			base = Main_Data::game_strings->GetWithModeAndPos(str_param, modes[0], args[0], pos, *Main_Data::game_variables);
-			insert = Main_Data::game_strings->GetWithModeAndPos(str_param, modes[2], args[2], pos, *Main_Data::game_variables);
+			args[1] = source_number(modes[1], args[1]);
+			base = get_string_source_with_pos(modes[0], args[0], pos);
+			insert = get_string_source_with_pos(modes[2], args[2], pos);
 
-			result = Game_Strings::Insert(base, insert, args[1]);
+			auto units = Utils::DecodeUTF16(expand_source(std::move(base)), true);
+			units.insert(unit_position(units.size(), args[1]), Utils::DecodeUTF16(expand_source(std::move(insert)), true));
+			result = Utils::EncodeUTF(units, true);
+			str_params.extract = 0;
 			break;
 		}
 		case 8: //Replace (rep) <fn(string base, string search, string replacement)>
@@ -5569,36 +7905,67 @@ bool Game_Interpreter::CommandManiacControlStrings(lcf::rpg::EventCommand const&
 			int pos = 0;
 			std::string base, search, replacement;
 
-			base = Main_Data::game_strings->GetWithModeAndPos(str_param, modes[0], args[0], pos, *Main_Data::game_variables);
-			search = Main_Data::game_strings->GetWithModeAndPos(str_param, modes[1], args[1], pos, *Main_Data::game_variables);
-			replacement = Main_Data::game_strings->GetWithModeAndPos(str_param, modes[2], args[2], pos, *Main_Data::game_variables);
-			result = Utils::ReplaceAll(base, search, replacement);
+			base = get_string_source_with_pos(modes[0], args[0], pos);
+			search = get_string_source_with_pos(modes[1], args[1], pos);
+			replacement = get_string_source_with_pos(modes[2], args[2], pos);
+			base = expand_source(std::move(base));
+			search = expand_source(std::move(search));
+			replacement = expand_source(std::move(replacement));
+			const auto terminated_units = [](const std::string& text) {
+				return Utils::DecodeUTF16(text.substr(0, text.find('\0')), true);
+			};
+			auto units = terminated_units(base);
+			const auto needle = terminated_units(search), inserted = terminated_units(replacement);
+			if (!needle.empty()) {
+				for (size_t position = 0; (position = units.find(needle, position)) != std::u16string::npos; position += inserted.size())
+					units.replace(position, needle.size(), inserted);
+			}
+			result = Utils::EncodeUTF(units, true);
+			str_params.extract = 0;
 
 			break;
 		}
 		case 9: //Substring (subs) <fn(string base, int index, int size)>
-			args[1] = ValueOrVariable(modes[1], args[1]);
-			args[2] = ValueOrVariable(modes[2], args[2]);
+		{
+			args[1] = source_number(modes[1], args[1]);
+			args[2] = source_number(modes[2], args[2]);
 
-			result = ToString(Main_Data::game_strings->GetWithMode(str_param, modes[0], args[0], *Main_Data::game_variables));
-			result = Game_Strings::Substring(result, args[1], args[2]);
+			result = ToString(get_string_source(modes[0], args[0]));
+			const auto units = Utils::DecodeUTF16(expand_source(std::move(result)), true);
+			result = Utils::EncodeUTF(units.substr(unit_position(units.size(), args[1]), static_cast<size_t>(std::max(args[2], 0))), true);
+			str_params.extract = 0;
 			break;
+		}
 		case 10: //Join (join) <fn(string delimiter, int id, int size)>
 		{
 			std::string op_string;
-			std::string delimiter = ToString(Main_Data::game_strings->GetWithMode(str_param, modes[0], args[0], *Main_Data::game_variables));
+			const auto join_input = [&](std::string_view text) {
+				text = text.substr(0, text.find('\0'));
+				std::string expanded = extract_flag ? Game_Strings::Extract(text, hex_flag, this) : ToString(text);
+				expanded.resize(expanded.find('\0') == std::string::npos ? expanded.size() : expanded.find('\0'));
+				return expanded;
+			};
+			const auto source_delimiter = get_string_source(modes[0], args[0]);
+			std::string delimiter = join_input(source_delimiter);
+			// Expansion happens once per input, before joining; inserted text
+			// must not be scanned again when assigning or appending the result.
+			str_params.extract = 0;
 
 			// args[1] & mode[1] relates to starting ID for strings to join
 			// mode 0 = id literal, 1 = direct var, 2 = var literal, 3 = direct var
-			args[1] = ValueOrVariable(modes[1] % 2, args[1]);
-			args[2] = ValueOrVariable(modes[2], args[2]);
+			args[1] = source_number(modes[1] % 2, args[1]);
+			args[2] = source_number(modes[2], args[2]);
+			if (modes[1] >= 6) break;
 
 			while (args[2] > 0) {
-				if (modes[1] < 2) {
-					op_string += ToString(Main_Data::game_strings->Get(args[1]++));
-				} else {
-					op_string += std::to_string(Main_Data::game_variables->Get(args[1]++));
+				const int id = args[1];
+				args[1] = static_cast<int32_t>(static_cast<uint32_t>(id) + 1);
+				if (modes[1] < 2) op_string += join_input(ReadString(id));
+				else if (modes[1] < 4) {
+					const int32_t value = ReadVariable(id);
+					op_string += hex_flag ? fmt::format("{:x}", static_cast<uint32_t>(value)) : std::to_string(value);
 				}
+				else op_string += ReadSwitch(id) != 0 ? "ON" : "OFF";
 
 				if (--args[2] > 0) op_string += delimiter;
 			}
@@ -5609,7 +7976,15 @@ bool Game_Interpreter::CommandManiacControlStrings(lcf::rpg::EventCommand const&
 		case 12: //File (file) <fn(string filename, int encode)>
 		{
 			// maniacs does not like a file extension
-			std::string_view filename = Main_Data::game_strings->GetWithMode(str_param, modes[0], args[0], *Main_Data::game_variables);
+			std::string filename = ToString(get_string_source(modes[0], args[0]));
+			{
+				args[1] = source_number(modes[1], args[1]);
+				const bool present = modes[0] == 0 ? !str_param.empty()
+					: IsManiacStringPresent(modes[0] == 1 ? args[0] : ResolveVariableIndirectAddress(args[0]));
+				filename = expand_source(std::move(filename));
+				str_params.extract = 0; // Only the filename is expanded.
+				if (filename.empty() && (extract_flag || !present)) break;
+			}
 			// args[1] is the encoding... 0 for ansi, 1 for utf8
 			bool do_yield;
 			result = Game_Strings::FromFile(filename, args[1], do_yield);
@@ -5623,19 +7998,24 @@ bool Game_Interpreter::CommandManiacControlStrings(lcf::rpg::EventCommand const&
 			break;
 		}
 		case 13: //Remove (rem) <fn(string base, int index, int size)>
-			args[1] = ValueOrVariable(modes[1], args[1]);
-			args[2] = ValueOrVariable(modes[2], args[2]);
-			result = ToString(Main_Data::game_strings->GetWithMode(str_param, modes[0], args[0], *Main_Data::game_variables));
-			result = Game_Strings::Erase(result, args[1], args[2]);
+			args[1] = source_number(modes[1], args[1]);
+			args[2] = source_number(modes[2], args[2]);
+			{
+				int pos = 0;
+				auto units = Utils::DecodeUTF16(expand_source(get_string_source_with_pos(modes[0], args[0], pos)), true);
+				units.erase(unit_position(units.size(), args[1]), static_cast<size_t>(std::max(args[2], 0)));
+				result = Utils::EncodeUTF(units, true);
+				str_params.extract = 0;
+			}
 			break;
 		case 14: //Replace Ex (exRep) <fn(string base, string search, string replacement, bool first)>, edge case: the arg "first" is at ((flags >> 19) & 1). Wtf BingShan
 		{
 			int pos = 0;
 			std::string base, search, replacement;
 
-			base = Main_Data::game_strings->GetWithModeAndPos(str_param, modes[0], args[0], pos, *Main_Data::game_variables);
-			search = Main_Data::game_strings->GetWithModeAndPos(str_param, modes[1], args[1], pos, *Main_Data::game_variables);
-			replacement = Main_Data::game_strings->GetWithModeAndPos(str_param, modes[2], args[2], pos, *Main_Data::game_variables);
+			base = get_string_source_with_pos(modes[0], args[0], pos);
+			search = get_string_source_with_pos(modes[1], args[1], pos);
+			replacement = get_string_source_with_pos(modes[2], args[2], pos);
 
 			auto flags = std::regex_constants::match_default;
 
@@ -5643,82 +8023,326 @@ bool Game_Interpreter::CommandManiacControlStrings(lcf::rpg::EventCommand const&
 				flags = std::regex_constants::format_first_only;
 			}
 
-			result = Game_Strings::RegExReplace(base, search, replacement, flags);
+			{
+				base = expand_source(std::move(base));
+				search = expand_source(std::move(search));
+				replacement = expand_source(std::move(replacement));
+				result = Game_Strings::ManiacRegExReplace(base, search, replacement, flags);
+				str_params.extract = 0;
+			}
 			break;
 		}
 		default:
-			Output::Warning("Unknown or unimplemented string sub-operation {}", op);
+
 			break;
 		}
-		if (is_range) Main_Data::game_strings->RangeOp(str_params, string_id_1, result, op, nullptr, *Main_Data::game_variables);
-		else {
-			if (op == 0) Main_Data::game_strings->Asg(str_params, result);
-			if (op == 1) Main_Data::game_strings->Cat(str_params, result);
+		if (str_params.extract) result = Game_Strings::Extract(result, hex_flag, this);
+		const int source = modes[0] == 1 ? args[0]
+			: modes[0] >= 2 ? ResolveVariableIndirectAddress(args[0]) : 0;
+		const bool source_present = !result.empty() || ((fn == 3 || fn == 4) && !(args[2] & 4) && db_source_present)
+			|| (fn == 0 && !extract_flag
+			&& modes[0] != 0 && args[1] == 0 && IsManiacStringPresent(source));
+		// Compute the source once, before any aliased destination is changed.
+		for (int64_t slot = first_slot; slot <= last_slot; ++slot) {
+			const int id = self_target ? static_cast<int32_t>(0u - static_cast<uint32_t>(slot)) : static_cast<int>(slot);
+			std::string value = result;
+			bool present = source_present;
+			if (op == 1) {
+				const auto destination = id >= 0 ? Main_Data::game_strings->GetManiacRawSlot(id) : ReadString(id);
+				const bool destination_present = id == 0 ? !Main_Data::game_strings->GetManiacZeroSaveData().empty() : IsManiacStringPresent(id);
+				value = ToString(destination) + result;
+				present = source_present || destination_present;
+			}
+			if (id >= 0) {
+				Main_Data::game_strings->SetManiacRawSlot(id, value, present);
+			} else {
+				if (!Main_Data::game_maniac_self_variables) Main_Data::game_maniac_self_variables = std::make_unique<Game_ManiacSelfVariables>();
+				const auto* frame = GetFramePtr();
+				auto* bank = frame ? Main_Data::game_maniac_self_variables->Ensure(frame->easyrpg_self_scope,
+					frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+				if (!bank) Output::Error("Failed to create self-variables.");
+				bank->strings.resize(std::max(bank->strings.size(), static_cast<size_t>(slot + 1)));
+				bank->strings[slot] = lcf::DBString(value);
+				Game_ManiacSelfVariables::SetStringPresence(bank, static_cast<size_t>(slot), present);
+			}
 		}
 		break;
+	}
 	case 2: //toNum <fn(int var_id)> takes hex
 	case 3: //getLen <fn(int var_id)>
-		if (is_range) Main_Data::game_strings->RangeOp(str_params, string_id_1, result, op, args, *Main_Data::game_variables);
-		else {
-			if (op == 2) {
-				int num = Main_Data::game_strings->ToNum(str_params, args[0], *Main_Data::game_variables);
-				Main_Data::game_variables->Set(args[0], num);
+		{
+			// A4 is a raw numeric-array address; nibble1 is ignored. Allocate
+			// before the first read, then advance magnitudes inside its bank.
+			const int64_t count = last_slot - first_slot + 1;
+			const int64_t output_first = std::abs(static_cast<int64_t>(args[0]));
+			if (output_first + count > INT32_MAX) Output::Error("Failed to create variables.");
+			Game_ManiacSelfVariables::Bank* output_bank = nullptr;
+			if (args[0] < 0) {
+				if (!Main_Data::game_maniac_self_variables) Main_Data::game_maniac_self_variables = std::make_unique<Game_ManiacSelfVariables>();
+				const auto* frame = GetFramePtr();
+				output_bank = frame ? Main_Data::game_maniac_self_variables->Ensure(frame->easyrpg_self_scope,
+					frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+				if (!output_bank) Output::Error("Failed to create self-variables.");
+				output_bank->numbers.resize(std::max(output_bank->numbers.size(), static_cast<size_t>(output_first + count + 1)));
+			} else Main_Data::game_variables->EnsureSize(static_cast<size_t>(output_first + count));
+			for (int64_t index = 0; index < count; ++index) {
+				const int id = self_target ? static_cast<int32_t>(0u - static_cast<uint32_t>(first_slot + index))
+					: static_cast<int>(first_slot + index);
+				std::string text = ToString(read_target(id));
+				int32_t value;
+				if (op == 3) value = static_cast<int32_t>(Utils::DecodeUTF16(text, true).size());
+				else {
+					if (extract_flag) text = Game_Strings::Extract(text.substr(0, text.find('\0')), hex_flag, this);
+					const auto units = Utils::DecodeUTF16(text, true);
+					const std::wstring wide(units.begin(), units.end());
+					const long parsed = std::wcstol(wide.c_str(), nullptr, hex_flag ? 16 : 10);
+					value = static_cast<int32_t>(std::clamp<long>(parsed, INT32_MIN, INT32_MAX));
+				}
+				const int slot = static_cast<int>(output_first + index);
+				if (output_bank) output_bank->numbers[slot] = value;
+				else {
+					*Main_Data::game_variables->GetManiacWritable(slot) = value;
+					Game_Map::SetNeedRefreshForVarChange(slot);
+				}
 			}
-			if (op == 3) Main_Data::game_strings->GetLen(str_params, args[0], *Main_Data::game_variables);
+			break;
 		}
-		break;
 	case 4: //inStr <fn(string text, int var_id, int begin)> FIXME: takes hex?
 	{
-		std::string_view search = Main_Data::game_strings->GetWithMode(str_param, modes[0], args[0], *Main_Data::game_variables);
-		args[1] = ValueOrVariable(modes[1], args[1]); // not sure this is necessary but better safe
-		args[2] = ValueOrVariable(modes[2], args[2]);
-
-		if (is_range) Main_Data::game_strings->RangeOp(str_params, string_id_1, ToString(search), op, args, *Main_Data::game_variables);
-		else          Main_Data::game_strings->InStr(str_params, ToString(search), args[1], args[2], *Main_Data::game_variables);
+		// Unlike regex A5, Instr A5 is an ordinary numeric value operand.
+		const int output = source_number(modes[1], args[1]);
+		const int begin = source_number(modes[2], args[2]);
+		const int64_t output_first = std::abs(static_cast<int64_t>(output));
+		const int64_t count = last_slot - first_slot + 1;
+		if (output_first + count > INT32_MAX) Output::Error("Failed to create variables.");
+		Game_ManiacSelfVariables::Bank* output_bank = nullptr;
+		if (output < 0) {
+			if (!Main_Data::game_maniac_self_variables) Main_Data::game_maniac_self_variables = std::make_unique<Game_ManiacSelfVariables>();
+			const auto* frame = GetFramePtr();
+			output_bank = frame ? Main_Data::game_maniac_self_variables->Ensure(frame->easyrpg_self_scope,
+				frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (!output_bank) Output::Error("Failed to create self-variables.");
+			output_bank->numbers.resize(std::max(output_bank->numbers.size(), static_cast<size_t>(output_first + count + 1)));
+		} else Main_Data::game_variables->EnsureSize(static_cast<size_t>(output_first + count));
+		const auto raw_needle = get_string_source(modes[0], args[0]);
+		const bool needle_present = extract_flag ? false : modes[0] == 0 ? !str_param.empty()
+			: IsManiacStringPresent(modes[0] == 1 ? args[0] : ResolveVariableIndirectAddress(args[0]));
+		const auto needle_text = expand_source(ToString(raw_needle));
+		const auto needle = Utils::DecodeUTF16(needle_text.substr(0, needle_text.find('\0')), true);
+		const bool null_needle = extract_flag ? needle_text.empty() : !needle_present;
+		for (int64_t index = 0; index < count; ++index) {
+			const int id = self_target ? static_cast<int32_t>(0u - static_cast<uint32_t>(first_slot + index)) : static_cast<int>(first_slot + index);
+			const auto source = read_target(id);
+			const auto stored = Utils::DecodeUTF16(source, true);
+			int value = null_needle ? 0 : -1;
+			if (!null_needle && begin >= 0 && static_cast<size_t>(begin) < stored.size()) {
+				// wcsstr consumes a terminated suffix, although start is bounded
+				// by the stored UTF16 length (which can include embedded NUL).
+				const auto suffix = stored.substr(static_cast<size_t>(begin));
+				const auto found = suffix.substr(0, suffix.find(u'\0')).find(needle);
+				if (found != std::u16string::npos) value = static_cast<int>(begin + found);
+			}
+			const int slot = static_cast<int>(output_first + index);
+			if (output_bank) output_bank->numbers[slot] = value;
+			else {
+				*Main_Data::game_variables->GetManiacWritable(slot) = value;
+				Game_Map::SetNeedRefreshForVarChange(slot);
+			}
+		}
 		break;
 	}
 	case 5: //split <fn(string text, int str_id, int var_id)> takes hex
 	{
-		std::string_view delimiter = Main_Data::game_strings->GetWithMode(str_param, modes[0], args[0], *Main_Data::game_variables);
-		args[1] = ValueOrVariable(modes[1], args[1]);
-		args[2] = ValueOrVariable(modes[2], args[2]);
-
-		if (is_range) Main_Data::game_strings->RangeOp(str_params, string_id_1, ToString(delimiter), op, args, *Main_Data::game_variables);
-		else          Main_Data::game_strings->Split(str_params, ToString(delimiter), args[1], args[2], *Main_Data::game_variables);
+		const auto raw_delimiter = get_string_source(modes[0], args[0]);
+		const bool delimiter_present = extract_flag ? false : modes[0] == 0 ? !str_param.empty()
+			: IsManiacStringPresent(modes[0] == 1 ? args[0] : ResolveVariableIndirectAddress(args[0]));
+		const auto delimiter_text = expand_source(ToString(raw_delimiter));
+		const auto delimiter = Utils::DecodeUTF16(delimiter_text.substr(0, delimiter_text.find('\0')), true);
+		const bool null_delimiter = extract_flag ? delimiter_text.empty() : !delimiter_present;
+		int32_t output = modes[1] == 0 ? args[1] : modes[1] == 1 ? ResolveVariableIndirectAddress(args[1]) : ReadVariableIndirect(args[1]);
+		const int64_t count = last_slot - first_slot + 1;
+		// A6 is a raw optional count array; zero disables it, regardless of n3.
+		const int64_t count_first = std::abs(static_cast<int64_t>(args[2]));
+		Game_ManiacSelfVariables::Bank* bank = nullptr;
+		const auto self_bank = [&]() {
+			if (!bank) {
+				if (!Main_Data::game_maniac_self_variables) Main_Data::game_maniac_self_variables = std::make_unique<Game_ManiacSelfVariables>();
+				const auto* frame = GetFramePtr();
+				bank = frame ? Main_Data::game_maniac_self_variables->Ensure(frame->easyrpg_self_scope,
+					frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+				if (!bank) Output::Error("Failed to create self-variables.");
+			}
+			return bank;
+		};
+		if (args[2] != 0) {
+			if (count_first + count > INT32_MAX) Output::Error("Failed to create variables.");
+			if (args[2] < 0) {
+				auto* counts = self_bank();
+				counts->numbers.resize(std::max(counts->numbers.size(), static_cast<size_t>(count_first + count + 1)));
+			} else Main_Data::game_variables->EnsureSize(static_cast<size_t>(count_first + count));
+		}
+		for (int64_t index = 0; index < count; ++index) {
+			const int id = self_target ? static_cast<int32_t>(0u - static_cast<uint32_t>(first_slot + index)) : static_cast<int>(first_slot + index);
+			const bool present = id == 0 ? !Main_Data::game_strings->GetManiacZeroSaveData().empty() : IsManiacStringPresent(id);
+			const auto source = Utils::DecodeUTF16(read_target(id), true);
+			std::vector<std::u16string> parts;
+			if (present) {
+				if (!null_delimiter && delimiter.empty()) {
+					// Only a present input enters native's nonprogressing find loop.
+					Output::Warning("ControlStrings: Split with a nonnull empty delimiter cannot advance");
+					break;
+				}
+				if (null_delimiter) {
+					for (const auto unit : source) parts.emplace_back(1, unit);
+				} else {
+					const auto terminated = source.substr(0, source.find(u'\0'));
+					size_t position = 0, found;
+					while ((found = terminated.find(delimiter, position)) != std::u16string::npos) {
+						parts.push_back(terminated.substr(position, found - position));
+						position = found + delimiter.size();
+					}
+					parts.push_back(terminated.substr(position));
+				}
+			} else if (!null_delimiter) {
+				// Native emits the trailing NULL part without entering find.
+				parts.emplace_back();
+			}
+			const int64_t output_first = std::abs(static_cast<int64_t>(output));
+			if (!parts.empty()) {
+				if (output_first + parts.size() > INT32_MAX) Output::Error("Failed to create string-variables.");
+				auto* strings = output < 0 ? self_bank() : nullptr;
+				if (strings) {
+					strings->strings.resize(std::max(strings->strings.size(), static_cast<size_t>(output_first + parts.size() + 1)));
+					strings->string_vector_size = strings->strings.size();
+				} else Main_Data::game_strings->SetManiacVectorSize(static_cast<int>(output_first + parts.size()));
+				for (size_t part = 0; part < parts.size(); ++part) {
+					const int slot = static_cast<int>(output_first + part);
+					const auto text = Utils::EncodeUTF(parts[part], true);
+					if (strings) {
+						strings->strings[slot] = lcf::DBString(text);
+						Game_ManiacSelfVariables::SetStringPresence(strings, slot, false);
+					} else Main_Data::game_strings->SetManiacRawSlot(slot, text, !text.empty());
+				}
+			}
+			const int32_t segments = static_cast<int32_t>(parts.size());
+			if (args[2] != 0) {
+				const int slot = static_cast<int>(count_first + index);
+				if (args[2] < 0) self_bank()->numbers[slot] = segments;
+				else {
+					*Main_Data::game_variables->GetManiacWritable(slot) = segments;
+					Game_Map::SetNeedRefreshForVarChange(slot);
+				}
+			}
+			// The helper advances magnitude; the caller adds its count to the
+			// signed base, so negative ranges can next move towards global0.
+			output = static_cast<int32_t>(static_cast<uint32_t>(output) + segments);
+		}
 		break;
 	}
 	case 7: //toFile <fn(string filename, int encode)>  takes hex
 	{
-		std::string_view filename = Main_Data::game_strings->GetWithMode(str_param, modes[0], args[0], *Main_Data::game_variables);
-		args[1] = ValueOrVariable(modes[1], args[1]);
-
-		Main_Data::game_strings->ToFile(str_params, ToString(filename), args[1]);
+		std::string body;
+		for (int64_t slot = first_slot; slot <= last_slot; ++slot) {
+			const int id = self_target ? static_cast<int32_t>(0u - static_cast<uint32_t>(slot)) : static_cast<int>(slot);
+			body += read_target(id);
+		}
+		const auto filename = expand_source(ToString(get_string_source(modes[0], args[0])));
+		const int encoding = source_number(modes[1], args[1]);
+		Game_Strings::ToFile(std::string_view(body), filename, encoding);
 		break;
 	}
 	case 8: //popLine <fn(int output_str_id)> takes hex
-		// a range parameter with popLine doesn't affect multiple strings;
-		// it instead alters the behavior.
-		// given a range t[a..b], it will pop the first (b-a)+1 lines,
-		// and store the last popped line into the output string.
-		args[1] = ValueOrVariable(modes[0], args[0]);
-
-		if (is_range) Main_Data::game_strings->PopLine(str_params, string_id_1 - string_id_0, args[0]);
-		else          Main_Data::game_strings->PopLine(str_params, 0, args[0]);
-		break;
+		{
+			const int output = modes[0] == 0 ? args[0] : modes[0] == 1
+				? ResolveVariableIndirectAddress(args[0]) : ReadVariableIndirect(args[0]);
+			const int64_t output_first = std::abs(static_cast<int64_t>(output));
+			const int64_t count = last_slot - first_slot + 1;
+			if (output_first + count > INT32_MAX) Output::Error("Failed to create string-variables.");
+			Game_ManiacSelfVariables::Bank* bank = nullptr;
+			if (self_target || output < 0) {
+				if (!Main_Data::game_maniac_self_variables) Main_Data::game_maniac_self_variables = std::make_unique<Game_ManiacSelfVariables>();
+				const auto* frame = GetFramePtr();
+				bank = frame ? Main_Data::game_maniac_self_variables->Ensure(frame->easyrpg_self_scope,
+					frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+				if (!bank) Output::Error("Failed to create self-variables.");
+			}
+			const auto reserve = [&](bool self, int64_t first) {
+				if (self) {
+					bank->strings.resize(std::max(bank->strings.size(), static_cast<size_t>(first + count + 1)));
+					bank->string_vector_size = bank->strings.size();
+				} else Main_Data::game_strings->SetManiacVectorSize(static_cast<int>(first + count));
+			};
+			reserve(self_target, first_slot);
+			reserve(output < 0, output_first);
+			const auto write = [&](bool self, int slot, std::string_view text) {
+				if (self) {
+					bank->strings[slot] = lcf::DBString(text);
+					Game_ManiacSelfVariables::SetStringPresence(bank, slot, false);
+				} else Main_Data::game_strings->SetManiacRawSlot(slot, text, !text.empty());
+			};
+			for (int64_t index = 0; index < count; ++index) {
+				const int slot = static_cast<int>(first_slot + index);
+				// Read each source after preceding overlapping output writes.
+				const std::string source = self_target ? ToString(bank->strings[slot])
+					: ToString(Main_Data::game_strings->GetManiacRawSlot(slot));
+				const auto newline = source.find('\n');
+				const auto prefix = expand_source(source.substr(0, newline));
+				write(output < 0, static_cast<int>(output_first + index), prefix);
+				write(self_target, slot, newline == std::string::npos ? std::string_view{} : std::string_view(source).substr(newline + 1));
+			}
+			break;
+		}
 	case 9: //exInStr <fn(string text, int var_id, int begin)>
 	case 10: //exMatch <fn(string text, int var_id, int begin, int str_id)>, edge case: the only command that generates 8 parameters instead of 7
 	{
-		// takes hex
-		std::string expr = ToString(Main_Data::game_strings->GetWithMode(str_param, modes[0], args[0], *Main_Data::game_variables));
-		args[1] = ValueOrVariable(modes[1], args[1]); // output var
-		args[2] = ValueOrVariable(modes[2], args[2]); // beginning pos
-
-		if (is_range) {
-			Main_Data::game_strings->RangeOp(str_params, string_id_1, expr, op, args, *Main_Data::game_variables);
+		const auto address = [&](int mode, int raw) {
+			return mode == 0 ? raw : mode == 1 ? ResolveVariableIndirectAddress(raw) : ReadVariableIndirect(raw);
+		};
+		const int output = address(modes[1], args[1]);
+		const int begin = source_number(modes[2], args[2]);
+		// Resolve capture output before numeric writes can change its operand.
+		const int capture_output = op == 10 ? address(modes[3], args[3]) : 0;
+		const int64_t count = last_slot - first_slot + 1;
+		const int64_t output_first = std::abs(static_cast<int64_t>(output));
+		if (output_first + count > INT32_MAX) Output::Error("Failed to create variables.");
+		const auto self_bank = [&]() {
+			if (!Main_Data::game_maniac_self_variables) Main_Data::game_maniac_self_variables = std::make_unique<Game_ManiacSelfVariables>();
+			const auto* frame = GetFramePtr();
+			auto* bank = frame ? Main_Data::game_maniac_self_variables->Ensure(frame->easyrpg_self_scope,
+				frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (!bank) Output::Error("Failed to create self-variables.");
+			return bank;
+		};
+		Game_ManiacSelfVariables::Bank* output_bank = output < 0 ? self_bank() : nullptr;
+		if (output_bank) output_bank->numbers.resize(std::max(output_bank->numbers.size(), static_cast<size_t>(output_first + count + 1)));
+		else Main_Data::game_variables->EnsureSize(static_cast<size_t>(output_first + count));
+		const std::string expr = expand_source(ToString(get_string_source(modes[0], args[0])));
+		std::vector<std::string> captures;
+		for (int64_t index = 0; index < count; ++index) {
+			const int id = self_target ? static_cast<int32_t>(0u - static_cast<uint32_t>(first_slot + index)) : static_cast<int>(first_slot + index);
+			const int value = Game_Strings::ManiacRegExSearch(read_target(id), expr, begin, op == 10 ? &captures : nullptr);
+			const int slot = static_cast<int>(output_first + index);
+			if (output_bank) output_bank->numbers[slot] = value;
+			else {
+				*Main_Data::game_variables->GetManiacWritable(slot) = value;
+				Game_Map::SetNeedRefreshForVarChange(slot);
+			}
 		}
-		else {
-			if (op == 9) Main_Data::game_strings->ExMatch(str_params, expr, args[1], args[2], -1, *Main_Data::game_variables);
-			else         Main_Data::game_strings->ExMatch(str_params, expr, args[1], args[2], args[3], *Main_Data::game_variables);
+		if (op == 10) {
+			const int64_t capture_first = std::abs(static_cast<int64_t>(capture_output));
+			if (capture_first + captures.size() > INT32_MAX) Output::Error("Failed to create string-variables.");
+			auto* bank = capture_output < 0 ? self_bank() : nullptr;
+			if (bank) {
+				bank->strings.resize(std::max(bank->strings.size(), static_cast<size_t>(capture_first + captures.size() + 1)));
+				bank->string_vector_size = bank->strings.size();
+			} else Main_Data::game_strings->SetManiacVectorSize(static_cast<int>(capture_first + captures.size()));
+			for (size_t index = 0; index < captures.size(); ++index) {
+				const int slot = static_cast<int>(capture_first + index);
+				if (bank) {
+					bank->strings[slot] = lcf::DBString(captures[index]);
+					Game_ManiacSelfVariables::SetStringPresence(bank, slot, false);
+				} else Main_Data::game_strings->SetManiacRawSlot(slot, captures[index], !captures[index].empty());
+			}
 		}
 		break;
 	}
@@ -5729,286 +8353,113 @@ bool Game_Interpreter::CommandManiacControlStrings(lcf::rpg::EventCommand const&
 	return true;
 }
 
-bool Game_Interpreter::CommandManiacEditPicture(lcf::rpg::EventCommand const& com) {
+
+
+
+
+bool Game_Interpreter::CommandManiacCallCommand(lcf::rpg::EventCommand const& com) {
 	if (!Player::IsPatchManiac()) {
 		return true;
 	}
-
-	int pic_id = ValueOrVariableBitfield(com.parameters[0], 0, com.parameters[1]);
-	if (pic_id <= 0) {
-		Output::Warning("ManiacEditPicture: Invalid picture ID {}", pic_id);
-		return true;
-	}
-
-	auto* picture = Main_Data::game_pictures->GetPicturePtr(pic_id);
-
-	if (!picture || !picture->Exists()) {
-		Output::Debug("ManiacEditPicture: Picture {} does not exist", pic_id);
-		return true;
-	}
-
-	if (picture->IsRequestPending()) {
-		picture->MakeRequestImportant();
-		_async_op = AsyncOp::MakeYieldRepeat();
-		return true;
-	}
-
-	if (!picture->sprite) {
-		Output::Debug("ManiacEditPicture: Picture {} has no sprite", pic_id);
-		return true;
-	}
-
-	auto* sprite = picture->sprite.get();
-	sprite->RefreshPictureState();
-	Rect src_rect = sprite->GetSrcRect();
-
-	auto bitmap = sprite->GetBitmap();
-
-	BitmapRef writable_bitmap = bitmap;
-
-	if (picture->IsWindowAttached()) {
-		// If this is a Window (String Picture), the visual content is generated by the Window class.
-		// We force a refresh/draw cycle here to ensure we read the actual text/window graphics.
-		const auto& window = Main_Data::game_windows->GetWindow(pic_id);
-		if (window.window) {
-			bitmap->Clear();
-			window.window->Draw(*bitmap);
-		}
-	} else if (picture->IsCanvas()) {
-		// no-op
-	} else {
-		// Must be copied to avoid modifiying the original picture
-		writable_bitmap = Bitmap::Create(*bitmap, bitmap->GetRect(), true);
-		writable_bitmap->SetId(fmt::format("Canvas://{}", bitmap->GetId()));
-		sprite->SetBitmap(writable_bitmap);
-		sprite->SetSrcRect(src_rect);
-	}
-
-	picture->data.name = {};
-	picture->data.easyrpg_type = lcf::rpg::SavePicture::EasyRpgType_canvas;
-
-	// Packing: x pos, y pos, width, height, var_id
-	int pic_x = ValueOrVariableBitfield(com.parameters[0], 1, com.parameters[2]);
-	int pic_y = ValueOrVariableBitfield(com.parameters[0], 2, com.parameters[3]);
-	int pic_w = ValueOrVariableBitfield(com.parameters[0], 3, com.parameters[4]);
-	int pic_h = ValueOrVariableBitfield(com.parameters[0], 4, com.parameters[5]);
-	int start_var_id = ValueOrVariableBitfield(com.parameters[0], 5, com.parameters[6]);
-
-	int flags = com.parameters[7];
-	// When no flag is set the area is cleared and a OP_OVER blit occurs
-	bool flag_opaq = (flags & 1) != 0; // Blit with OP_SRC
-	bool flag_skip_trans = (flags & 2) != 0; // Blit with OP_OVER
-
-	bool clear_dst = !flag_opaq && !flag_skip_trans;
-	bool ignore_alpha = flag_opaq;
-
-	// Calculate Spritesheet Offset
-	// Operations are relative to the currently active cell
-	Rect frame_rect = src_rect;
-	frame_rect.x += pic_x;
-	frame_rect.y += pic_y;
-	frame_rect.width = pic_w;
-	frame_rect.height = pic_h;
-
-	if (ManiacPatch::WritePixelsFromVariableToBitmap(*writable_bitmap, frame_rect, start_var_id, clear_dst, ignore_alpha, *Main_Data::game_variables)) {
-		sprite->SetDirty(true);
-	}
-
-	return true;
-}
-
-bool Game_Interpreter::CommandManiacWritePicture(lcf::rpg::EventCommand const& com) {
-	if (!Player::IsPatchManiac()) {
-		return true;
-	}
-
-	/*
-	TPC Structure Reference:
-	@img.save .screen .dst "filename"
-	@img.save .pic ID .static/.dynamic .opaq .dst "filename"
-
-	Parameters:
-	[0] Packing:
-		Bits 0-3: Picture ID Mode (0: Const, 1: Var, 2: Indirect)
-		Bits 4-7: Filename Mode (0: Literal, 1: String/Variable)
-	[1] Target Type: 0 = Screen, 1 = Picture
-	[2] Picture ID (Value)
-	[3] Filename ID (Value if not literal)
-	[4] Flags:
-		Bit 0: Dynamic (1) / Static (0)
-		Bit 1: Opaque (1)
-	*/
-
-	int target_type = com.parameters[1];
-
-	std::string filename = ToString(CommandStringOrVariableBitfield(com, 0, 1, 3));
-
-	if (filename.empty()) {
-		Output::Warning("ManiacSaveImage: Filename is empty");
-		return true;
-	}
-
-	// Decode Flags
-	int flags = com.parameters[4];
-	bool apply_effects = (flags & 1) != 0;
-	bool is_opaque = (flags & 2) != 0;
-
-	// Prepare Bitmap
-	BitmapRef bitmap;
-
-	Rect src_rect;
-
-	if (target_type == 0) {
-		// Target: Screen (.screen)
-		bitmap = DisplayUi->CaptureScreen();
-		src_rect = bitmap->GetRect();
-	} else if (target_type == 1) {
-		// Target: Picture (.pic)
-		int pic_id = ValueOrVariableBitfield(com, 0, 0, 2);
-
-		if (pic_id <= 0) {
-			Output::Warning("ManiacWriteImage: Invalid picture ID {}", pic_id);
-			return true;
-		}
-
-		auto* picture = Main_Data::game_pictures->GetPicturePtr(pic_id);
-
-		if (!picture || !picture->Exists()) {
-			Output::Debug("ManiacWriteImage: Picture {} does not exist", pic_id);
-			return true;
-		}
-
-		if (picture->IsRequestPending()) {
-			picture->MakeRequestImportant();
-			_async_op = AsyncOp::MakeYieldRepeat();
-			return true;
-		}
-
-		if (!picture->sprite) {
-			Output::Debug("ManiacWriteImage: Picture {} has no sprite", pic_id);
-			return true;
-		}
-
-		auto& sprite = picture->sprite;
-		sprite->RefreshPictureState();
-
-		bitmap = picture->sprite->GetBitmap();
-
-		// Determine Spritesheet frame
-		src_rect = sprite->GetSrcRect();
-
-		// Retrieve bitmap
-		// Cannot change transparency of images that are not reloadable from a file (window and canvas)
-		// Appears to match Maniacs behaviour
-		if (picture->IsNormalPicture()) {
-			// Fetch picture with correct transparency
-			bitmap = Cache::Picture(picture->data.name, !is_opaque);
-		}
-
-		if (bitmap) {
-			if (apply_effects && sprite->IsSpriteEffectActive()) {
-				// .dynamic: Reflect color tone, flash, and other effects
-				bitmap = sprite->RefreshBitmap();
-			}
-		}
-	} else {
-		Output::Warning("ManiacSaveImage: Unsupported target type {}", target_type);
-		return true;
-	}
-
-	// Save logic
-	if (bitmap) {
-		// Save to disk
-		// Ensure 'filename' has a valid extension (.png).
-		if (!EndsWith(Utils::LowerCase(filename), ".png")) {
-			filename += ".png";
-		}
-
-		auto img_out = FileFinder::OpenWrite(filename);
-		if (img_out) {
-			bitmap->WritePNG(img_out, src_rect);
-			// Not ideal but figuring out the exact cache entry is complicated
-			Cache::Invalidate("Picture");
-		} else {
-			Output::Warning("ManiacSaveImage: Failed to open file for writing: {}", filename);
-		}
-	} else {
-		Output::Debug("ManiacSaveImage: Nothing to save (Target {})", target_type);
-	}
-
-	return true;
-}
-
-const lcf::rpg::EventCommand& Game_Interpreter::ResolveEventCommand(const lcf::rpg::EventCommand& com) {
-	if (static_cast<Cmd>(com.code) != Cmd::Maniac_CallCommand || !Player::IsPatchManiac()) {
-		return com;
+	if (maniac_generated_command_pending) {
+		// YieldRepeat is still the same native dispatch. Busy/false retries
+		// instead regenerate below, including their expression side effects.
+		const bool result = DispatchCommand(*maniac_generated_command_pending);
+		ManiacPatch::SetGeneratedCommonNameCache(maniac_generated_command_pending->easyrpg_maniac_common_name_cache);
+		if (!result || _async_op.GetType() != AsyncOp::eYieldRepeat) maniac_generated_command_pending.reset();
+		return result;
 	}
 
 	enum class ProcessingMode {
 		Constant = 0, // 0 and 1: Parameters read from variables
 		Variable = 1,
-		//VariableIndirect = 2, // Somehow not implemented by ManiacPatch
+		VariableIndirect = 2,
 		Inline = 3, // Parameters are directly provided by the command
 		Expression = 4 // Like 3, but the parameters are calculated from expressions
 	};
 
 	std::vector<int32_t> values;
+	const auto parameter = [&](int index) -> int32_t {
+		return index >= 0 && static_cast<size_t>(index) < com.parameters.size() ? com.parameters[index] : 0;
+	};
+	const uint32_t modes = static_cast<uint32_t>(parameter(0));
+	const auto numeric_mode = [&](int mode, int32_t raw) -> int32_t {
+		return mode == 0 ? raw : mode == 1 ? ReadVariable(raw) : ReadVariableIndirect(raw);
+	};
 
 	// Create command with basic parameters
-	lcf::rpg::EventCommand& cmd = resolved_cmd;
-	cmd.code = ValueOrVariableBitfield(com.parameters[0], 0, com.parameters[1]);
-
-	cmd.string = lcf::DBString(CommandStringOrVariableBitfield(com, 0, 3, 4));
-
-	// Preserve the indentation level so loops and branches can find their pairs
+	lcf::rpg::EventCommand cmd;
+	cmd.easyrpg_maniac_common_name_cache = ManiacPatch::GetGeneratedCommonNameCache();
+	cmd.code = numeric_mode(modes & 15, parameter(1));
 	cmd.indent = com.indent;
+	if (cmd.code == static_cast<int32_t>(Cmd::Maniac_CallCommand)) {
+		return true; // Native 3019 skips a generated 3019 before building its arguments.
+	}
+
+	const int text_mode = (modes >> 12) & 15;
+	cmd.string = lcf::DBString(text_mode == 0 ? std::string_view(com.string)
+		: text_mode == 1 ? ReadString(parameter(4)) : ReadString(ReadVariable(parameter(4))));
 
 	// Determine processing mode
-	auto processing_mode = static_cast<ProcessingMode>((com.parameters[0] >> 4) & 0b1111);
+	auto processing_mode = static_cast<ProcessingMode>((modes >> 4) & 15);
 
 	switch (processing_mode) {
 	case ProcessingMode::Constant:
-	case ProcessingMode::Variable: {
-		int start_index = ValueOrVariable(static_cast<int>(processing_mode), com.parameters[2]);
-		int length = ValueOrVariableBitfield(com.parameters[0], 2, com.parameters[3]);
+	case ProcessingMode::Variable:
+	case ProcessingMode::VariableIndirect:
+	default: {
+		const int start_index = numeric_mode(static_cast<int>(processing_mode), parameter(2));
+		const int length = numeric_mode((modes >> 8) & 15, parameter(3));
+		if (start_index == 0 || length < 1) break;
+		const int64_t high = std::abs(static_cast<int64_t>(start_index)) + length;
+		if (high + 1 > UINT32_MAX) {
+			Output::Error("Call Command: Vector length exceeds uint32 range.");
+		}
 
+		if (start_index < 0) {
+			const auto* frame = GetFramePtr();
+			auto* state = Main_Data::game_maniac_self_variables.get();
+			auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope,
+				frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
+			if (!bank) break;
+			bank->numbers.resize(std::max(bank->numbers.size(), static_cast<size_t>(high + 1)));
+		} else {
+			Main_Data::game_variables->EnsureSize(static_cast<size_t>(high + 1));
+		}
 		for (int i = 0; i < length; ++i) {
-			values.push_back(Main_Data::game_variables->Get(start_index + i));
+			const int id = static_cast<int32_t>(start_index < 0
+				? static_cast<uint32_t>(start_index) - static_cast<uint32_t>(i)
+				: static_cast<uint32_t>(start_index) + static_cast<uint32_t>(i));
+			values.push_back(ReadVariable(id));
 		}
 		break;
 	}
 	case ProcessingMode::Inline: {
-		int value_index = 5; // Start of the values
-		int mode_index = com.parameters[2]; // Mode of the values
-		int length = com.parameters[3];
+		const int mode_index = parameter(2);
+		const int length = std::max(0, numeric_mode((modes >> 8) & 15, parameter(3)));
 
 		for (int i = 0; i < length; ++i) {
-			// The mode is the typical 4 bit packing
-			// Always 4 modes (16 bit) are packing into one parameter
-			// Then the mode_index increments
-			if (i != 0 && i % 4 == 0) {
-				++mode_index;
-			}
-
-			values.push_back(ValueOrVariableBitfield(com, mode_index, i % 4, value_index + i));
+			const int64_t word_index = static_cast<int64_t>(mode_index) + i / 4;
+			const uint32_t word = word_index >= 0 && word_index < com.parameters.size()
+				? static_cast<uint32_t>(com.parameters[static_cast<size_t>(word_index)]) : 0;
+			const int mode = (word >> ((i % 4) * 4)) & 15;
+			values.push_back(numeric_mode(mode, parameter(5 + i)));
 		}
 		break;
 	}
 	case ProcessingMode::Expression: {
-		values = ManiacPatch::ParseExpressions(MakeSpan(com.parameters).subspan(5), *this);
+		if (com.parameters.size() > 5) {
+			values = ManiacPatch::ParseExpressions(MakeSpan(com.parameters).subspan(5), *this);
+		}
 		break;
 	}
-	default:
-		Output::Warning("Call Command: Unsupported Processing Mode: {}", static_cast<int>(processing_mode));
-		return com;
 	}
 
 	// Finalize command parameters
 	cmd.parameters = lcf::DBArray<int32_t>(values.begin(), values.end());
 
 	// Debug output
-	/*
-	Output::Warning("Processing mode: {}", static_cast<int>(processing_mode));
+	/*Output::Warning("Processing mode: {}", static_cast<int>(processing_mode));
 	Output::Warning("Command code: {}", cmd.code);
 	Output::Warning("Command string: {}", cmd.string);
 	std::string params_str;
@@ -6016,40 +8467,14 @@ const lcf::rpg::EventCommand& Game_Interpreter::ResolveEventCommand(const lcf::r
 		params_str += " " + std::to_string(param);
 	}
 	Output::Warning("Command parameters:{}", params_str);
-	Output::Info("--------------------\n");
-	*/
+	Output::Info("--------------------\n");*/
 
-	return cmd;
-}
-
-bool Game_Interpreter::CommandManiacCallCommand(lcf::rpg::EventCommand const& com) {
-	if (!Player::IsPatchManiac()) {
-		return true;
-	}
-
-	const auto& cmd = ResolveEventCommand(com);
-
-	switch (static_cast<Cmd>(cmd.code)) {
-		case Cmd::JumpToLabel:
-		case Cmd::Label:
-		case Cmd::Loop:
-		case Cmd::BreakLoop:
-		case Cmd::EndLoop:
-		case Cmd::EndEventProcessing:
-		case Cmd::EraseEvent:
-			// Everything that is flow control must (unfortunately) run inside
-			// current frame
-			return ExecuteCommand(cmd);
-		default: {
-			// In all other cases our implementation is incompatible to Maniacs
-			// and pushes a new frame containing the command instead of invoking
-			// it directly. Is safer to do.
-			auto new_cmd = cmd;
-			new_cmd.indent = 0; // reset the indent
-			Push<ExecutionType::Eval, EventType::None>({ new_cmd }, GetCurrentEventId(), 0);
-			return true;
-		}
-	}
+	// Native redispatches the generated command in this interpreter invocation.
+	// A busy command returns false against the original 3019 cursor and is regenerated on retry.
+	const bool result = DispatchCommand(cmd);
+	ManiacPatch::SetGeneratedCommonNameCache(cmd.easyrpg_maniac_common_name_cache);
+	if (result && _async_op.GetType() == AsyncOp::eYieldRepeat) maniac_generated_command_pending = std::move(cmd);
+	return result;
 }
 
 bool Game_Interpreter::CommandEasyRpgSetInterpreterFlag(lcf::rpg::EventCommand const& com) {

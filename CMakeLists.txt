@@ -35,6 +35,35 @@ option(CMAKE_FIND_PACKAGE_PREFER_CONFIG
 
 option(PLAYER_NONFREE "For commercial usage disable libraries and fonts that are licensed under (L)GPL." OFF)
 
+# Maniac JavaScript runtime
+add_library(maniac_quickjs STATIC
+	lib/quickjs-ng/cutils.c
+	lib/quickjs-ng/libregexp.c
+	lib/quickjs-ng/libunicode.c
+	lib/quickjs-ng/quickjs.c
+	lib/quickjs-ng/xsum.c)
+set_target_properties(maniac_quickjs PROPERTIES
+	C_STANDARD 11 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+target_include_directories(maniac_quickjs SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/lib/quickjs-ng")
+target_compile_definitions(maniac_quickjs PRIVATE _GNU_SOURCE)
+if(EMSCRIPTEN)
+	target_compile_definitions(maniac_quickjs PRIVATE EMSCRIPTEN=1)
+endif()
+if(WIN32)
+	target_compile_definitions(maniac_quickjs PRIVATE _WIN32_WINNT=0x0601)
+endif()
+if(MSVC)
+	target_compile_options(maniac_quickjs PRIVATE /experimental:c11atomics /wd4244 /wd4267)
+elseif(NOT WIN32)
+	target_link_libraries(maniac_quickjs PRIVATE m)
+	if(NOT EMSCRIPTEN)
+		find_package(Threads)
+		if(Threads_FOUND)
+			target_link_libraries(maniac_quickjs PRIVATE Threads::Threads)
+		endif()
+	endif()
+endif()
+
 # Source Files
 add_library(${PROJECT_NAME} OBJECT
 	src/lcf_data.cpp
@@ -172,6 +201,12 @@ add_library(${PROJECT_NAME} OBJECT
 	src/game_config.h
 	src/game_config_game.cpp
 	src/game_config_game.h
+	src/game_maniac_js.cpp
+	src/game_maniac_js.h
+	src/game_maniac_self_variables.h
+	src/game_netplay.cpp
+	src/game_netplay.h
+	src/netplay_rollback.h
 	src/game_constants.h
 	src/game_constants.cpp
 	src/game_destiny.cpp
@@ -268,6 +303,14 @@ add_library(${PROJECT_NAME} OBJECT
 	src/main_data.h
 	src/maniac_patch.cpp
 	src/maniac_patch.h
+	src/maniac_original_save.h
+	src/maniac_picture_renderer.cpp
+	src/maniac_picture_renderer.h
+	src/maniac_string_storage.h
+	src/game_interpreter_maniac_text_picture.cpp
+	src/maniac_text_cursor.h
+	src/maniac_text_picture.cpp
+	src/maniac_text_picture.h
 	src/map_data.h
 	src/memory_management.h
 	src/message_overlay.cpp
@@ -505,6 +548,23 @@ add_library(${PROJECT_NAME} OBJECT
 #	src/platform/opendingux/opendingux_input_buttons.cpp
 #	src/platform/psp/psp_input_buttons.cpp
 
+target_link_libraries(${PROJECT_NAME} maniac_quickjs)
+
+# These operations must preserve the original order of floating-point arithmetic.
+set(maniac_floating_point_sources
+	src/game_interpreter_control_variables.cpp
+	src/game_interpreter_maniac_text_picture.cpp
+	src/game_pictures.cpp
+	src/maniac_picture_renderer.cpp)
+if(MSVC)
+	set_source_files_properties(${maniac_floating_point_sources} PROPERTIES COMPILE_OPTIONS /fp:strict)
+else()
+	set_source_files_properties(${maniac_floating_point_sources} PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
+if(MSVC)
+	target_link_options(${PROJECT_NAME} INTERFACE /STACK:8388608)
+endif()
+
 # Include directories
 target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
@@ -546,7 +606,9 @@ endif()
 set_property(SOURCE src/version.cpp PROPERTY COMPILE_DEFINITIONS ${PLAYER_VERSION_DEFS})
 
 # Platform setup
-if(NINTENDO_3DS)
+if(EMSCRIPTEN)
+	set(PLAYER_TARGET_PLATFORM Web)
+elseif(NINTENDO_3DS)
 	set(PLAYER_TARGET_PLATFORM "3ds" CACHE STRING "Platform to compile for.")
 elseif(NINTENDO_SWITCH)
 	set(PLAYER_TARGET_PLATFORM "switch" CACHE STRING "Platform to compile for.")
@@ -581,7 +643,22 @@ if(APPLE AND NOT IOS AND NOT CMAKE_SYSTEM_NAME STREQUAL "tvOS")
 	set(MACOS TRUE)
 endif()
 
-if(PLAYER_TARGET_PLATFORM STREQUAL "SDL3")
+if(PLAYER_TARGET_PLATFORM STREQUAL "Web")
+	target_sources(${PROJECT_NAME} PRIVATE
+		src/platform/emscripten/audio.cpp
+		src/platform/emscripten/audio.h
+		src/platform/emscripten/clock.h
+		src/platform/emscripten/interface.cpp
+		src/platform/emscripten/interface.h
+		src/platform/emscripten/movie_player_web.cpp
+		src/platform/emscripten/movie_player_web.h
+		src/platform/emscripten/ui.cpp
+		src/platform/emscripten/ui.h)
+	target_compile_definitions(${PROJECT_NAME} PUBLIC
+		PLAYER_WEB=1 EMSCRIPTEN=1 SUPPORT_MOVIES=1 HAVE_WEB_MOVIE_PLAYER=1)
+	target_compile_options(${PROJECT_NAME} PUBLIC -fwasm-exceptions)
+	target_link_options(${PROJECT_NAME} INTERFACE -fwasm-exceptions -sABORTING_MALLOC=0)
+elseif(PLAYER_TARGET_PLATFORM STREQUAL "SDL3")
 	target_sources(${PROJECT_NAME} PRIVATE
 		src/platform/sdl/sdl3_ui.cpp
 		src/platform/sdl/sdl3_ui.h)
@@ -720,7 +797,9 @@ else()
 endif()
 
 # Sound system to use
-if(PLAYER_TARGET_PLATFORM STREQUAL "SDL3")
+if(PLAYER_TARGET_PLATFORM STREQUAL "Web")
+	set(PLAYER_AUDIO_BACKEND Web)
+elseif(PLAYER_TARGET_PLATFORM STREQUAL "SDL3")
 	set(PLAYER_AUDIO_BACKEND "SDL3" CACHE STRING "Audio system to use. Options: SDL3 OFF")
 	set_property(CACHE PLAYER_AUDIO_BACKEND PROPERTY STRINGS SDL3 OFF)
 elseif(PLAYER_TARGET_PLATFORM STREQUAL "SDL2")
@@ -773,7 +852,7 @@ else()
 endif()
 
 get_property(AUDIO_PROP CACHE PLAYER_AUDIO_BACKEND PROPERTY STRINGS)
-if(NOT PLAYER_AUDIO_BACKEND IN_LIST AUDIO_PROP)
+if(NOT PLAYER_TARGET_PLATFORM STREQUAL "Web" AND NOT PLAYER_AUDIO_BACKEND IN_LIST AUDIO_PROP)
 	message(FATAL_ERROR
 		"Incompatible audio backend ${PLAYER_AUDIO_BACKEND}.\nPlease clear the CMake cache.\nOptions: ${AUDIO_PROP}")
 endif()
@@ -850,6 +929,8 @@ endif()
 if(WIN32)
 	target_compile_definitions(${PROJECT_NAME} PUBLIC SUPPORT_MOVIES=1 HAVE_DIRECTSHOW=1)
 	target_sources(${PROJECT_NAME} PRIVATE
+		src/netplay_lan.cpp
+		src/netplay_lan.h
 		src/registry.cpp
 		src/platform/windows/utils.cpp
 		src/platform/windows/utils.h
@@ -857,7 +938,7 @@ if(WIN32)
 		src/platform/windows/movie_player_dshow.h
 		src/platform/windows/midiout_device_win32.cpp
 		src/platform/windows/midiout_device_win32.h)
-	target_link_libraries(${PROJECT_NAME} ole32 strmiids)
+	target_link_libraries(${PROJECT_NAME} ole32 strmiids gdi32 ws2_32 iphlpapi winmm)
 endif()
 
 if(APPLE)
@@ -876,15 +957,6 @@ if(APPLE)
 	find_library(MACOSFOUNDATION Foundation REQUIRED)
 	find_library(MACOSAUDIOTOOLBOX AudioToolbox REQUIRED)
 	target_link_libraries(${PROJECT_NAME} ${MACOSFOUNDATION} ${MACOSAUDIOUNIT} ${MACOSAUDIOTOOLBOX})
-endif()
-
-if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-	option(PLAYER_JS_BUILD_SHELL
-		"Build the Player executable as a shell file (.html) instead of a standalone javascript file (.js)" OFF)
-	set(PLAYER_JS_GAME_URL "games/" CACHE STRING "Game URL/directory where the web player searches for games")
-	set(PLAYER_JS_OUTPUT_NAME "easyrpg-player" CACHE STRING "Output name of the js, html and wasm files")
-	set_property(SOURCE src/async_handler.cpp APPEND PROPERTY
-		COMPILE_DEFINITIONS "EM_GAME_URL=\"${PLAYER_JS_GAME_URL}\"")
 endif()
 
 # Endianess check
@@ -920,6 +992,7 @@ if(PLAYER_BUILD_LIBLCF)
 			FetchContent_Declare(player_liblcf
 				GIT_REPOSITORY "${PLAYER_BUILD_LIBLCF_GIT}"
 				GIT_TAG "${PLAYER_BUILD_LIBLCF_BRANCH}"
+				GIT_CONFIG core.autocrlf=false
 				PATCH_COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false apply
 					"${CMAKE_CURRENT_SOURCE_DIR}/builds/patches/liblcf-maniac-250921.patch")
 			FetchContent_MakeAvailable(player_liblcf)
@@ -928,18 +1001,33 @@ if(PLAYER_BUILD_LIBLCF)
 		set(LIBLCF_PATH "${lcf_source}" PARENT_SCOPE)
 	endfunction()
 	add_liblcf()
+	if(EMSCRIPTEN)
+		target_compile_options(lcf PRIVATE -fwasm-exceptions)
+	endif()
 	list(APPEND CMAKE_MODULE_PATH "${LIBLCF_PATH}/builds/cmake/Modules")
-	target_link_libraries(${PROJECT_NAME} lcf)
+	set(PLAYER_LIBLCF_TARGET lcf)
+	target_link_libraries(${PROJECT_NAME} ${PLAYER_LIBLCF_TARGET})
 else()
-	# Use system package
+	# A prebuilt liblcf must include the Maniac save fields and, on Web, use native Wasm exceptions.
+	set(PLAYER_LIBLCF_TARGET liblcf::liblcf)
 	player_find_package(NAME liblcf VERSION 0.8.1
-		TARGET liblcf::liblcf
+		TARGET ${PLAYER_LIBLCF_TARGET}
 		REQUIRED)
+endif()
+
+if(EMSCRIPTEN)
+	include(PlayerWebNativeDependencies)
 endif()
 
 # Detect all required libraries
 # PNG pulls in zlib which has a broken config when not both static and shared library are installed
 player_find_package(NAME PNG TARGET PNG::PNG REQUIRED CONFIG_BROKEN)
+if(web_native_png)
+	set_target_properties(PNG::PNG PROPERTIES
+		IMPORTED_LOCATION "${web_native_png}"
+		IMPORTED_LOCATION_RELEASE "${web_native_png}"
+		IMPORTED_LOCATION_DEBUG "${web_native_png}")
+endif()
 player_find_package(NAME fmt TARGET fmt::fmt VERSION 5.2 REQUIRED)
 
 # Do not use player_find_package. enable_language used by pixman on Android does not work properly inside functions
@@ -966,6 +1054,13 @@ player_find_package(NAME freetype
 	CONFIG_BROKEN)
 
 if(TARGET freetype)
+	if(web_native_freetype)
+		set_target_properties(freetype PROPERTIES
+			IMPORTED_LOCATION "${web_native_freetype}"
+			IMPORTED_LOCATION_RELEASE "${web_native_freetype}"
+			IMPORTED_LOCATION_DEBUG "${web_native_freetype}")
+	endif()
+
 	# Harfbuzz config is broken (see https://github.com/harfbuzz/harfbuzz/issues/2316)
 	# They do not plan to fix this as they are moving to meson
 	player_find_package(NAME harfbuzz
@@ -984,8 +1079,8 @@ player_find_package(NAME lhasa
 	TARGET LHASA::liblhasa
 )
 
-# json support
-if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+# JSON is required for Web and Windows netplay.
+if(EMSCRIPTEN OR WIN32)
 	player_find_package(NAME nlohmann_json
 		VERSION 3.9.1
 		DEFINITION HAVE_NLOHMANN_JSON
@@ -1203,7 +1298,7 @@ if(PLAYER_WITH_WQY)
 endif()
 
 # Executable
-if(PLAYER_BUILD_EXECUTABLE AND ${PLAYER_TARGET_PLATFORM} MATCHES "^SDL.*$" AND NOT PLAYER_CONSOLE_PORT)
+if(PLAYER_BUILD_EXECUTABLE AND (PLAYER_TARGET_PLATFORM MATCHES "^SDL" OR EMSCRIPTEN) AND NOT PLAYER_CONSOLE_PORT)
 	if(APPLE)
 		set(EXE_NAME "EasyRPG-Player.app")
 		set_source_files_properties(${${PROJECT_NAME}_BUNDLE_ICON} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
@@ -1243,39 +1338,8 @@ if(PLAYER_BUILD_EXECUTABLE AND ${PLAYER_TARGET_PLATFORM} MATCHES "^SDL.*$" AND N
 
 	target_link_libraries(${EXE_NAME} ${PROJECT_NAME})
 
-	if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-		# Do not confuse this with our own -DUSE_SDL
-		# Prevent Emscripten from pulling in bundled SDL headers that break the build
-		target_compile_options(${PROJECT_NAME} PUBLIC "-sUSE_SDL=0")
-
-		set(PLAYER_JS_PREJS "${CMAKE_CURRENT_SOURCE_DIR}/resources/emscripten/emscripten-pre.js")
-		set(PLAYER_JS_POSTJS "${CMAKE_CURRENT_SOURCE_DIR}/resources/emscripten/emscripten-post.js")
-		set(PLAYER_JS_SHELL "${CMAKE_CURRENT_SOURCE_DIR}/resources/emscripten/emscripten-shell.html")
-
-		set_property(TARGET ${EXE_NAME} PROPERTY LINK_FLAGS
-			"-sALLOW_MEMORY_GROWTH -sMINIFY_HTML=0 -sMODULARIZE -sEXPORT_NAME=createEasyRpgPlayer \
-			 -sEXIT_RUNTIME=0 --bind --pre-js ${PLAYER_JS_PREJS} --post-js ${PLAYER_JS_POSTJS} \
-			 -sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=['$autoResumeAudioContext','$dynCall'] \
-			 -sEXPORTED_RUNTIME_METHODS=['FS','HEAPU8'] \
-			 -sEXPORTED_FUNCTIONS=_main,_malloc,_free")
-		set_source_files_properties("src/platform/sdl/main.cpp" PROPERTIES
-			OBJECT_DEPENDS "${PLAYER_JS_PREJS};${PLAYER_JS_POSTJS};${PLAYER_JS_SHELL}")
-
-		if(PLAYER_JS_BUILD_SHELL)
-			set_target_properties(${EXE_NAME} PROPERTIES SUFFIX ".html")
-			set_property(TARGET ${EXE_NAME} APPEND_STRING PROPERTY LINK_FLAGS " --shell-file ${PLAYER_JS_SHELL}")
-		endif()
-
-		target_compile_options(${PROJECT_NAME} PUBLIC -fno-exceptions)
-
-		target_sources(${PROJECT_NAME} PRIVATE
-				src/platform/emscripten/clock.h
-				src/platform/emscripten/interface.cpp
-				src/platform/emscripten/interface.h)
-
-		target_link_libraries(${EXE_NAME} "idbfs.js")
-
-		set_target_properties(${EXE_NAME} PROPERTIES OUTPUT_NAME "${PLAYER_JS_OUTPUT_NAME}")
+	if(EMSCRIPTEN)
+		include(PlayerWeb)
 	endif()
 
 	# installation
@@ -1304,12 +1368,11 @@ if(PLAYER_BUILD_EXECUTABLE AND ${PLAYER_TARGET_PLATFORM} MATCHES "^SDL.*$" AND N
 		install(FILES $<TARGET_PDB_FILE:${EXE_NAME}> DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
 	endif()
 
-	if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-		# Emscripten does not install the wasm file (or the js file when building a shell)
-		if(PLAYER_JS_BUILD_SHELL)
-			install(FILES ${CMAKE_CURRENT_BINARY_DIR}/${PLAYER_JS_OUTPUT_NAME}.js DESTINATION ${CMAKE_INSTALL_BINDIR})
+	if(EMSCRIPTEN)
+		install(FILES ${PLAYER_WEB_ARTIFACTS} DESTINATION ${CMAKE_INSTALL_BINDIR})
+		if(PLAYER_WEB_JSPI)
+			install(TARGETS ${EXE_NAME}_asyncify RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 		endif()
-		install(FILES ${CMAKE_CURRENT_BINARY_DIR}/${PLAYER_JS_OUTPUT_NAME}.wasm DESTINATION ${CMAKE_INSTALL_BINDIR})
 	endif()
 elseif(PLAYER_CONSOLE_PORT AND NOT PLAYER_TARGET_PLATFORM STREQUAL "libretro")
 	set(CPACK_PLATFORM "${PLAYER_TARGET_PLATFORM}")
@@ -1576,7 +1639,7 @@ if(PLAYER_ENABLE_TESTS)
 			PUBLIC DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS=1)
 
 		target_link_libraries(test_runner_player "nodefs.js")
-		set_property(TARGET test_runner_player PROPERTY LINK_FLAGS "-sALLOW_MEMORY_GROWTH --bind")
+		target_link_options(test_runner_player PRIVATE -sALLOW_MEMORY_GROWTH --bind -sASYNCIFY=1)
 	else()
 		target_compile_definitions(test_runner_player
 			PUBLIC EP_TEST_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/assets\")

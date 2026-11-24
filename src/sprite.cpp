@@ -48,7 +48,7 @@ void Sprite::BlitScreen(Bitmap& dst) {
 
 	bitmap_changed = false;
 
-	Rect rect = src_rect_effect.GetSubRect(src_rect);
+	Rect rect = bitmap_frame ? bitmap_frame->GetRect() : src_rect_effect.GetSubRect(src_rect);
 	if (draw_bitmap == bitmap_effects) {
 		// When a "sprite rect" (src_rect_effect) is used bitmap_effects
 		// only has the size of this subrect instead of the whole bitmap
@@ -90,6 +90,20 @@ BitmapRef Sprite::RefreshBitmap(bool check_oob) {
 
 	src_rect_effect.Adjust(bitmap->GetWidth(), bitmap->GetHeight());
 
+	BitmapRef source = bitmap;
+	if (bitmap->GetWidth() > Bitmap::max_composite_dimension ||
+			bitmap->GetHeight() > Bitmap::max_composite_dimension) {
+		auto frame = src_rect_effect.GetSubRect(src_rect);
+		frame.Adjust(bitmap->GetRect());
+		if (frame.IsEmpty()) return {};
+		if (!bitmap_frame || bitmap_changed || dirty || frame != bitmap_frame_src_rect) {
+			bitmap_frame = Bitmap::CreateReadOnlyView(bitmap, frame);
+			bitmap_frame_src_rect = frame;
+			bitmap_effects.reset();
+		}
+		source = bitmap_frame;
+	}
+
 	bool no_effects = !IsSpriteEffectActive();
 	bool effects_changed = tone_effect != current_tone ||
 		flash_effect != current_flash ||
@@ -103,7 +117,7 @@ BitmapRef Sprite::RefreshBitmap(bool check_oob) {
 	}
 
 	if (no_effects) {
-		return bitmap;
+		return source;
 	} else if (bitmap_effects) {
 		return bitmap_effects;
 	} else {
@@ -112,7 +126,8 @@ BitmapRef Sprite::RefreshBitmap(bool check_oob) {
 		current_flip_x = flipx_effect;
 		current_flip_y = flipy_effect;
 
-		bitmap_effects = Cache::SpriteEffect(bitmap, src_rect_effect, flipx_effect, flipy_effect, tone_effect, flash_effect, dirty);
+		bitmap_effects = Cache::SpriteEffect(source, bitmap_frame ? source->GetRect() : src_rect_effect,
+			flipx_effect, flipy_effect, tone_effect, flash_effect, dirty);
 		bitmap_effects_src_rect = src_rect_effect;
 
 		dirty = false;
@@ -128,8 +143,25 @@ bool Sprite::IsSpriteEffectActive() const {
 	return tone || flash || flip;
 }
 
+BitmapRef Sprite::GetPreparedBitmap(Rect& rect) const {
+	// A newly assigned backing must not expose effects belonging to the previous image.
+	if (bitmap_changed) return bitmap;
+	if (bitmap_frame) rect = bitmap_frame->GetRect();
+	if (bitmap_effects) {
+		if (!bitmap_frame) {
+			rect.x -= bitmap_effects_src_rect.x;
+			rect.y -= bitmap_effects_src_rect.y;
+		}
+		if (current_flip_x) rect.x = bitmap_effects->GetWidth() - rect.x - rect.width;
+		if (current_flip_y) rect.y = bitmap_effects->GetHeight() - rect.y - rect.height;
+		return bitmap_effects;
+	}
+	return bitmap_frame ? bitmap_frame : bitmap;
+}
+
 void Sprite::SetBitmap(BitmapRef const& nbitmap) {
 	bitmap = nbitmap;
+	bitmap_frame.reset();
 	if (!bitmap) {
 		src_rect = Rect();
 	} else {
