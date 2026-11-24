@@ -238,6 +238,9 @@ class Font {
 	/** Resolve a Windows font family (including GDI substitution), or return nullptr. */
 	static FontRef Default();
 	static FontRef Default(bool use_mincho);
+	// Export advances from both effective message font slots.
+	// Sparse output (*) is only defined for the built-in bitmap fonts.
+	static bool WriteFontWidths(std::istream& input, std::ostream& output);
 	static FontRef DefaultBitmapFont();
 	static FontRef DefaultBitmapFont(bool use_mincho);
 	static void SetDefault(FontRef new_default, bool use_mincho);
