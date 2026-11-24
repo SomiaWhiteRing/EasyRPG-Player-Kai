@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.22...4.4 FATAL_ERROR)
 project(EasyRPG_Player VERSION 0.8.1
 	DESCRIPTION "Interpreter for RPG Maker 2000/2003 games"
 	HOMEPAGE_URL "https://easyrpg.org"
-	LANGUAGES CXX)
+	LANGUAGES CXX C)
 
 # Extra CMake Module files
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/builds/cmake/Modules")
@@ -901,31 +901,34 @@ set(CMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "")
 set(CMAKE_XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.easyrpg.player")
 
 # liblcf
-option(PLAYER_BUILD_LIBLCF "For developers: Clone liblcf and builds it along with the Player." OFF)
+option(PLAYER_BUILD_LIBLCF "Build liblcf with the required Maniac save fields" ON)
 set(PLAYER_BUILD_LIBLCF_GIT "https://github.com/EasyRPG/liblcf.git"
-	CACHE STRING "Git repository of liblcf to clone. Requires PLAYER_BUILD_LIBLCF=ON.")
-set(PLAYER_BUILD_LIBLCF_BRANCH "master"
-	CACHE STRING "Branch of the liblcf repository to clone. Requires PLAYER_BUILD_LIBLCF=ON.")
+	CACHE STRING "Git repository of liblcf")
+set(PLAYER_BUILD_LIBLCF_BRANCH "6854310c3432e553fd4ae672ce861899c80c3bd0"
+	CACHE STRING "liblcf revision for the Maniac compatibility patch")
 
 if(PLAYER_BUILD_LIBLCF)
-	# liblcf is built as part of this cmake file
-	set(LIBLCF_PATH "${CMAKE_CURRENT_SOURCE_DIR}/lib/liblcf")
-	if(NOT EXISTS ${LIBLCF_PATH})
-		find_package(Git REQUIRED)
-		execute_process(COMMAND ${GIT_EXECUTABLE} clone "--depth=1" "--branch"
-			"${PLAYER_BUILD_LIBLCF_BRANCH}"
-			"${PLAYER_BUILD_LIBLCF_GIT}"
-			"${LIBLCF_PATH}")
-	endif()
-	list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/lib/liblcf/builds/cmake/Modules")
-
-	# Always build static liblcf and do not install it
 	function(add_liblcf)
 		set(BUILD_SHARED_LIBS OFF)
 		set(LIBLCF_ENABLE_INSTALL OFF)
-		add_subdirectory(${LIBLCF_PATH})
+		if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/lib/liblcf/CMakeLists.txt")
+			set(lcf_source "${CMAKE_CURRENT_SOURCE_DIR}/lib/liblcf")
+			add_subdirectory("${lcf_source}" "${CMAKE_CURRENT_BINARY_DIR}/lib/liblcf")
+		else()
+			include(FetchContent)
+			find_package(Git REQUIRED)
+			FetchContent_Declare(player_liblcf
+				GIT_REPOSITORY "${PLAYER_BUILD_LIBLCF_GIT}"
+				GIT_TAG "${PLAYER_BUILD_LIBLCF_BRANCH}"
+				PATCH_COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false apply
+					"${CMAKE_CURRENT_SOURCE_DIR}/builds/patches/liblcf-maniac-250921.patch")
+			FetchContent_MakeAvailable(player_liblcf)
+			set(lcf_source "${player_liblcf_SOURCE_DIR}")
+		endif()
+		set(LIBLCF_PATH "${lcf_source}" PARENT_SCOPE)
 	endfunction()
 	add_liblcf()
+	list(APPEND CMAKE_MODULE_PATH "${LIBLCF_PATH}/builds/cmake/Modules")
 	target_link_libraries(${PROJECT_NAME} lcf)
 else()
 	# Use system package
@@ -1633,7 +1636,7 @@ endif()
 message(STATUS "")
 
 if(PLAYER_BUILD_LIBLCF)
-	message(STATUS "liblcf: Built from ${PLAYER_BUILD_LIBLCF_GIT}")
+	message(STATUS "liblcf: Built from ${LIBLCF_PATH}")
 	message(STATUS "")
 endif()
 
