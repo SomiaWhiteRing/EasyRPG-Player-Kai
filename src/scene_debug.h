@@ -22,6 +22,7 @@
 #include <vector>
 #include "game_interpreter_debug.h"
 #include "scene.h"
+#include "sprite.h"
 #include "window_command.h"
 #include "window_numberinput.h"
 #include "window_varlist.h"
@@ -161,6 +162,7 @@ private:
 	std::unique_ptr<Window_Interpreter> interpreter_window;
 	/** Displays picture debug info. */
 	std::unique_ptr<Window_DebugPictureInfo> picture_info_window;
+	std::unique_ptr<Sprite> current_map_info;
 
 	struct StackFrame {
 		UiMode uimode = eUiMain;
