@@ -110,7 +110,7 @@ index 2e82eaf..ffaf91e 100644
  SaveEventExecState,keyinput_decision,f,Int32,0x18,0,0,0,Maniac: Mouse Left (Bit 1)
  SaveEventExecState,keyinput_cancel,f,Int32,0x19,0,0,0,Maniac: Mouse Right (Bit 1)
 diff --git a/generator/csv/fields_easyrpg.csv b/generator/csv/fields_easyrpg.csv
-index 62b5fc7..4fa4902 100644
+index 62b5fc7..4217c22 100644
 --- a/generator/csv/fields_easyrpg.csv
 +++ b/generator/csv/fields_easyrpg.csv
 @@ -1,14 +1,42 @@
@@ -174,23 +174,21 @@ index 62b5fc7..4fa4902 100644
  SaveSystem,maniac_message_window_width,f,Int32,0x2D,0,0,0,Width of the message window in pixels
  SaveSystem,maniac_message_window_height,f,Int32,0x2E,0,0,0,Height of the message window in pixels
  SaveSystem,maniac_message_font_name,f,DBString,0x2F,,0,0,Font to use in the message window
-@@ -52,10 +84,12 @@ SaveSystem,maniac_message_hook_callback_system_variable,f,Int32,0x43,0,0,0,Varia
+@@ -52,9 +84,11 @@ SaveSystem,maniac_message_hook_callback_system_variable,f,Int32,0x43,0,0,0,Varia
  SaveSystem,maniac_message_hook_callback_system_string_variable,f,Int32,0x44,0,0,0,String Variable populated when hook is invoked
  SaveSystem,maniac_message_hook_callback_user_variable,f,Int32,0x45,0,0,0,Variable (starting range) populated when hook is invoked
  SaveSystem,maniac_message_hook_callback_user_string_variable,f,Int32,0x46,0,0,0,String Variable populated when hook is invoked (TODO: Difference between System and User callback)
 -SaveSystem,maniac_battle_origin,f,Int32,0x85,0,0,0,Position of the Battle Screen
 -SaveSystem,maniac_frameskip,,Int32,0x88,0,0,0,"FatalMix Frameskip (0=None, 1=1/5, 2=1/3, 3=1/2)"
 -SaveSystem,maniac_picture_limit,,Int32,0x89,0,0,0,FatalMix Picture Limit
--SaveSystem,maniac_options,,Vector<UInt8>,0x8A,,0,0,"Various FatalMix options (XX XA XB XC). A: MsgSkip OFF/RShift (0/4) B: TestPlay Keep/ON/OFF (0/2/4), C: Pause focus lost Wait/Run (0/1)"
 +SaveSystem,maniac_battle_origin,f,UInt8,0x85,0,0,0,Maniac battle alignment low byte (0=center; 1-8 corners/edges; otherwise zero offset)
 +SaveSystem,maniac_disabled_features,,Int32,0x87,0,0,0,Maniac feature disable mask (not FPS)
 +SaveSystem,maniac_fps_request,,Int32,0xC9,0,0,0,Player private Maniac FPS request
 +SaveSystem,maniac_frameskip,,UInt8,0x88,0,0,0,"Maniac raw frame-skip byte; low2 select None/4 draws then skip/2 draws then skip/1 draw then skip"
 +SaveSystem,maniac_picture_limit,,Int32,0x89,1000,0,0,Maniac raw picture limit request with default 1000 and effective minimum 1
-+SaveSystem,maniac_run_when_inactive,,Int32,0x8A,0,0,0,Maniac inactive execution BER scalar narrowed to low byte on runtime load
+ SaveSystem,maniac_options,,Vector<UInt8>,0x8A,,0,0,"Various FatalMix options (XX XA XB XC). A: MsgSkip OFF/RShift (0/4) B: TestPlay Keep/ON/OFF (0/2/4), C: Pause focus lost Wait/Run (0/1)"
  SaveSystem,maniac_joypad_bindings,,Vector<UInt8>,0x8B,,0,0,"JoyLeft, JoyRight, JoyUp, JoyDown, Joy1, ... Joy12"
  SaveSystem,maniac_message_spacing_char,f,Int32,0x8E,0,0,0,Additional spacing between characters in the message window (Editor value - 1)
- SaveSystem,maniac_message_spacing_line,f,Int32,0x8F,0,0,0,Additional spacing between lines in the message window (Editor value - 1)
 @@ -137,6 +171,7 @@ Terms,easyrpg_battle2k3_escape,f,DBString,0xD8,DBString(kDefaultTerm),0,1,RPG Ma
  Terms,easyrpg_battle2k3_special_combat_back,f,DBString,0xD9,,0,1,Message for back and pincer attack
  Terms,easyrpg_battle2k3_skill,f,DBString,0xDA,DBString(kDefaultTerm),0,1,RPG Maker 2003 battle general skill start notification
@@ -325,7 +323,7 @@ index 2581cc1..dbf0e35 100644
  			easyrpg_alternative_exp = 0xC8,
  			/** Available battle options where 0=Battle 1=AutoBattle 2=Escape 3=Win 4=Lose */
 diff --git a/src/generated/lcf/lsd/chunks.h b/src/generated/lcf/lsd/chunks.h
-index 10ea25a..0382045 100644
+index 10ea25a..b116376 100644
 --- a/src/generated/lcf/lsd/chunks.h
 +++ b/src/generated/lcf/lsd/chunks.h
 @@ -84,8 +84,26 @@ namespace LSD_Reader {
@@ -370,7 +368,7 @@ index 10ea25a..0382045 100644
  			/** Width of the message window in pixels */
  			maniac_message_window_width = 0x2D,
  			/** Height of the message window in pixels */
-@@ -188,14 +210,18 @@ namespace LSD_Reader {
+@@ -188,13 +210,17 @@ namespace LSD_Reader {
  			maniac_message_hook_callback_user_variable = 0x45,
  			/** String Variable populated when hook is invoked (TODO: Difference between System and User callback) */
  			maniac_message_hook_callback_user_string_variable = 0x46,
@@ -388,12 +386,10 @@ index 10ea25a..0382045 100644
 +			/** Maniac raw picture limit request with default 1000 and effective minimum 1 */
  			maniac_picture_limit = 0x89,
 -			/** Various FatalMix options (XX XA XB XC). A: MsgSkip OFF/RShift (0/4) B: TestPlay Keep/ON/OFF (0/2/4), C: Pause focus lost Wait/Run (0/1) */
--			maniac_options = 0x8A,
 +			/** Maniac inactive execution BER scalar narrowed to low byte on runtime load */
-+			maniac_run_when_inactive = 0x8A,
+ 			maniac_options = 0x8A,
  			/** JoyLeft, JoyRight, JoyUp, JoyDown, Joy1, ... Joy12 */
  			maniac_joypad_bindings = 0x8B,
- 			/** Additional spacing between characters in the message window (Editor value - 1) */
 @@ -265,7 +291,25 @@ namespace LSD_Reader {
  			/** int */
  			weather = 0x30,
@@ -916,7 +912,7 @@ index 6d0f6c7..f5fc2a6 100644
  
  	inline bool operator!=(const SaveScreen& l, const SaveScreen& r) {
 diff --git a/src/generated/lcf/rpg/savesystem.h b/src/generated/lcf/rpg/savesystem.h
-index 290cab8..5a58262 100644
+index 290cab8..b1c0b67 100644
 --- a/src/generated/lcf/rpg/savesystem.h
 +++ b/src/generated/lcf/rpg/savesystem.h
 @@ -79,7 +79,16 @@ namespace rpg {
@@ -954,13 +950,12 @@ index 290cab8..5a58262 100644
 -		int32_t maniac_battle_origin = 0;
 -		int32_t maniac_frameskip = 0;
 -		int32_t maniac_picture_limit = 0;
--		std::vector<uint8_t> maniac_options;
 +		uint8_t maniac_battle_origin = 0;
 +		int32_t maniac_disabled_features = 0;
 +		int32_t maniac_fps_request = 0;
 +		uint8_t maniac_frameskip = 0;
 +		int32_t maniac_picture_limit = 1000;
-+		int32_t maniac_run_when_inactive = 0;
+ 		std::vector<uint8_t> maniac_options;
  		std::vector<uint8_t> maniac_joypad_bindings;
  		int32_t maniac_message_spacing_char = 0;
  		int32_t maniac_message_spacing_line = 0;
@@ -1002,7 +997,7 @@ index 290cab8..5a58262 100644
  		&& l.maniac_message_window_width == r.maniac_message_window_width
  		&& l.maniac_message_window_height == r.maniac_message_window_height
  		&& l.maniac_message_font_name == r.maniac_message_font_name
-@@ -240,9 +271,11 @@ namespace rpg {
+@@ -240,6 +271,8 @@ namespace rpg {
  		&& l.maniac_message_hook_callback_user_variable == r.maniac_message_hook_callback_user_variable
  		&& l.maniac_message_hook_callback_user_string_variable == r.maniac_message_hook_callback_user_string_variable
  		&& l.maniac_battle_origin == r.maniac_battle_origin
@@ -1010,11 +1005,7 @@ index 290cab8..5a58262 100644
 +		&& l.maniac_fps_request == r.maniac_fps_request
  		&& l.maniac_frameskip == r.maniac_frameskip
  		&& l.maniac_picture_limit == r.maniac_picture_limit
--		&& l.maniac_options == r.maniac_options
-+		&& l.maniac_run_when_inactive == r.maniac_run_when_inactive
- 		&& l.maniac_joypad_bindings == r.maniac_joypad_bindings
- 		&& l.maniac_message_spacing_char == r.maniac_message_spacing_char
- 		&& l.maniac_message_spacing_line == r.maniac_message_spacing_line;
+ 		&& l.maniac_options == r.maniac_options
 @@ -256,56 +289,56 @@ namespace rpg {
  
  	template <typename F, typename ParentCtx = Context<void,void>>
@@ -1749,7 +1740,7 @@ index 7ce4eae..443087f 100644
  };
  
 diff --git a/src/generated/lsd_savesystem.cpp b/src/generated/lsd_savesystem.cpp
-index ce5ac87..2f22cbf 100644
+index ce5ac87..1e6bd9c 100644
 --- a/src/generated/lsd_savesystem.cpp
 +++ b/src/generated/lsd_savesystem.cpp
 @@ -61,11 +61,11 @@ static CountField<rpg::SaveSystem, std::vector<bool>> static_size_switches(
@@ -1925,21 +1916,6 @@ index ce5ac87..2f22cbf 100644
  	&rpg::SaveSystem::maniac_frameskip,
  	LSD_Reader::ChunkSaveSystem::maniac_frameskip,
  	"maniac_frameskip",
-@@ -529,10 +620,10 @@ static TypedField<rpg::SaveSystem, int32_t> static_maniac_picture_limit(
- 	0,
- 	0
- );
--static TypedField<rpg::SaveSystem, std::vector<uint8_t>> static_maniac_options(
--	&rpg::SaveSystem::maniac_options,
--	LSD_Reader::ChunkSaveSystem::maniac_options,
--	"maniac_options",
-+static TypedField<rpg::SaveSystem, int32_t> static_maniac_run_when_inactive(
-+	&rpg::SaveSystem::maniac_run_when_inactive,
-+	LSD_Reader::ChunkSaveSystem::maniac_run_when_inactive,
-+	"maniac_run_when_inactive",
- 	0,
- 	0
- );
 @@ -579,7 +670,16 @@ Field<rpg::SaveSystem> const* Struct<rpg::SaveSystem>::fields[] = {
  	&static_face_right,
  	&static_face_flip,
@@ -1968,7 +1944,7 @@ index ce5ac87..2f22cbf 100644
  	&static_maniac_message_window_width,
  	&static_maniac_message_window_height,
  	&static_maniac_message_font_name,
-@@ -632,9 +734,11 @@ Field<rpg::SaveSystem> const* Struct<rpg::SaveSystem>::fields[] = {
+@@ -632,6 +734,8 @@ Field<rpg::SaveSystem> const* Struct<rpg::SaveSystem>::fields[] = {
  	&static_maniac_message_hook_callback_user_variable,
  	&static_maniac_message_hook_callback_user_string_variable,
  	&static_maniac_battle_origin,
@@ -1976,11 +1952,7 @@ index ce5ac87..2f22cbf 100644
 +	&static_maniac_fps_request,
  	&static_maniac_frameskip,
  	&static_maniac_picture_limit,
--	&static_maniac_options,
-+	&static_maniac_run_when_inactive,
- 	&static_maniac_joypad_bindings,
- 	&static_maniac_message_spacing_char,
- 	&static_maniac_message_spacing_line,
+ 	&static_maniac_options,
 diff --git a/src/generated/rpg_save.cpp b/src/generated/rpg_save.cpp
 index 38ead6e..74ccc59 100644
 --- a/src/generated/rpg_save.cpp
@@ -2164,7 +2136,7 @@ index 01ab1b5..85bee12 100644
  	return os;
  }
 diff --git a/src/generated/rpg_savesystem.cpp b/src/generated/rpg_savesystem.cpp
-index 5a4ce90..a37b002 100644
+index 5a4ce90..f68ecf8 100644
 --- a/src/generated/rpg_savesystem.cpp
 +++ b/src/generated/rpg_savesystem.cpp
 @@ -49,7 +49,16 @@ std::ostream& operator<<(std::ostream& os, const SaveSystem& obj) {
@@ -2199,7 +2171,7 @@ index 5a4ce90..a37b002 100644
  	os << ", maniac_message_window_width="<< obj.maniac_message_window_width;
  	os << ", maniac_message_window_height="<< obj.maniac_message_window_height;
  	os << ", maniac_message_font_name="<< obj.maniac_message_font_name;
-@@ -106,13 +117,11 @@ std::ostream& operator<<(std::ostream& os, const SaveSystem& obj) {
+@@ -106,6 +117,8 @@ std::ostream& operator<<(std::ostream& os, const SaveSystem& obj) {
  	os << ", maniac_message_hook_callback_user_variable="<< obj.maniac_message_hook_callback_user_variable;
  	os << ", maniac_message_hook_callback_user_string_variable="<< obj.maniac_message_hook_callback_user_string_variable;
  	os << ", maniac_battle_origin="<< obj.maniac_battle_origin;
@@ -2207,15 +2179,7 @@ index 5a4ce90..a37b002 100644
 +	os << ", maniac_fps_request="<< obj.maniac_fps_request;
  	os << ", maniac_frameskip="<< obj.maniac_frameskip;
  	os << ", maniac_picture_limit="<< obj.maniac_picture_limit;
--	os << ", maniac_options=";
--	for (size_t i = 0; i < obj.maniac_options.size(); ++i) {
--		os << (i == 0 ? "[" : ", ") << obj.maniac_options[i];
--	}
--	os << "]";
-+	os << ", maniac_run_when_inactive="<< obj.maniac_run_when_inactive;
- 	os << ", maniac_joypad_bindings=";
- 	for (size_t i = 0; i < obj.maniac_joypad_bindings.size(); ++i) {
- 		os << (i == 0 ? "[" : ", ") << obj.maniac_joypad_bindings[i];
+ 	os << ", maniac_options=";
 diff --git a/src/generated/rpg_system.cpp b/src/generated/rpg_system.cpp
 index a8c7bff..0a7558f 100644
 --- a/src/generated/rpg_system.cpp
