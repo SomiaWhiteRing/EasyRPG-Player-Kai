@@ -197,7 +197,11 @@ bool Game_Screen::PlayMovie(std::string filename,
 		return false;
 	}
 
+#ifdef HAVE_ANDROID_MOVIE_PLAYER
+	auto full_path = movie_path;
+#else
 	auto full_path = FileFinder::MakePath(FileFinder::GetFullFilesystemPath(FileFinder::Game()), movie_path);
+#endif
 
 	if (!movie_player) {
 		movie_player = MoviePlayer::Create();
@@ -224,6 +228,13 @@ bool Game_Screen::PlayMovie(std::string filename,
 
 bool Game_Screen::IsMoviePlaying() const {
 	return movie_player && movie_player->IsPlaying();
+}
+
+void Game_Screen::DrawMovie(Bitmap& dst) {
+	if (!movie_player) return;
+	const int width = movie_res_x > 0 ? movie_res_x : movie_player->GetNativeWidth();
+	const int height = movie_res_y > 0 ? movie_res_y : movie_player->GetNativeHeight();
+	movie_player->Draw(dst, {movie_pos_x, movie_pos_y, width, height});
 }
 
 bool Game_Screen::ConsumeMovieFinished() {

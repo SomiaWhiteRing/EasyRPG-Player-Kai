@@ -34,6 +34,7 @@ class Game_Battler;
 class Screen;
 class Weather;
 class MoviePlayer;
+class Bitmap;
 
 class Game_Screen {
 
@@ -58,6 +59,7 @@ public:
 	bool PlayMovie(std::string filename,
 			int pos_x, int pos_y, int res_x, int res_y);
 	bool IsMoviePlaying() const;
+	void DrawMovie(Bitmap& dst);
 	bool ConsumeMovieFinished();
 	void Update();
 

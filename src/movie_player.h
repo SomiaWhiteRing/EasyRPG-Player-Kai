@@ -24,6 +24,8 @@
 
 #include "rect.h"
 
+class Bitmap;
+
 class MoviePlayer {
 public:
 	virtual ~MoviePlayer() = default;
@@ -32,6 +34,8 @@ public:
 	virtual void Update(const Rect& dst_rect) = 0;
 	virtual void Stop() = 0;
 	virtual bool IsPlaying() const = 0;
+	virtual bool HasError() const;
+	virtual void Draw(Bitmap&, const Rect&) {}
 	virtual int GetNativeWidth() const = 0;
 	virtual int GetNativeHeight() const = 0;
 

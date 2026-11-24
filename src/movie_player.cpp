@@ -20,10 +20,24 @@
 #ifdef _WIN32
 #include "platform/windows/movie_player_dshow.h"
 #endif
+#ifdef HAVE_WEB_MOVIE_PLAYER
+#include "platform/emscripten/movie_player_web.h"
+#endif
+#ifdef HAVE_ANDROID_MOVIE_PLAYER
+#include "platform/android/movie_player_android.h"
+#endif
+
+bool MoviePlayer::HasError() const {
+	return false;
+}
 
 std::unique_ptr<MoviePlayer> MoviePlayer::Create() {
 #ifdef HAVE_DIRECTSHOW
 	return std::make_unique<DirectShowMoviePlayer>();
+#elif defined(HAVE_WEB_MOVIE_PLAYER)
+	return std::make_unique<WebMoviePlayer>();
+#elif defined(HAVE_ANDROID_MOVIE_PLAYER)
+	return std::make_unique<AndroidMoviePlayer>();
 #else
 	return {};
 #endif

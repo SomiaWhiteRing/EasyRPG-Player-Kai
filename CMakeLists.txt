@@ -843,6 +843,10 @@ if(ANDROID)
 	target_link_libraries(${PROJECT_NAME} android log)
 endif()
 
+if(ANDROID)
+	include(builds/cmake/Modules/PlayerAndroidMovie.cmake)
+endif()
+
 if(WIN32)
 	target_compile_definitions(${PROJECT_NAME} PUBLIC SUPPORT_MOVIES=1 HAVE_DIRECTSHOW=1)
 	target_sources(${PROJECT_NAME} PRIVATE
