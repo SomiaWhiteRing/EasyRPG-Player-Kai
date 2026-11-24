@@ -15,6 +15,10 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ScrollView;
 
 import androidx.annotation.NonNull;
 import androidx.core.view.GravityCompat;
@@ -131,6 +135,9 @@ public class ButtonMappingActivity extends BaseActivity implements NavigationVie
         if (item.getItemId() == R.id.button_mapping_menu_add_button) {
             showSupportedButton();
             openOrCloseMenu();
+        } else if (item.getItemId() == R.id.button_mapping_menu_add_custom_button) {
+            showCustomKeyboard();
+            openOrCloseMenu();
         } else if (item.getItemId() == R.id.button_mapping_menu_reset) {
             if (orientation == InputLayout.Orientation.ORIENTATION_HORIZONTAL) {
                 buttonList = InputLayout.getDefaultInputLayoutHorizontal(this).getButtonList();
@@ -196,7 +203,6 @@ public class ButtonMappingActivity extends BaseActivity implements NavigationVie
                 ctx.getString(R.string.key_enter),
                 ctx.getString(R.string.key_cancel),
                 ctx.getString(R.string.key_shift),
-                "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "+", "-", "*", "/",
                 ctx.getString(R.string.menu),
                 ctx.getString(R.string.key_fast_forward),
                 ctx.getString(R.string.key_debug_menu),
@@ -212,6 +218,93 @@ public class ButtonMappingActivity extends BaseActivity implements NavigationVie
         alert.show();
     }
 
+    private void showCustomKeyboard() {
+        String[] rows = {
+                "ESCAPE _:1 F1 F2 F3 F4 _:0.5 F5 F6 F7 F8 _:0.5 F9 F10 F11 F12",
+                "GRAVE 1 2 3 4 5 6 7 8 9 0 MINUS EQUALS DEL:2 _:0.5 INSERT HOME PAGE_UP _:0.5 NUM_LOCK NUMPAD_DIVIDE NUMPAD_MULTIPLY NUMPAD_SUBTRACT",
+                "TAB:1.5 Q W E R T Y U I O P LEFT_BRACKET RIGHT_BRACKET BACKSLASH:1.5 _:0.5 FORWARD_DEL MOVE_END PAGE_DOWN _:0.5 NUMPAD_7 NUMPAD_8 NUMPAD_9 NUMPAD_ADD",
+                "CAPS_LOCK:1.75 A S D F G H J K L SEMICOLON APOSTROPHE ENTER:2.25 _:4 NUMPAD_4 NUMPAD_5 NUMPAD_6 _:1",
+                "SHIFT_LEFT:2.25 Z X C V B N M COMMA PERIOD SLASH SHIFT_RIGHT:2.75 _:1.5 DPAD_UP _:1.5 NUMPAD_1 NUMPAD_2 NUMPAD_3 NUMPAD_ENTER",
+                "CTRL_LEFT:1.25 _:1.25 ALT_LEFT:1.25 SPACE:6.25 ALT_RIGHT:1.25 _:1.25 _:1.25 CTRL_RIGHT:1.25 _:0.5 DPAD_LEFT DPAD_DOWN DPAD_RIGHT _:0.5 NUMPAD_0:2 NUMPAD_DOT"
+        };
+        int[] reserved = {
+                KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SPACE,
+                KeyEvent.KEYCODE_Z, KeyEvent.KEYCODE_X, KeyEvent.KEYCODE_B,
+                KeyEvent.KEYCODE_E, KeyEvent.KEYCODE_F, KeyEvent.KEYCODE_GRAVE,
+                KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT,
+                KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT,
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_F1, KeyEvent.KEYCODE_F2, KeyEvent.KEYCODE_F3,
+                KeyEvent.KEYCODE_F4, KeyEvent.KEYCODE_F5, KeyEvent.KEYCODE_F7,
+                KeyEvent.KEYCODE_F9, KeyEvent.KEYCODE_F10, KeyEvent.KEYCODE_F11, KeyEvent.KEYCODE_F12,
+                KeyEvent.KEYCODE_NUMPAD_ENTER
+        };
+        int keyWidth = (int) (56 * getResources().getDisplayMetrics().density);
+        int keyHeight = (int) (52 * getResources().getDisplayMetrics().density);
+        FrameLayout keyboard = new FrameLayout(this);
+        HorizontalScrollView horizontal = new HorizontalScrollView(this);
+        horizontal.addView(keyboard, new ViewGroup.LayoutParams(keyWidth * 23, keyHeight * rows.length));
+        ScrollView vertical = new ScrollView(this);
+        vertical.addView(horizontal);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.add_custom_button)
+                .setView(vertical)
+                .create();
+        for (int rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+            int x = 0;
+            for (String entry : rows[rowIndex].split(" ")) {
+                String[] parts = entry.split(":");
+                String name = parts[0];
+                int width = parts.length == 2 ? (int) (keyWidth * Float.parseFloat(parts[1])) : keyWidth;
+                if (name.equals("_")) {
+                    x += width;
+                    continue;
+                }
+                int code = KeyEvent.keyCodeFromString("KEYCODE_" + name);
+                Button key = new Button(this);
+                key.setText(VirtualButton.customKeyLabel(code).replace("Num ", ""));
+                key.setTextSize(12);
+                key.setAllCaps(false);
+                key.setPadding(0, 0, 0, 0);
+                key.setMinWidth(0);
+                key.setMinimumWidth(0);
+                boolean used = code == KeyEvent.KEYCODE_UNKNOWN;
+                for (int existing : reserved) {
+                    used |= code == existing;
+                }
+                for (VirtualButton existing : buttonList) {
+                    int existingCode = existing.getKeyCode();
+                    if (existingCode >= VirtualButton.CUSTOM_KEY_OFFSET) {
+                        existingCode -= VirtualButton.CUSTOM_KEY_OFFSET;
+                    }
+                    used |= existingCode == code;
+                    if (code >= KeyEvent.KEYCODE_0 && code <= KeyEvent.KEYCODE_9) {
+                        used |= existingCode == KeyEvent.KEYCODE_NUMPAD_0 + code - KeyEvent.KEYCODE_0;
+                    } else if (code >= KeyEvent.KEYCODE_NUMPAD_0 && code <= KeyEvent.KEYCODE_NUMPAD_9) {
+                        used |= existingCode == KeyEvent.KEYCODE_0 + code - KeyEvent.KEYCODE_NUMPAD_0;
+                    }
+                    if (!SettingsManager.getShowABasZX() && (code == KeyEvent.KEYCODE_A || code == KeyEvent.KEYCODE_B)) {
+                        used |= existing.getKeyCode() == (code == KeyEvent.KEYCODE_A ? VirtualButton.ENTER : VirtualButton.CANCEL);
+                    }
+                }
+                key.setEnabled(!used);
+                key.setOnClickListener(view -> {
+                    buttonList.add(VirtualButton.Create(this, VirtualButton.CUSTOM_KEY_OFFSET + code, 0.5, 0.5, 100));
+                    drawButtons();
+                    dialog.dismiss();
+                });
+                int height = code == KeyEvent.KEYCODE_NUMPAD_ADD || code == KeyEvent.KEYCODE_NUMPAD_ENTER ? keyHeight * 2 : keyHeight;
+                FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(width, height);
+                position.leftMargin = x;
+                position.topMargin = rowIndex * keyHeight;
+                keyboard.addView(key, position);
+                x += width;
+            }
+        }
+        dialog.show();
+    }
+
     public void addAButton(String s) {
         int keyCode = -1;
         Context ctx = getApplicationContext();
@@ -222,34 +315,6 @@ public class ButtonMappingActivity extends BaseActivity implements NavigationVie
             keyCode = KeyEvent.KEYCODE_B;
         } else if (s.equals(ctx.getString(R.string.key_shift))) {
             keyCode = KeyEvent.KEYCODE_SHIFT_LEFT;
-        } else if (s.equals("0")) {
-            keyCode = KeyEvent.KEYCODE_0;
-        } else if (s.equals("1")) {
-            keyCode = KeyEvent.KEYCODE_1;
-        } else if (s.equals("2")) {
-            keyCode = KeyEvent.KEYCODE_2;
-        } else if (s.equals("3")) {
-            keyCode = KeyEvent.KEYCODE_3;
-        } else if (s.equals("4")) {
-            keyCode = KeyEvent.KEYCODE_4;
-        } else if (s.equals("5")) {
-            keyCode = KeyEvent.KEYCODE_5;
-        } else if (s.equals("6")) {
-            keyCode = KeyEvent.KEYCODE_6;
-        } else if (s.equals("7")) {
-            keyCode = KeyEvent.KEYCODE_7;
-        } else if (s.equals("8")) {
-            keyCode = KeyEvent.KEYCODE_8;
-        } else if (s.equals("9")) {
-            keyCode = KeyEvent.KEYCODE_9;
-        } else if (s.equals("+")) {
-            keyCode = KeyEvent.KEYCODE_NUMPAD_ADD;
-        } else if (s.equals("-")) {
-            keyCode = KeyEvent.KEYCODE_NUMPAD_SUBTRACT;
-        } else if (s.equals("*")) {
-            keyCode = KeyEvent.KEYCODE_NUMPAD_MULTIPLY;
-        } else if (s.equals("/")) {
-            keyCode = KeyEvent.KEYCODE_NUMPAD_DIVIDE;
         } else if (s.equals(ctx.getString(R.string.menu))) {
             keyCode = MenuButton.MENU_BUTTON_KEY;
         } else if (s.equals(ctx.getString(R.string.key_fast_forward))) {

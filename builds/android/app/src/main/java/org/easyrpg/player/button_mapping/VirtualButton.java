@@ -20,7 +20,7 @@ public class VirtualButton extends View {
     protected int keyCode;
     protected double posX, posY; // Relative position on the screen
     protected int originalSize, originalLetterSize, resizeFactor, realSize;
-    protected char charButton; // The char displayed on the button
+    protected String charButton; // The label displayed on the button
     protected Paint painter;
     protected boolean isPressed; // To know when the touch go out the button
     protected boolean debug_mode;
@@ -34,6 +34,8 @@ public class VirtualButton extends View {
             KEY_8 = KeyEvent.KEYCODE_8, KEY_9 = KeyEvent.KEYCODE_9, KEY_PLUS = 157, KEY_MINUS = 156, KEY_MULTIPLY = 155,
             KEY_DIVIDE = 154, KEY_FAST_FORWARD = KeyEvent.KEYCODE_F,
             KEY_DEBUG_THROUGH = KeyEvent.KEYCODE_CTRL_LEFT, KEY_DEBUG_MENU = KeyEvent.KEYCODE_F9;
+    // Keep custom buttons distinct from existing presets that use the same Android key codes.
+    public static final int CUSTOM_KEY_OFFSET = 1000;
 
     public static VirtualButton Create(Activity activity, int keyCode, double posX, double posY, int size) {
         if (keyCode == KEY_FAST_FORWARD) {
@@ -101,7 +103,7 @@ public class VirtualButton extends View {
         int originalLetterSizeDec = originalLetterSize / 10;
         painter.setTextSize(Helper.getPixels(this, (int) (originalLetterSize * ((float) resizeFactor / 100))));
         paint.getTextBounds(text, 0, text.length(), bound);
-        while (bound.height() >= cHeight * 0.6) {
+        while ((bound.height() >= cHeight * 0.6 || bound.width() >= cWidth * 0.8) && originalLetterSize > originalLetterSizeDec) {
             // Decrement until the text fits in the circle
             originalLetterSize -= originalLetterSizeDec;
             painter.setTextSize(Helper.getPixels(this, (int) (originalLetterSize * ((float) resizeFactor / 100))));
@@ -180,7 +182,7 @@ public class VirtualButton extends View {
             if (!isPressed) {
                 isPressed = true;
 
-                SDLActivity.onNativeKeyDown(this.keyCode);
+                SDLActivity.onNativeKeyDown(keyCode >= CUSTOM_KEY_OFFSET ? keyCode - CUSTOM_KEY_OFFSET : keyCode);
                 // Vibration
                 if (SettingsManager.isVibrationEnabled() && vibrator != null) {
                     vibrator.vibrate(SettingsManager.getVibrationDuration());
@@ -196,15 +198,57 @@ public class VirtualButton extends View {
             // released (in case the touch mouvement go out the button bounds)
             if (isPressed) {
                 isPressed = false;
-                SDLActivity.onNativeKeyUp(this.keyCode);
+                SDLActivity.onNativeKeyUp(keyCode >= CUSTOM_KEY_OFFSET ? keyCode - CUSTOM_KEY_OFFSET : keyCode);
             }
         }
     }
 
-    public char getAppropriateChar(int keyCode) {
+    public static String customKeyLabel(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_ESCAPE: return "Esc";
+            case KeyEvent.KEYCODE_DEL: return "⌫";
+            case KeyEvent.KEYCODE_FORWARD_DEL: return "Del";
+            case KeyEvent.KEYCODE_MOVE_END: return "End";
+            case KeyEvent.KEYCODE_PAGE_UP: return "PgUp";
+            case KeyEvent.KEYCODE_PAGE_DOWN: return "PgDn";
+            case KeyEvent.KEYCODE_CAPS_LOCK: return "Caps";
+            case KeyEvent.KEYCODE_NUM_LOCK: return "Num";
+            case KeyEvent.KEYCODE_SHIFT_LEFT:
+            case KeyEvent.KEYCODE_SHIFT_RIGHT: return "Shift";
+            case KeyEvent.KEYCODE_CTRL_LEFT:
+            case KeyEvent.KEYCODE_CTRL_RIGHT: return "Ctrl";
+            case KeyEvent.KEYCODE_ALT_LEFT:
+            case KeyEvent.KEYCODE_ALT_RIGHT: return "Alt";
+            case KeyEvent.KEYCODE_DPAD_UP: return "↑";
+            case KeyEvent.KEYCODE_DPAD_DOWN: return "↓";
+            case KeyEvent.KEYCODE_DPAD_LEFT: return "←";
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return "→";
+            case KeyEvent.KEYCODE_GRAVE: return "`";
+            case KeyEvent.KEYCODE_MINUS: return "-";
+            case KeyEvent.KEYCODE_EQUALS: return "=";
+            case KeyEvent.KEYCODE_LEFT_BRACKET: return "[";
+            case KeyEvent.KEYCODE_RIGHT_BRACKET: return "]";
+            case KeyEvent.KEYCODE_BACKSLASH: return "\\";
+            case KeyEvent.KEYCODE_SEMICOLON: return ";";
+            case KeyEvent.KEYCODE_APOSTROPHE: return "'";
+            case KeyEvent.KEYCODE_COMMA: return ",";
+            case KeyEvent.KEYCODE_PERIOD: return ".";
+            case KeyEvent.KEYCODE_SLASH: return "/";
+            case KeyEvent.KEYCODE_NUMPAD_DIVIDE: return "Num /";
+            case KeyEvent.KEYCODE_NUMPAD_MULTIPLY: return "Num *";
+            case KeyEvent.KEYCODE_NUMPAD_SUBTRACT: return "Num -";
+            case KeyEvent.KEYCODE_NUMPAD_ADD: return "Num +";
+            case KeyEvent.KEYCODE_NUMPAD_DOT: return "Num .";
+            default: return KeyEvent.keyCodeToString(keyCode).substring(8).replace("NUMPAD_", "Num ").replace('_', ' ');
+        }
+    }
+
+    public String getAppropriateChar(int keyCode) {
         char charButton;
 
-        if (keyCode == ENTER) {
+        if (keyCode >= CUSTOM_KEY_OFFSET) {
+            return customKeyLabel(keyCode - CUSTOM_KEY_OFFSET);
+        } else if (keyCode == ENTER) {
             if (SettingsManager.getShowABasZX()) {
                 charButton = 'Z';
             } else {
@@ -217,7 +261,7 @@ public class VirtualButton extends View {
                 charButton = 'B';
             }
         } else if (keyCode == SHIFT) {
-            charButton = 'S';
+            charButton = '⇧';
         } else if (keyCode == KEY_0) {
             charButton = '0';
         } else if (keyCode == KEY_1) {
@@ -256,7 +300,7 @@ public class VirtualButton extends View {
             charButton = '?';
         }
 
-        return charButton;
+        return String.valueOf(charButton);
     }
 
     public double getPosX() {

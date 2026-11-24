@@ -108,6 +108,7 @@ namespace Player {
 	bool exit_flag = false;
 	bool reset_flag = false;
 	bool debug_flag;
+	bool skip_logo_flag;
 	bool hide_title_flag;
 	int load_game_id;
 	int party_x_position;
@@ -449,6 +450,7 @@ void Player::Exit() {
 
 Game_Config Player::ParseCommandLine() {
 	debug_flag = false;
+	skip_logo_flag = false;
 	hide_title_flag = false;
 	exit_flag = false;
 	reset_flag = false;
@@ -524,6 +526,10 @@ Game_Config Player::ParseCommandLine() {
 		if (cp.ParseNext(arg, 0, {"testplay", "--test-play"})) {
 			// Legacy RPG_RT argument - testplay
 			debug_flag = true;
+			continue;
+		}
+		if (cp.ParseNext(arg, 0, "--skip-logo")) {
+			skip_logo_flag = true;
 			continue;
 		}
 		if (cp.ParseNext(arg, 0, {"hidetitle", "--hide-title"})) {
@@ -1507,6 +1513,7 @@ Engine options:
  --log-file FILE      Path to the logfile. The Player will write diagnostic
                       messages to this file.
  --new-game           Skip the title scene and start a new game directly.
+ --skip-logo          Skip startup logos without enabling TestPlay mode.
  --no-log-color       Disable colors in terminal log.
  --no-rtp             Disable support for the Runtime Package (RTP).
  --patch-antilag-switch SWITCH
