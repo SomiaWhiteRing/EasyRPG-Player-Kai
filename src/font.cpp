@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <set>
 #include <vector>
 #include <iterator>
 
@@ -89,9 +90,20 @@ namespace {
 		return baekmuk != NULL ? baekmuk : find_fallback_glyph(code);
 	}
 
+	enum class BitmapLocale { Western, Cjk, SimplifiedChinese };
+
+	BitmapLocale GetBitmapLocale() {
+		const auto& active = Player::translation.GetCurrentLanguage().lang_code;
+		const auto& language = active.empty() ? Player::translation.GetDefaultLanguage().lang_code : active;
+		if (language == "zh_CN") return BitmapLocale::SimplifiedChinese;
+		if (language == "ja_JP" || language == "ko_KR" || language == "zh_TW") return BitmapLocale::Cjk;
+		if (!language.empty()) return BitmapLocale::Western;
+		if (Player::IsCP936()) return BitmapLocale::SimplifiedChinese;
+		return Player::IsCJK() ? BitmapLocale::Cjk : BitmapLocale::Western;
+	}
+
 	BitmapFontGlyph const* find_gothic_glyph(char32_t code) {
-		if (Player::IsCP936()) {
-			// For simplified chinese prefer WQY
+		if (GetBitmapLocale() == BitmapLocale::SimplifiedChinese) {
 			auto* wqy = find_glyph(BITMAPFONT_WQY, code);
 			if (wqy != NULL) {
 				return wqy;
@@ -103,8 +115,7 @@ namespace {
 	}
 
 	BitmapFontGlyph const* find_mincho_glyph(char32_t code) {
-		if (Player::IsCP936()) {
-			// For simplified chinese prefer WQY
+		if (GetBitmapLocale() == BitmapLocale::SimplifiedChinese) {
 			auto* wqy = find_glyph(BITMAPFONT_WQY, code);
 			if (wqy != NULL) {
 				return wqy;
@@ -814,7 +825,7 @@ bool Font::WriteFontWidths(std::istream& input, std::ostream& output) {
 		};
 		collect_narrow(BITMAPFONT_RMG2000);
 		collect_narrow(BITMAPFONT_TTYP0);
-		collect_narrow(BITMAPFONT_WQY_SYMBOLS);
+		collect_narrow(BITMAPFONT_BAEKMUK);
 		collect_narrow(BITMAPFONT_WQY);
 		collect_narrow(SHINONOME_GOTHIC);
 		collect_narrow(SHINONOME_MINCHO);
@@ -847,7 +858,7 @@ FontRef Font::DefaultBitmapFont() {
 }
 
 FontRef Font::DefaultBitmapFont(bool use_mincho) {
-	if (Player::IsCJK()) {
+	if (GetBitmapLocale() != BitmapLocale::Western) {
 		return use_mincho ? mincho : gothic;
 	}
 	else {
