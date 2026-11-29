@@ -59,24 +59,18 @@ void Sprite_Picture::SetPictureId(int id) {
 }
 
 void Sprite_Picture::UpdatePictureZ() {
-	SetZ(Priority_PictureOld + pic_id);
-	const bool is_battle = Game_Battle::IsBattleRunning();
-	const auto& pic = Main_Data::game_pictures->GetPicture(pic_id);
-
+	auto z = Priority_PictureOld + pic_id;
 	if (feature_priority_layers) {
-		// Battle Animations are above pictures
-		Drawable::Z_t priority;
-		if (is_battle) {
-			priority = Drawable::GetPriorityForBattleLayer(pic.data.battle_layer);
-		} else {
-			priority = Drawable::GetPriorityForMapLayer(pic.data.map_layer);
-		}
+		const auto& data = Main_Data::game_pictures->GetPicture(pic_id).data;
+		const auto priority = Game_Battle::IsBattleRunning()
+			? Drawable::GetPriorityForBattleLayer(data.battle_layer)
+			: Drawable::GetPriorityForMapLayer(data.map_layer);
 		if (priority > 0) {
-			// Small offset (10) to ensure there is space for graphics that are
-			// drawn at the image position (e.g. DynRPG Text Plugin)
-			SetZ(priority + pic_id * 10);
+			// Leave room for graphics drawn at the picture's position (e.g. DynRPG text).
+			z = priority + pic_id * 10;
 		}
 	}
+	SetZ(z);
 }
 
 
