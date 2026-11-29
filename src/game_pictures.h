@@ -124,6 +124,7 @@ public:
 	void Update(bool is_battle, bool prepare_pixels = true);
 
 	void OnMapChange();
+	void OnBattleStart();
 	void OnBattleEnd();
 	void OnMapScrolled(int dx, int dy);
 

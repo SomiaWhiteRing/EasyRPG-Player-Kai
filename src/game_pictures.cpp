@@ -348,10 +348,20 @@ void Game_Pictures::OnMapChange() {
 	}
 }
 
+void Game_Pictures::OnBattleStart() {
+	// Pictures are shared across scenes. Use their battle depth even when
+	// their sprites finished loading on the map and are reused as-is.
+	for (auto& pic: pictures) {
+		if (pic->sprite) pic->sprite->UpdatePictureZ();
+	}
+}
+
 void Game_Pictures::OnBattleEnd() {
 	for (auto& pic: pictures) {
 		if (pic->data.flags.erase_on_battle_end) {
 			pic->Erase();
+		} else if (pic->sprite) {
+			pic->sprite->UpdatePictureZ();
 		}
 	}
 }

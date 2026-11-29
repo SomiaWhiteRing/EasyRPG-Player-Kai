@@ -80,6 +80,7 @@ void Game_Battle::Init(int troop_id) {
 	troop = lcf::ReaderUtil::GetElement(lcf::Data::troops, troop_id);
 	assert(troop);
 	Game_Battle::battle_running = true;
+	Main_Data::game_pictures->OnBattleStart();
 	Main_Data::game_party->ResetTurns();
 
 	Main_Data::game_enemyparty->ResetBattle(troop_id);

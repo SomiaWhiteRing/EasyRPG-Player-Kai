@@ -66,6 +66,7 @@ public:
 
 	void OnPictureShow(bool reuse_pixels = false);
 	void SetPictureId(int id);
+	void UpdatePictureZ();
 	void UpdateManiacPixels();
 	void MaterializeManiacPixels() const;
 	void ResetManiacPixels();
@@ -87,7 +88,6 @@ private:
 		int reflection, int offset_x, int offset_y);
 	void DrawStandard(Bitmap& dst, const lcf::rpg::SavePicture& data, int frames,
 		const Tone& screen_tone, const Color& flash, int shake_x, int shake_y, int reflection, int offset_x, int offset_y);
-	void UpdatePictureZ();
 	std::unique_ptr<NetplayPose> netplay_pose;
 	mutable BitmapRef maniac_source;
 	mutable BitmapRef maniac_prepared;
