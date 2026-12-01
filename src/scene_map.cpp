@@ -102,6 +102,7 @@ void Scene_Map::Start() {
 
 void Scene_Map::StartFromSave(int from_save_id) {
 	this->from_save_id = from_save_id;
+	screen_erased_by_event = false;
 	Start();
 }
 
