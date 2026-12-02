@@ -761,6 +761,7 @@ check_PROGRAMS = test_runner
 test_runner_SOURCES = \
 	tests/algo.cpp \
 	tests/attribute.cpp \
+	tests/audio_generic.cpp \
 	tests/autobattle.cpp \
 	tests/bitmapfont.cpp \
 	tests/cmdline_parser.cpp \

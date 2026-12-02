@@ -1639,6 +1639,13 @@ if(PLAYER_ENABLE_TESTS)
 		OUTPUT_NAME "test_runner"
 		WIN32_EXECUTABLE FALSE
 	)
+	if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+		find_package(Threads)
+		if(Threads_FOUND)
+			target_link_libraries(test_runner_player Threads::Threads)
+			target_compile_definitions(test_runner_player PRIVATE EP_TEST_THREADS=1)
+		endif()
+	endif()
 
 	if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 		target_compile_definitions(test_runner_player PUBLIC EP_NATIVE_TEST_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/assets\")
