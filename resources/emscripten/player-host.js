@@ -1193,7 +1193,7 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options = {}) {
       observe: typeof options.onEvent === 'function',
       sampleRate: context.sampleRate, wasmModule, arguments: argumentsList,
       replayInput: replay && JSON.stringify(replay.data), recordingUploadUrl: options.recordingUploadUrl,
-      netplayEndpoint: options.netplayEndpoint,
+      netplayEndpoint: options.netplayEndpoint, netplaySpaces: options.netplaySpaces, recordingMaps: options.recordingMaps,
       netplayRtc: typeof RTCPeerConnection === 'function' &&
         typeof RTCPeerConnection.prototype.createDataChannel === 'function',
       joystickAvailable: joystickAvailable(),

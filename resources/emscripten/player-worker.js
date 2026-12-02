@@ -731,7 +731,7 @@ function createAvatarReader(paths, origin) {
   };
 }
 
-function createNetplay(endpoint, rtcSupported, runtimeBase) {
+function createNetplay(endpoint, rtcSupported, runtimeBase, recordingMaps) {
   if (!endpoint) return;
   const service = new URL(endpoint);
   if (!service.pathname.endsWith('/')) service.pathname += '/';
@@ -1054,7 +1054,7 @@ function createNetplay(endpoint, rtcSupported, runtimeBase) {
     recording: () => recordingEnabled,
     recordStart(match, seed, map, first, second, rounds, maniacSeed, rng, blind) {
       if (recording?.match !== match || recording.started) return;
-      recording.events.unshift(['start', {client, seed, map, fighters: [first, second], rounds, maniacSeed, rng, blind}]);
+      recording.events.unshift(['start', {client, seed, map: recordingMaps?.[map] ?? map, fighters: [first, second], rounds, maniacSeed, rng, blind}]);
       recording.started = true;
       recordingsAwaitingGrant.set(match, recording);
       let requestedAt = -Infinity;
@@ -1540,7 +1540,9 @@ function createReplayCheckpoints(start) {
   };
 }
 
-function createVideoExportService(start) {
+function createVideoExportService(start, switchSpace) {
+  let requestId = 0;
+  const responses = new Map();
   let active, status, filename;
   const close = () => {
     active?.terminate();
@@ -1548,6 +1550,15 @@ function createVideoExportService(start) {
   };
   return {
     request(name, json) {
+      if (name === 'netplay.space' && switchSpace) {
+        const id = ++requestId;
+        try {
+          responses.set(id, JSON.stringify({selected: switchSpace(JSON.parse(json).space)}));
+        } catch {
+          responses.set(id, '{"error":"unavailable"}');
+        }
+        return id;
+      }
       if (name === 'video.capture') return 0;
       if (name !== 'video.export') return 0;
       const {operation, payload} = JSON.parse(json);
@@ -1588,7 +1599,11 @@ function createVideoExportService(start) {
       return -1;
     },
     take(id) {
-      if (id !== -1) return;
+      if (id !== -1) {
+        const response = responses.get(id);
+        responses.delete(id);
+        return response;
+      }
       return JSON.stringify(status ?? {progress: 0});
     },
     saved: error => {
@@ -1675,7 +1690,16 @@ self.onmessage = async ({data}) => {
       importScripts(new URL('player-files.js', data.runtimeBase).href,
         new URL(`${engineName}.js`, data.runtimeBase).href);
       checkpointWorker = createReplayCheckpoints(data);
-      videoExportService = createVideoExportService(data);
+      const switchSpace = space => {
+        if (!Object.hasOwn(data.netplaySpaces ?? {}, space) || !engine?.netplay || engine.netplay.state() > 0) return false;
+        const next = createNetplay(data.netplaySpaces[space], data.netplayRtc, data.runtimeBase, data.recordingMaps);
+        if (!next) return false;
+        engine.netplay.stopDirectory();
+        engine.netplay.close();
+        engine.netplay = next;
+        return true;
+      };
+      videoExportService = createVideoExportService(data, switchSpace);
       observe = data.observe;
       netplayRecordingOutbox = createNetplayRecordingOutbox(data.recordingUploadUrl);
       let generation = 0;
@@ -1688,7 +1712,7 @@ self.onmessage = async ({data}) => {
         audioCapabilities: data.audioCapabilities,
         gameArguments: data.arguments, keyNames: {},
         replayInput: data.replayInput,
-        netplay: createNetplay(data.netplayEndpoint, data.netplayRtc, data.runtimeBase),
+        netplay: createNetplay(data.netplayEndpoint, data.netplayRtc, data.runtimeBase, data.recordingMaps),
         gameServices: videoExportService,
         observeInputCheckpoint: observe ? (frame, digest) =>
           postMessage({type: 'player-event', event: {type: 'input-checkpoint', frame, digest}}) : undefined,
