@@ -1139,7 +1139,12 @@ bool Scene_Battle_Rpg2k3::CheckBattleEndAndScheduleEvents(EventTriggerType tt, G
 	RefreshTargetWindow();
 
 	// Native starts a newly selected troop page in the current logical frame.
-	if (page && Player::IsPatchManiac() && !UpdateEvents()) return false;
+	if (page && Player::IsPatchManiac()) {
+		if (!UpdateEvents()) return false;
+		// At startup, a page that completes immediately is not proof that
+		// no further turn-zero pages are eligible.
+		if (tt == EventTriggerType::eAll) return false;
+	}
 	return !interp.IsRunning();
 }
 
