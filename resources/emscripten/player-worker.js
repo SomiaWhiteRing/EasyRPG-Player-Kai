@@ -726,7 +726,7 @@ function createAvatarReader(paths, origin) {
   };
 }
 
-function createGameServices(path, workId, runtimeBase) {
+function createGameServices(path, workId, runtimeBase, switchSpace) {
   if (!path) return;
   try { importScripts(new URL(path, runtimeBase).href); }
   catch { return; }
@@ -737,7 +737,9 @@ function createGameServices(path, workId, runtimeBase) {
   return {
     request(name, payload) {
       const id = ++sequence;
-      Promise.resolve().then(() => send(name, JSON.parse(payload))).then(result => {
+      Promise.resolve().then(() => name === 'netplay.space'
+        ? {data: {selected: switchSpace(JSON.parse(payload).space)}}
+        : send(name, JSON.parse(payload))).then(result => {
         for (const asset of result.avatars ?? []) assets.add(asset);
         responses.set(id, JSON.stringify(result.data));
       }).catch(() => responses.set(id, '{"error":"unavailable"}'));
@@ -752,7 +754,7 @@ function createGameServices(path, workId, runtimeBase) {
   };
 }
 
-function createNetplay(endpoint, rtcSupported, runtimeBase) {
+function createNetplay(endpoint, rtcSupported, runtimeBase, recordingMaps) {
   if (!endpoint) return;
   const archive = new URL(endpoint).searchParams.get('archive');
   const base = rtcSupported ? new URL('rtc/', endpoint) : new URL(endpoint);
@@ -1074,7 +1076,7 @@ function createNetplay(endpoint, rtcSupported, runtimeBase) {
     recording: () => recordingEnabled,
     recordStart(match, seed, map, first, second, rounds, maniacSeed, rng, blind) {
       if (recording?.match !== match || recording.started) return;
-      recording.events.unshift(['start', {client, seed, map, fighters: [first, second], rounds, maniacSeed, rng, blind}]);
+      recording.events.unshift(['start', {client, seed, map: recordingMaps?.[map] ?? map, fighters: [first, second], rounds, maniacSeed, rng, blind}]);
       recording.started = true;
       recordingsAwaitingGrant.set(match, recording);
       let requestedAt = -Infinity;
@@ -1731,7 +1733,16 @@ self.onmessage = async ({data}) => {
         new URL(`${engineName}.js`, data.runtimeBase).href);
       const storage = self.openPlayerStorage(data.storage);
       checkpointWorker = createReplayCheckpoints(data);
-      videoExportService = createVideoExportService(data, createGameServices(data.gameServices, data.workId, data.runtimeBase));
+      const switchSpace = space => {
+        if (!Object.hasOwn(data.netplaySpaces ?? {}, space) || !engine?.netplay || engine.netplay.state() > 0) return false;
+        const next = createNetplay(data.netplaySpaces[space], data.netplayRtc, data.runtimeBase, data.recordingMaps);
+        if (!next) return false;
+        engine.netplay.stopDirectory();
+        engine.netplay.close();
+        engine.netplay = next;
+        return true;
+      };
+      videoExportService = createVideoExportService(data, createGameServices(data.gameServices, data.workId, data.runtimeBase, switchSpace));
       observe = data.observe;
       let generation = 0;
       const audioPort = data.audioPort;
@@ -1745,7 +1756,7 @@ self.onmessage = async ({data}) => {
         readGameFile: storage?.read,
         mountSaves: storage && ((FS, paths) => storage.mountSaves(FS, paths, writeStorage)),
         movieSource: storage?.movieSource,
-        netplay: createNetplay(data.netplayEndpoint, data.netplayRtc, data.runtimeBase),
+        netplay: createNetplay(data.netplayEndpoint, data.netplayRtc, data.runtimeBase, data.recordingMaps),
         gameServices: videoExportService,
         observeInputCheckpoint: observe ? (frame, digest) =>
           postMessage({type: 'player-event', event: {type: 'input-checkpoint', frame, digest}}) : undefined,
