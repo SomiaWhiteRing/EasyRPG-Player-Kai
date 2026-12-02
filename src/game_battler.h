@@ -954,6 +954,8 @@ public:
 	const std::vector<lcf::rpg::State*> GetInflictedStatesOrderedByPriority() const;
 
 protected:
+	int AdjustManiacNormalAttackAtk(int64_t uncapped_base) const;
+
 	/** Gauge for RPG2k3 Battle */
 	int gauge = 0;
 

@@ -554,8 +554,7 @@ bool Game_Battler::HasFullSp() const {
 	return GetMaxSp() == GetSp();
 }
 
-static int AdjustParam(int base, int mod, int maxval, Span<const int16_t> states, bool lcf::rpg::State::*adj) {
-	auto value = Utils::Clamp(base + mod, 1, maxval);
+static int64_t ApplyParamStates(int64_t value, Span<const int16_t> states, bool lcf::rpg::State::*adj) {
 	bool half = false;
 	bool dbl = false;
 	for (auto i: states) {
@@ -570,14 +569,24 @@ static int AdjustParam(int base, int mod, int maxval, Span<const int16_t> states
 		if (dbl) {
 			value *= 2;
 		} else {
-			value = std::max(1, value / 2);
+			value /= 2;
 		}
 	}
-	// NOTE: RPG_RT does not clamp these values to the upper range!
-	// Exceptions:
-	// * 2k3 special function which computes atk for individual weapons / dual wield dmg does clamp at the end
-	// * 2k3 special function which computes agi for individual weapons / dual wield hit ratio does clamp, but also has a bug where it ignores states which modify agi!
 	return value;
+}
+
+static int AdjustParam(int base, int mod, int maxval, Span<const int16_t> states, bool lcf::rpg::State::*adj) {
+	// The ordinary stat getter clamps before state adjustments, not after.
+	const auto value = Utils::Clamp(base + mod, 1, maxval);
+	return std::max<int64_t>(1, ApplyParamStates(value, states, adj));
+}
+
+int Game_Battler::AdjustManiacNormalAttackAtk(int64_t uncapped_base) const {
+	// Maniac RPG_RT's actor normal attack skips the base-stat cap and applies
+	// the battle modifier and ATK states before clamping the result.
+	const auto value = ApplyParamStates(uncapped_base + atk_modifier, GetInflictedStates(),
+			&lcf::rpg::State::affect_attack);
+	return Utils::Clamp<int64_t>(value, 1, MaxStatBattleValue());
 }
 
 int Game_Battler::CalcValueAfterAtkStates(int value) const {

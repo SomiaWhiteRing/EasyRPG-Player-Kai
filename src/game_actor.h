@@ -605,6 +605,9 @@ public:
 	 */
 	int GetBaseAtk(Weapon weapon, bool mod, bool equip) const;
 
+	/** ATK used only for an actor's normal attack in Maniac battles. */
+	int GetManiacNormalAttackAtk(Weapon weapon) const;
+
 	/**
 	 * Gets the defense for the current level.
 	 *
@@ -980,6 +983,7 @@ public:
 	int GetActorAi() const;
 
 private:
+	int64_t GetUncappedBaseAtk(Weapon weapon, bool mod, bool equip) const;
 	void AdjustEquipmentStates(const lcf::rpg::Item* item, bool add, bool allow_battle_states);
 	void Fixup();
 
