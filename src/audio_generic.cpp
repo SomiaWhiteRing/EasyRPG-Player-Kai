@@ -191,21 +191,32 @@ void GenericAudio::SE_Play(std::unique_ptr<AudioSeCache> se, int volume, int pit
 		return;
 	}
 
+	SeChannel* free_channel = nullptr;
+	LockMutex();
 	for (auto& SE_Channel : SE_Channels) {
 		if (!SE_Channel.decoder) {
-			//If there is an unused se channel
-			PlayOnChannel(SE_Channel, std::move(se), volume, pitch, balance);
-			return;
+			free_channel = &SE_Channel;
+			break;
 		}
+	}
+	UnlockMutex();
+
+	if (free_channel) {
+		// Only the game thread fills SE channels; Decode can only free them.
+		// This slot stays free while its decoder is prepared outside the lock.
+		PlayOnChannel(*free_channel, std::move(se), volume, pitch, balance);
+		return;
 	}
 	// FIXME Not displaying as warning because multiple games exhaust free channels available, see #1356
 	Output::Debug("Couldn't play {} SE. No free channel available", se->GetName());
 }
 
 void GenericAudio::SE_Stop() {
+	LockMutex();
 	for (auto& SE_Channel : SE_Channels) {
 		SE_Channel.stopped = true; //Stop all running sound effects
 	}
+	UnlockMutex();
 }
 
 void GenericAudio::Update() {
@@ -305,15 +316,19 @@ bool GenericAudio::PlayOnChannel(BgmChannel& chan, Filesystem_Stream::InputStrea
 }
 
 bool GenericAudio::PlayOnChannel(SeChannel& chan, std::unique_ptr<AudioSeCache> se, int volume, int pitch, int balance) {
-	chan.paused = true; // Pause channel so the audio thread doesn't work on it
-	chan.stopped = false; // Unstop channel so the audio thread doesn't delete it
+	// A cache miss decodes the entire sample. Do not block the audio callback
+	// while preparing a decoder that is not yet visible to it.
+	auto decoder = se->CreateSeDecoder();
+	decoder->SetPitch(pitch);
+	decoder->SetFormat(output_format.frequency, output_format.format, output_format.channels);
+	decoder->SetVolume(volume);
+	decoder->SetBalance(balance);
 
-	chan.decoder = se->CreateSeDecoder();
-	chan.decoder->SetPitch(pitch);
-	chan.decoder->SetFormat(output_format.frequency, output_format.format, output_format.channels);
-	chan.decoder->SetVolume(volume);
-	chan.decoder->SetBalance(balance);
-	chan.paused = false; // Unpause channel -> Play it.
+	LockMutex();
+	chan.stopped = false;
+	chan.decoder = std::move(decoder);
+	chan.paused = false;
+	UnlockMutex();
 	return true;
 }
 
