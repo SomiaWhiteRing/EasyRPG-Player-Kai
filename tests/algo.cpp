@@ -887,6 +887,75 @@ TEST_CASE("NormalAttackEffect") {
 	}
 }
 
+TEST_CASE("ManiacNormalAttackUsesUncappedActorAtk") {
+	const MockBattle m(1, 1);
+	Player::game_config.patch_maniac.Set(1);
+
+	auto& source = *Main_Data::game_party->GetActor(0);
+	lcf::Data::actors[0].parameters.attack[0] = 980;
+	source.SetBaseAtk(999);
+	MakeDBEquip(1, lcf::rpg::Item::Type_weapon, 500);
+	MakeDBEquip(2, lcf::rpg::Item::Type_weapon, 20);
+	MakeDBEquip(3, lcf::rpg::Item::Type_armor, 401);
+	source.SetEquipment(1, 1);
+	source.SetEquipment(3, 3);
+
+	auto& target = *MakeStatEnemy(0, 0, 400, 0);
+	const auto cond = lcf::rpg::System::BattleCondition_pincers;
+	auto damage = [&](Game_Battler::Weapon weapon = Game_Battler::WeaponAll) {
+		return Algo::CalcNormalAttackEffect(source, target, weapon, false, false, false, cond, true);
+	};
+
+	auto& double_atk = lcf::Data::states[1];
+	double_atk.affect_attack = true;
+	double_atk.affect_type = lcf::rpg::State::AffectType_double;
+	auto& half_atk = lcf::Data::states[2];
+	half_atk.affect_attack = true;
+	half_atk.affect_type = lcf::rpg::State::AffectType_half;
+
+	SUBCASE("only normal attack uses the uncapped equipment sum") {
+		REQUIRE(source.AddState(2, true));
+		CHECK_EQ(source.GetBaseAtk(), 999);
+		CHECK_EQ(source.GetAtk(), 1998);
+		CHECK_EQ(damage(), 1800);
+		auto& skill = *MakeDBSkill(1, 100, 0, 20, 0, 0);
+		skill.scope = lcf::rpg::Skill::Scope_enemy;
+		CHECK_EQ(Algo::CalcSkillEffect(source, target, skill, false, false, cond, true), 1798);
+		source.SetEquipment(1, 2);
+		CHECK_EQ(source.GetAtk(), 1998);
+		CHECK_EQ(damage(), 1320);
+	}
+	SUBCASE("dual wield uses only the weapon selected for the hit") {
+		source.SetTwoWeapons(true);
+		source.SetEquipment(2, 2);
+		REQUIRE(source.AddState(2, true));
+		CHECK_EQ(damage(Game_Battler::WeaponPrimary), 1800);
+		CHECK_EQ(damage(Game_Battler::WeaponSecondary), 1320);
+		CHECK_EQ(damage(Game_Battler::WeaponNone), 1300);
+	}
+	SUBCASE("halving applies before the upper clamp") {
+		source.SetAtkModifier(10100); // 1900 + 10100 = 12000
+		REQUIRE(source.AddState(3, true));
+		CHECK_EQ(damage(), 2900); // (12000 / 2) / 2 - 100
+	}
+	SUBCASE("opposing states cancel and the battle modifier is included") {
+		source.SetAtkModifier(100);
+		REQUIRE(source.AddState(2, true));
+		REQUIRE(source.AddState(3, true));
+		CHECK_EQ(damage(), 900);
+	}
+	SUBCASE("doubling cannot exceed the battle cap") {
+		source.SetAtkModifier(4100);
+		REQUIRE(source.AddState(2, true));
+		CHECK_EQ(damage(), 4899); // 9999 / 2 - 100
+	}
+	SUBCASE("non-Maniac calculation is unchanged") {
+		Player::game_config.patch_maniac.Set(0);
+		REQUIRE(source.AddState(2, true));
+		CHECK_EQ(damage(), 899);
+	}
+}
+
 TEST_CASE("NormalAttackVariance") {
 	const MockBattle m;
 

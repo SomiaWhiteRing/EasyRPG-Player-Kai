@@ -192,7 +192,9 @@ int CalcNormalAttackEffect(const Game_Battler& source,
 		lcf::rpg::System::BattleCondition cond,
 		bool emulate_2k3_enemy_row_bug)
 {
-	const auto atk = source.GetAtk(weapon);
+	const auto atk = Player::IsRPG2k3() && Player::IsPatchManiac() && source.GetType() == Game_Battler::Type_Ally
+		? static_cast<const Game_Actor&>(source).GetManiacNormalAttackAtk(weapon)
+		: source.GetAtk(weapon);
 	const auto def = target.GetDef();
 
 	// Base damage

@@ -489,8 +489,8 @@ void ForEachEquipment(Span<const short> equipped, F&& f, Game_Battler::Weapon we
 	}
 }
 
-int Game_Actor::GetBaseAtk(Weapon weapon, bool mod, bool equip) const {
-	int n = 0;
+int64_t Game_Actor::GetUncappedBaseAtk(Weapon weapon, bool mod, bool equip) const {
+	int64_t n = 0;
 	if (GetLevel() > 0) {
 		n = data.class_id > 0
 			? *lcf::ReaderUtil::GetElement(GetClass()->parameters.attack, GetLevel())
@@ -505,7 +505,15 @@ int Game_Actor::GetBaseAtk(Weapon weapon, bool mod, bool equip) const {
 		ForEachEquipment<true,true>(GetWholeEquipment(), [&](auto& item) { n += item.atk_points1; }, weapon);
 	}
 
-	return Utils::Clamp(n, 1, MaxStatBaseValue());
+	return n;
+}
+
+int Game_Actor::GetBaseAtk(Weapon weapon, bool mod, bool equip) const {
+	return Utils::Clamp<int64_t>(GetUncappedBaseAtk(weapon, mod, equip), 1, MaxStatBaseValue());
+}
+
+int Game_Actor::GetManiacNormalAttackAtk(Weapon weapon) const {
+	return AdjustManiacNormalAttackAtk(GetUncappedBaseAtk(weapon, true, true));
 }
 
 int Game_Actor::GetBaseAtk(Weapon weapon) const {
