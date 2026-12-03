@@ -900,6 +900,26 @@ int Game_Player::GetPanWait() {
 #else
 #	define PS4_WORKAROUND
 #endif
+Game_Player::PanSnapshot Game_Player::CapturePan() const {
+	const auto& p = *data();
+	return {p.pan_state, p.pan_current_x, p.pan_current_y, p.pan_finish_x, p.pan_finish_y, p.pan_speed,
+		p.maniac_horizontal_pan_speed, p.maniac_vertical_pan_speed, maniac_pan_current_x, maniac_pan_current_y};
+}
+
+void Game_Player::RestorePan(const PanSnapshot& pan) {
+	auto& p = *data();
+	p.pan_state = pan.state;
+	p.pan_current_x = pan.current_x;
+	p.pan_current_y = pan.current_y;
+	p.pan_finish_x = pan.finish_x;
+	p.pan_finish_y = pan.finish_y;
+	p.pan_speed = pan.speed;
+	p.maniac_horizontal_pan_speed = pan.horizontal_speed;
+	p.maniac_vertical_pan_speed = pan.vertical_speed;
+	maniac_pan_current_x = pan.precise_x;
+	maniac_pan_current_y = pan.precise_y;
+}
+
 void Game_Player::UpdatePan() {
 	if (!IsPanActive())
 		return;

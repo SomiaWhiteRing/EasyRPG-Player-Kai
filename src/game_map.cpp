@@ -1360,6 +1360,7 @@ bool Game_Map::UpdateNetplay(MapUpdateAsyncContext& actx) {
 	if (!actx.IsActive()) UpdateProcessedFlags(true);
 	if ((!actx.IsActive() || actx.IsParallelCommonEvent()) && !UpdateCommonEvents(actx)) return false;
 	if (!UpdateMapEvents(actx)) return false;
+	Main_Data::game_player->UpdatePan();
 	Main_Data::game_screen->Update();
 	Main_Data::game_pictures->Update(false, false);
 	if (GetNeedRefresh() || Player::IsManiacPf()) Refresh();

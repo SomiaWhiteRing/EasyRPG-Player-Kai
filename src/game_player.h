@@ -143,6 +143,13 @@ public:
 	double maniac_pan_current_x = 0.0;
 	double maniac_pan_current_y = 0.0;
 
+	struct PanSnapshot {
+		int state, current_x, current_y, finish_x, finish_y, speed;
+		double horizontal_speed, vertical_speed, precise_x, precise_y;
+	};
+	PanSnapshot CapturePan() const;
+	void RestorePan(const PanSnapshot& pan);
+	void UpdatePan();
 	void LockPan();
 	void UnlockPan();
 	void StartPan(int direction, int distance, int speed);
@@ -160,7 +167,6 @@ private:
 	using TriggerSet = lcf::FlagSet<lcf::rpg::EventPage::Trigger>;
 
 	void UpdateScroll(int amount, bool was_jumping);
-	void UpdatePan();
 	void UpdateEncounterSteps();
 	bool CheckActionEvent();
 	bool CheckEventTriggerHere(TriggerSet triggers, bool triggered_by_decision_key, bool face_player = true);
