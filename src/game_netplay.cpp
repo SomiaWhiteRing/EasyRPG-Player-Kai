@@ -193,6 +193,7 @@ struct MapWorld {
 		uint32_t maniac_seed;
 		int32_t variable_zero;
 		bool need_refresh;
+		Game_Player::PanSnapshot pan;
 	};
 
 	struct Effects : ::Effects {
@@ -208,7 +209,8 @@ struct MapWorld {
 			Main_Data::game_maniac_self_variables ? Main_Data::game_maniac_self_variables->GetSaveData()
 				: Game_ManiacSelfVariables::Banks{},
 			captured_pictures, picture_transforms, picture_births, continued_pictures, Rand::GetRNG(),
-			Main_Data::maniac_random_seed, Main_Data::game_variables->GetManiacRawSlot(0), Game_Map::GetNeedRefresh()};
+			Main_Data::maniac_random_seed, Main_Data::game_variables->GetManiacRawSlot(0), Game_Map::GetNeedRefresh(),
+			Main_Data::game_player->CapturePan()};
 		Game_Map::CaptureNetplay(state.map);
 		state.map.screen = Main_Data::game_screen->GetSaveData();
 		state.map.system.variables = Main_Data::game_variables->GetData();
@@ -236,6 +238,7 @@ struct MapWorld {
 		Main_Data::game_screen->SetSaveData(std::move(state.map.screen));
 		Main_Data::game_pictures->RestoreNetplay(std::move(state.pictures));
 		Game_Map::RestoreNetplay(state.map);
+		Main_Data::game_player->RestorePan(state.pan);
 		Game_Map::SetNeedRefresh(state.need_refresh);
 		Rand::GetRNG() = state.rng;
 		Main_Data::maniac_random_seed = state.maniac_seed;
@@ -509,6 +512,7 @@ struct Match {
 			out.WriteString(lsd.str());
 			out.WriteString(rng.str());
 			out.Write(state.need_refresh);
+			out.Write(state.pan);
 			out.Write(state.pictures.frame_counter);
 			out.Write(static_cast<uint32_t>(state.string_size));
 			out.Write(static_cast<uint32_t>(state.strings.size()));
@@ -563,7 +567,7 @@ struct Match {
 			auto& state = checkpoint.state;
 			std::string lsd, rng;
 			uint32_t count, size;
-			if (!in.ReadString(lsd) || !in.ReadString(rng) || !in.Read(state.need_refresh) ||
+			if (!in.ReadString(lsd) || !in.ReadString(rng) || !in.Read(state.need_refresh) || !in.Read(state.pan) ||
 					!in.Read(state.pictures.frame_counter) || !in.Read(size) || !in.Read(count) || count > 100000) return {};
 			std::istringstream save_input(lsd), rng_input(rng);
 			auto save = lcf::LSD_Reader::Load(save_input, "UTF-8", true);
