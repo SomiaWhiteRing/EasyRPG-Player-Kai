@@ -989,13 +989,13 @@ if(PLAYER_BUILD_LIBLCF)
 		else()
 			include(FetchContent)
 			find_package(Git REQUIRED)
-			FetchContent_Declare(player_liblcf
+			fetchcontent_declare(player_liblcf
 				GIT_REPOSITORY "${PLAYER_BUILD_LIBLCF_GIT}"
 				GIT_TAG "${PLAYER_BUILD_LIBLCF_BRANCH}"
 				GIT_CONFIG core.autocrlf=false
 				PATCH_COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false apply
 					"${CMAKE_CURRENT_SOURCE_DIR}/builds/patches/liblcf-maniac-250921.patch")
-			FetchContent_MakeAvailable(player_liblcf)
+			fetchcontent_makeavailable(player_liblcf)
 			set(lcf_source "${player_liblcf_SOURCE_DIR}")
 		endif()
 		set(LIBLCF_PATH "${lcf_source}" PARENT_SCOPE)
@@ -1628,8 +1628,7 @@ if(PLAYER_ENABLE_TESTS)
 	add_executable(test_runner_player EXCLUDE_FROM_ALL ${TEST_FILES})
 	set_target_properties(test_runner_player PROPERTIES
 		OUTPUT_NAME "test_runner"
-		WIN32_EXECUTABLE FALSE
-	)
+		WIN32_EXECUTABLE FALSE)
 	if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 		find_package(Threads)
 		if(Threads_FOUND)
