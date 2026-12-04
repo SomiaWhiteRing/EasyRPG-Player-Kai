@@ -1617,11 +1617,11 @@ void Player::SetupBattleTest() {
 	Scene::Push(Scene_Battle::Create(std::move(args)));
 }
 
-std::string Player::GetEncoding() {
+std::string Player::GetEncoding(bool skip_ini) {
 	encoding = forced_encoding;
 
 	// command line > ini > detection > current locale
-	if (encoding.empty()) {
+	if (encoding.empty() && !skip_ini) {
 		std::string ini = FileFinder::Game().FindFile(INI_NAME);
 		auto ini_stream = FileFinder::Game().OpenInputStream(ini);
 		if (ini_stream) {
