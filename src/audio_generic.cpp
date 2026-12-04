@@ -452,56 +452,42 @@ void GenericAudio::Decode(uint8_t* output_buffer, int buffer_length) {
 
 				float vall = vleft;
 				float valr = vright;
+				const auto right = ii * channels + (channels > 1 ? 1 : 0);
 
 				// Convert to floating point
 				switch (sampleformat) {
 					case AudioDecoder::Format::S8:
 						vall *= (((int8_t *) scrap_buffer.data())[ii * channels] / 128.0);
-						valr *= (((int8_t *) scrap_buffer.data())[ii * channels + 1] / 128.0);
+						valr *= (((int8_t *) scrap_buffer.data())[right] / 128.0);
 						break;
 					case AudioDecoder::Format::U8:
 						vall *= (((uint8_t *) scrap_buffer.data())[ii * channels] / 128.0 - 1.0);
-						valr *= (((uint8_t *) scrap_buffer.data())[ii * channels + 1] / 128.0 - 1.0);
+						valr *= (((uint8_t *) scrap_buffer.data())[right] / 128.0 - 1.0);
 						break;
 					case AudioDecoder::Format::S16:
 						vall *= (((int16_t *) scrap_buffer.data())[ii * channels] / 32768.0);
-						valr *= (((int16_t *) scrap_buffer.data())[ii * channels + 1] / 32768.0);
+						valr *= (((int16_t *) scrap_buffer.data())[right] / 32768.0);
 						break;
 					case AudioDecoder::Format::U16:
 						vall *= (((uint16_t *) scrap_buffer.data())[ii * channels] / 32768.0 - 1.0);
-						valr *= (((uint16_t *) scrap_buffer.data())[ii * channels + 1] / 32768.0 - 1.0);
+						valr *= (((uint16_t *) scrap_buffer.data())[right] / 32768.0 - 1.0);
 						break;
 					case AudioDecoder::Format::S32:
 						vall *= (((int32_t *) scrap_buffer.data())[ii * channels] / 2147483648.0);
-						valr *= (((int32_t *) scrap_buffer.data())[ii * channels + 1] / 2147483648.0);
+						valr *= (((int32_t *) scrap_buffer.data())[right] / 2147483648.0);
 						break;
 					case AudioDecoder::Format::U32:
 						vall *= (((uint32_t *) scrap_buffer.data())[ii * channels] / 2147483648.0 - 1.0);
-						valr *= (((uint32_t *) scrap_buffer.data())[ii * channels + 1] / 2147483648.0 - 1.0);
+						valr *= (((uint32_t *) scrap_buffer.data())[right] / 2147483648.0 - 1.0);
 						break;
 					case AudioDecoder::Format::F32:
 						vall *= (((float *) scrap_buffer.data())[ii * channels]);
-						valr *= (((float *) scrap_buffer.data())[ii * channels + 1]);
+						valr *= (((float *) scrap_buffer.data())[right]);
 						break;
 				}
 
-				if (!channel_active) {
-					// first channel
-					mixer_buffer[ii * output_format.channels] = vall;
-					if (channels > 1) {
-						mixer_buffer[ii * output_format.channels + 1] = valr;
-					} else {
-						mixer_buffer[ii * output_format.channels + 1] = mixer_buffer[ii * output_format.channels];
-					}
-				} else {
-					mixer_buffer[ii * output_format.channels] += vall;
-					if (channels > 1) {
-						mixer_buffer[ii * output_format.channels + 1] += valr;
-					} else {
-						mixer_buffer[ii * output_format.channels + 1] = mixer_buffer[ii * output_format.channels];
-					}
-				}
-
+				mixer_buffer[ii * output_format.channels] += vall;
+				mixer_buffer[ii * output_format.channels + 1] += valr;
 			}
 			channel_active = true;
 		}
