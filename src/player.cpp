@@ -165,6 +165,8 @@ namespace {
 	std::string forced_encoding;
 
 	int DetectEncodingFromCurrentDirectory() {
+		// This CLI path runs without a graphics or game log overlay.
+		Output::SetLogLevel(LogLevel::Error);
 		auto gamefs = FileFinder::Root().Create("");
 		if (!FileFinder::IsRPG2kProject(gamefs)) {
 			std::cerr << "Not an RPG Maker 2000/2003 project in the current directory" << std::endl;
@@ -244,6 +246,7 @@ namespace {
 void Player::Init(std::vector<std::string> args) {
 	auto measure = std::find(args.begin(), args.end(), "--measure-widths");
 	if (measure != args.end()) {
+		Output::SetLogLevel(LogLevel::Error);
 		if (++measure == args.end() || measure->find_first_not_of("0123456789") != std::string::npos || measure->empty()) {
 			std::cerr << "--measure-widths requires a numeric output encoding\n";
 			exit(EXIT_FAILURE);

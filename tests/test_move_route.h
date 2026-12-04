@@ -11,6 +11,7 @@
 #include "game_switches.h"
 #include "game_variables.h"
 #include "game_screen.h"
+#include "game_system.h"
 #include "game_pictures.h"
 #include "input.h"
 #include "output.h"
@@ -61,7 +62,10 @@ class MoveRouteEvent : public Game_Event {
 };
 
 struct MapGuard {
-	MapGuard(int w = 20, int h = 15) {
+	std::unique_ptr<Game_System> previous_system;
+
+	MapGuard(int w = 20, int h = 15) : previous_system(std::move(Main_Data::game_system)) {
+		Main_Data::game_system = std::make_unique<Game_System>();
 		Input::ResetKeys();
 		Main_Data::game_party = std::make_unique<Game_Party>();
 
@@ -107,6 +111,7 @@ struct MapGuard {
 		Main_Data::game_screen = {};
 		Main_Data::game_pictures = {};
 		Game_Map::Quit();
+		Main_Data::game_system = std::move(previous_system);
 		lcf::Data::treemap = {};
 		lcf::Data::chipsets = {};
 		lcf::Data::terrains = {};
