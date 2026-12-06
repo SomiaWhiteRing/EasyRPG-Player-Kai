@@ -11,6 +11,7 @@
 namespace NetplayLan {
 	bool Available();
 	int State();
+	bool HasPeer();
 	int JoinResult();
 	int Online();
 	int Finish();

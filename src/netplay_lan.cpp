@@ -391,6 +391,7 @@ Session lan;
 
 bool NetplayLan::Available() { return InitSockets(); }
 int NetplayLan::State() { lan.Pump(); return lan.state; }
+bool NetplayLan::HasPeer() { return lan.state >= 3; }
 int NetplayLan::JoinResult() { return std::exchange(lan.result, 0); }
 int NetplayLan::Online() { return lan.query ? 1 + static_cast<int>(lan.online.size()) : -1; }
 int NetplayLan::Latency() { return lan.latency; }

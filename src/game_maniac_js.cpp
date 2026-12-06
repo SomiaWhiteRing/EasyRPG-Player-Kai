@@ -127,6 +127,7 @@ public:
 #if defined(PLAYER_WEB) || (defined(_WIN32) && defined(HAVE_NLOHMANN_JSON))
 			JS_SetPropertyStr(context, canvas, "avatar", JS_NewCFunction(context, DrawOverlayAvatar, "avatar", 5));
 			JS_SetPropertyStr(context, canvas, "peerLatency", JS_NewCFunction(context, OverlayPeerLatency, "peerLatency", 2));
+			JS_SetPropertyStr(context, canvas, "peerRoute", JS_NewCFunction(context, OverlayPeerRoute, "peerRoute", 0));
 			JS_SetPropertyStr(context, rm2k3, "setInputFrameDriver",
 				JS_NewCFunction(context, SetInputFrameDriver, "setInputFrameDriver", 1));
 #endif
@@ -669,6 +670,14 @@ private:
 		(void)argc;
 		(void)argv;
 		return JS_NewInt32(context, NetplayLan::Latency());
+#endif
+	}
+
+	static JSValue OverlayPeerRoute(JSContext* context, JSValueConst, int, JSValueConst*) {
+#ifdef PLAYER_WEB
+		return JS_NewInt32(context, EM_ASM_INT({ return Module.netplay?.peerRoute?.() ?? 0; }));
+#else
+		return JS_NewInt32(context, NetplayLan::HasPeer() ? 1 : 0);
 #endif
 	}
 
