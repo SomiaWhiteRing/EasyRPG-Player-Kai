@@ -249,6 +249,9 @@ void Player::Init(std::vector<std::string> args) {
 			std::cerr << "--font-language requires a language code and --project-path\n";
 			exit(EXIT_FAILURE);
 		}
+		auto masks = std::find(args.begin(), args.end(), "--glyph-masks");
+		bool mincho = false;
+		if (masks != args.end() && (++masks == args.end() || (*masks != "0" && *masks != "1" && *masks != "default"))) exit(EXIT_FAILURE);
 		if (project != args.end()) {
 			if (++project == args.end()) exit(EXIT_FAILURE);
 			auto fs = FileFinder::Root().Create(FileFinder::MakeCanonical(*project, 0));
@@ -261,6 +264,21 @@ void Player::Init(std::vector<std::string> args) {
 				exit(WriteMessageFontSlots(fs, std::cout) ? EXIT_SUCCESS : EXIT_FAILURE);
 			translation.InitTranslations(language == args.end() ? std::string_view{} : *language);
 			LoadFonts();
+			if (masks != args.end() && *masks == "default") {
+				auto input = fs.OpenFile("RPG_RT.ldb");
+				auto db = input ? lcf::LDB_Reader::Load(input) : nullptr;
+				if (!db) exit(EXIT_FAILURE);
+				mincho = db->system.font_id == lcf::rpg::System::Font_mincho;
+			}
+		}
+		if (masks != args.end()) {
+			int pixel_size = 0;
+			auto size = std::find(args.begin(), args.end(), "--glyph-size");
+			if (size != args.end()) {
+				if (++size == args.end() || (*size != "8" && *size != "10")) return exit(EXIT_FAILURE);
+				pixel_size = std::stoi(*size);
+			}
+			exit(Font::WriteGlyphMasks(std::cin, std::cout, mincho || *masks == "1", pixel_size) ? EXIT_SUCCESS : EXIT_FAILURE);
 		}
 		exit(Font::WriteFontWidths(std::cin, std::cout) ? EXIT_SUCCESS : EXIT_FAILURE);
 	}
@@ -1669,6 +1687,8 @@ Engine options:
                       RPG_RT.ini, the encoding N is used.
  --detect-encoding    Print the detected encoding and exit.
  --measure-widths CP  Read decimal Unicode scalars from stdin, or * for all.
+                      --glyph-masks 0|1|default returns glyph advances, offsets
+                      and bitmap masks for that project font slot.
                       Print KAI-WIDTHS-1 CP, then scalar/gothic/mincho pixel
                       advances. --project-path loads the game's Font and Font2.
                       --font-language CODE overrides the project's default language.

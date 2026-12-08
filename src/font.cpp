@@ -701,6 +701,38 @@ FontRef Font::Default(bool const use_mincho) {
 	return DefaultBitmapFont(use_mincho);
 }
 
+bool Font::WriteGlyphMasks(std::istream& input, std::ostream& output, bool use_mincho, int pixel_size) {
+	// The command runs before a UI backend has initialized bitmap surfaces.
+	Bitmap::SetFormat(format_R8G8B8A8_a().format());
+	auto font = pixel_size ? DefaultBitmapFont(use_mincho) : Default(use_mincho);
+	auto style = font->GetCurrentStyle();
+	if (pixel_size) style.size = pixel_size;
+	auto guard = font->ApplyStyle(style);
+	output << (pixel_size ? "KAI-GLYPHS-2 " : "KAI-GLYPHS-1 ") << Player::encoding << ' ' << use_mincho;
+	if (pixel_size) output << ' ' << pixel_size;
+	output << '\n';
+	input >> std::ws;
+	while (!input.eof()) {
+		uint32_t cp;
+		if (!(input >> cp) || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+		input >> std::ws;
+		auto glyph = font->vRender(cp);
+		int width = glyph.bitmap ? glyph.bitmap->width() : 0;
+		int height = glyph.bitmap ? glyph.bitmap->height() : 0;
+		output << cp << ' ' << font->GetSize(cp).width << ' ' << glyph.offset.x << ' ' << -glyph.offset.y
+		       << ' ' << width << ' ' << height << ' ';
+		for (int y = 0; y < height; ++y) {
+			const auto* row = static_cast<const uint8_t*>(glyph.bitmap->pixels()) + y * glyph.bitmap->pitch();
+			for (int x = 0; x < width; ++x) {
+				auto alpha = glyph.bitmap->bpp() == 1 ? row[x] : glyph.bitmap->GetColorAt(x, y).alpha;
+				output.put(alpha ? '1' : '0');
+			}
+		}
+		output << '\n';
+	}
+	return static_cast<bool>(output);
+}
+
 bool Font::WriteFontWidths(std::istream& input, std::ostream& output) {
 	std::set<char32_t> codes;
 	input >> std::ws;

@@ -4,9 +4,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 # GBK punctuation/symbols with a full-em advance in SimSun; bitmaps are WenQuanYi.
-# Leave U+2026 to the existing Shinonome glyph to preserve its two-pixel-high dots.
+# Use Shinonome for the half-width middle dot (U+00B7) and the two-pixel-high ellipsis.
 CODES = {int(value, 16) for value in """
-    00A4 00A7 00A8 00B0 00B1 00B7 00D7 00F7 02D9 2013 2014 2016 2018 2019 201C 201D
+    00A4 00A7 00A8 00B0 00B1 00D7 00F7 02D9 2013 2014 2016 2018 2019 201C 201D
     2025 2030 2032 2033 2035 203B 2103 2105 2109 2116 2190 2191 2192 2193 2196
     2197 2198 2199 2208 220F 2211 2215 221A 221D 221E 221F 2220 2223 2225 2227 2228
     2229 222A 222B 222E 2234 2235 2236 2237 223D 2248 224C 2252 2260 2261 2264 2265
@@ -30,6 +30,10 @@ CODES = {int(value, 16) for value in """
     FF3F FF40 FF5B FF5C FF5D FF5E FFE0 FFE1 FFE3 FFE5
 """.split()}
 
+# Lenticular brackets hug their contents in a six-pixel cell. These left
+# bearings leave one blank column next to a typical 11-pixel Han glyph.
+COMPACT_BRACKET_BEARINGS = {0x3010: 1, 0x3011: 0}
+
 source = (ROOT / "resources/wenquanyi/wenquanyi_9pt.bdf").read_text(encoding="utf-8")
 glyphs = {}
 for block in source.split("STARTCHAR ")[1:]:
@@ -44,6 +48,9 @@ for block in source.split("STARTCHAR ")[1:]:
     rows = [0] * 12
     # Fit high accents and low brackets inside the 12px symbol cell.
     top = max(0, min(12 - height, 11 - yoff - height))
+    if code in COMPACT_BRACKET_BEARINGS:
+        xoff = COMPACT_BRACKET_BEARINGS[code]
+        top = 0  # Align the 11 rows of ink with the Han glyphs.
     bitmap = lines[lines.index("BITMAP") + 1:][:height]
     for y, line in enumerate(bitmap):
         dest_y = top + y
@@ -65,5 +72,6 @@ with out.open("w", encoding="utf-8", newline="\n") as f:
     f.write('#include <array>\n#include "bitmapfont_glyph.h"\n\n')
     f.write(f"constexpr const std::array<BitmapFontGlyph,{len(glyphs)}> BITMAPFONT_WQY_SYMBOLS = {{{{\n")
     for code, rows in sorted(glyphs.items()):
-        f.write(f"\t{{ {code}, true, {{ {', '.join(map(str, rows))} }} }},\n")
+        full = "false" if code in COMPACT_BRACKET_BEARINGS else "true"
+        f.write(f"\t{{ {code}, {full}, {{ {', '.join(map(str, rows))} }} }},\n")
     f.write("}};\n\n#endif\n")
