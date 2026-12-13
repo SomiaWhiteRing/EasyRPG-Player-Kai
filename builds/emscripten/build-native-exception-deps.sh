@@ -20,7 +20,28 @@ for dependency in LIBPNG FREETYPE; do
 	url_var="${dependency}_URL"
 	directory="${!directory_var}"
 	if [ ! -d "$directory" ]; then
-		curl --fail --location --retry 2 "${!url_var}" -o "$directory.tar.xz"
+		if [ "$dependency" = FREETYPE ] && [ "$directory" = freetype-2.14.3 ]; then
+			# The FreeType project publishes this identical tarball on both hosts.
+			# Verify the release digest before extracting from either source.
+			archive="$directory.tar.xz"
+			digest=36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f
+			mirror="https://downloads.sourceforge.net/project/freetype/freetype2/2.14.3/$archive"
+			verified=0
+			for url in "${!url_var}" "$mirror"; do
+				echo "Downloading $directory from $url"
+				if curl --fail --location --connect-timeout 10 --max-time 30 "$url" -o "$archive" &&
+					printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -; then
+					verified=1
+					break
+				fi
+			done
+			if [ "$verified" -ne 1 ]; then
+				echo "Could not download a verified $archive from either release host." >&2
+				exit 1
+			fi
+		else
+			curl --fail --location --retry 2 "${!url_var}" -o "$directory.tar.xz"
+		fi
 		tar -xf "$directory.tar.xz"
 	fi
 done
