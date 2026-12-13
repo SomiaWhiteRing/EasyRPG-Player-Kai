@@ -4,8 +4,13 @@
 #include "output.h"
 #include "player.h"
 #include <algorithm>
+#include <cmath>
 #include <emscripten.h>
 #include <sstream>
+
+namespace {
+constexpr auto pointer_warp_timeout = std::chrono::milliseconds(250);
+}
 
 WebUi::WebUi(int width, int height, const Game_Config& cfg) : BaseUi(cfg), audio(cfg.audio) {
 	Bitmap::SetFormat(DynamicFormat(32, 8, 16, 8, 8, 8, 0, 8, 24, PF::Alpha));
@@ -29,6 +34,10 @@ bool WebUi::vChangeDisplaySurfaceResolution(int width, int height) {
 void WebUi::SetWindowFocus(bool value) {
 	window_focused = value;
 	if (!value) {
+		warp_step = 0;
+		mouse_read_this_step = false;
+		SetPointerLockWanted(false);
+		SetPointerLocked(false);
 		maniac_cursor.reset();
 		mouse_focus = false;
 	}
@@ -42,6 +51,7 @@ bool WebUi::GetMouseClientSize(Point& size) const {
 }
 
 bool WebUi::GetMouseClientPosition(Point& position) const {
+	mouse_read_this_step = window_focused;
 	if (!maniac_cursor) return false;
 	position = *maniac_cursor;
 	return true;
@@ -51,6 +61,20 @@ bool WebUi::SetMouseClientPosition(Point position) {
 	// The browser cannot move the system pointer. Only change the position
 	// visible to Maniac scripts, including a read later in this same frame.
 	maniac_cursor = position;
+	if (window_focused && mouse_read_this_step) {
+		// Require a read+warp loop across distinct update steps, not multiple
+		// operations in one event or just a game with a mouse-driven menu.
+		const auto now = std::chrono::steady_clock::now();
+		if (warp_step && (warp_anchor.x != position.x || warp_anchor.y != position.y
+				|| now - last_warp >= pointer_warp_timeout)) {
+			warp_step = 0;
+			SetPointerLockWanted(false);
+		}
+		if (warp_step && warp_step != mouse_step) SetPointerLockWanted(true);
+		warp_step = mouse_step;
+		warp_anchor = position;
+		last_warp = now;
+	}
 	return true;
 }
 
@@ -71,7 +95,47 @@ void WebUi::Mouse(int x, int y, bool focus, bool absolute) {
 	mouse_focus = focus;
 }
 
+void WebUi::SetPointerLockWanted(bool wanted) {
+	if (pointer_lock_wanted == wanted) return;
+	pointer_lock_wanted = wanted;
+	EM_ASM({ postMessage({type: 'pointer-lock-intent', wanted: !!$0}); }, wanted);
+}
+
+void WebUi::SetPointerLocked(bool locked) {
+	if (pointer_locked == locked) return;
+	pointer_locked = locked;
+	mouse_fraction_x = mouse_fraction_y = 0;
+	if (!locked) {
+		maniac_cursor.reset();
+		mouse_focus = false;
+	}
+}
+
+void WebUi::MouseRelative(double dx, double dy) {
+	if (!pointer_locked || !window_focused || !std::isfinite(dx) || !std::isfinite(dy)) return;
+	if (!maniac_cursor) maniac_cursor = warp_anchor;
+	Point size;
+	GetMouseClientSize(size);
+	const auto move = [](int position, double delta, int limit, double& fraction) {
+		// A warp anchor can be at a client edge after Maniac coordinate
+		// conversion. Locked movement must still work in both directions.
+		const double value = std::clamp(position + delta * limit + fraction, -double(limit), 2.0 * limit);
+		const int pixel = static_cast<int>(std::round(value));
+		fraction = value - pixel;
+		return pixel;
+	};
+	maniac_cursor->x = move(maniac_cursor->x, dx, size.x, mouse_fraction_x);
+	maniac_cursor->y = move(maniac_cursor->y, dy, size.y, mouse_fraction_y);
+	mouse_focus = true;
+}
+
 bool WebUi::ProcessEvents() {
+	++mouse_step;
+	mouse_read_this_step = false;
+	if (warp_step && std::chrono::steady_clock::now() - last_warp >= pointer_warp_timeout) {
+		warp_step = 0;
+		SetPointerLockWanted(false);
+	}
 	RefreshFocusPolicy();
 	return true;
 }
@@ -163,6 +227,14 @@ EMSCRIPTEN_KEEPALIVE void web_key(int key, int pressed) {
 
 EMSCRIPTEN_KEEPALIVE void web_mouse(int x, int y, int focus, int absolute) {
 	if (DisplayUi) static_cast<WebUi&>(*DisplayUi).Mouse(x, y, focus != 0, absolute != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE void web_mouse_relative(double dx, double dy) {
+	if (DisplayUi) static_cast<WebUi&>(*DisplayUi).MouseRelative(dx, dy);
+}
+
+EMSCRIPTEN_KEEPALIVE void web_pointer_locked(int locked) {
+	if (DisplayUi) static_cast<WebUi&>(*DisplayUi).SetPointerLocked(locked != 0);
 }
 
 EMSCRIPTEN_KEEPALIVE void web_gamepad(float x, float y, float rx, float ry, float lt, float rt) {

@@ -1884,6 +1884,8 @@ self.onmessage = async ({data}) => {
       }
       else if (data.type === 'key') engine._web_key(data.key, data.pressed ? 1 : 0);
       else if (data.type === 'mouse') engine._web_mouse(data.x, data.y, data.focus ? 1 : 0, data.absolute ? 1 : 0);
+      else if (data.type === 'mouse-relative') engine._web_mouse_relative(data.dx, data.dy);
+      else if (data.type === 'pointer-locked') engine._web_pointer_locked(data.locked ? 1 : 0);
       else if (data.type === 'touch') engine._web_touch(data.id, data.x, data.y, data.pressed ? 1 : 0);
       else if (data.type === 'gamepad') engine._web_gamepad(...data.axes, ...data.triggers);
       else if (data.type === 'netplay-network-change') engine.netplay?.refreshDirectory();
