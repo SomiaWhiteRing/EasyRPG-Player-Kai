@@ -119,6 +119,7 @@ public:
 	void ChangeManiacIds(int32_t operation, int32_t source, int32_t count, int32_t target_or_offset, bool ignore_errors);
 	void Move(int id, const MoveParams& params);
 	void Erase(int id);
+	void EraseRange(int first, int last);
 	void EraseAll();
 
 	void Update(bool is_battle, bool prepare_pixels = true);
@@ -191,7 +192,7 @@ public:
 		void InitManiacPixelLayout(bool resource_shared);
 		void ResetManiacPixelLayout();
 		bool HasIndependentStraightHistory() const { return !maniac_resource_shared && bool(maniac_straight_history); }
-		void RecordManiacNeutralStraight(const std::vector<Color>& frame, int w, int h);
+		void RecordManiacNeutralStraight(const std::shared_ptr<std::vector<Color>>& frame, int w, int h);
 		void RecordManiacProcessedFrame(const BitmapRef& frame);
 		ManiacPixelReadView GetManiacPixelReadView(bool processed);
 		Color ReadManiacPixel(const ManiacPixelReadView& source, bool processed, int x, int y) const;
