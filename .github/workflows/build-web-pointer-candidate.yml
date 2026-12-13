@@ -1,0 +1,39 @@
+name: Web pointer-lock candidate
+on:
+  push:
+    branches: [web-pointer-lock-validation]
+    paths: ['.github/workflows/build-web-pointer-candidate.yml']
+permissions:
+  contents: read
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      WEB_ASSET_NAME: EasyRPG-Player-Kai-nightly-web.zip
+    steps:
+      - name: Checkout exact player candidate
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: '5955a00c5f7b0650a2f46792754945f61184480b'
+          persist-credentials: false
+      - name: Restore official Web toolchain cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            external/local-docker/web
+            external/local-docker/home
+          key: easyrpg-local-docker-web-${{ runner.os }}-${{ hashFiles('builds/docker/package.Dockerfile', 'builds/ci/package-ubuntu-nightly.cache.env') }}
+          restore-keys: |
+            easyrpg-local-docker-web-${{ runner.os }}-
+      - name: Build JSPI and Asyncify Web player
+        shell: pwsh
+        run: ./builds/package-docker.ps1 web
+      - name: Publish test artifact only
+        uses: actions/upload-artifact@v4
+        with:
+          name: pointer-lock-test-web
+          path: build/artifacts/${{ env.WEB_ASSET_NAME }}
+          if-no-files-found: error
+          retention-days: 3
