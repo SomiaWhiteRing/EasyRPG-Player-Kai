@@ -8305,6 +8305,32 @@ JSAtom JS_ValueToAtom(JSContext *ctx, JSValueConst val)
         atom = JS_DupAtom(ctx, js_get_atom_index(ctx->rt, p));
     } else {
         JSValue str;
+#ifdef __EMSCRIPTEN__
+        /*
+         * A primitive float with an exact, nonnegative tagged index would
+         * produce canonical decimal digits in JS_ToPropertyKey, then the
+         * same tagged atom in JS_NewAtomStr. Avoid the transient string.
+         * This includes numeric -0, whose property key is "0".
+         * Preserve the original allocation path with allocator hooks or
+         * explicit limits.
+         */
+        if (JS_TAG_IS_FLOAT64(tag)) {
+            double d = JS_VALUE_GET_FLOAT64(val);
+            if (d >= 0.0 && d <= JS_ATOM_MAX_INT) {
+                uint32_t n = (uint32_t)d;
+                if (d == (double)n &&
+                    ctx->rt->malloc_state.malloc_limit == 0 &&
+                    ctx->rt->malloc_state.opaque == NULL &&
+                    ctx->rt->mf.js_malloc == def_malloc_funcs.js_malloc &&
+                    ctx->rt->mf.js_free == def_malloc_funcs.js_free &&
+                    ctx->rt->mf.js_calloc == def_malloc_funcs.js_calloc &&
+                    ctx->rt->mf.js_realloc == def_malloc_funcs.js_realloc &&
+                    ctx->rt->mf.js_malloc_usable_size == def_malloc_funcs.js_malloc_usable_size) {
+                    return __JS_AtomFromUInt32(n);
+                }
+            }
+        }
+#endif
         str = JS_ToPropertyKey(ctx, val);
         if (JS_IsException(str))
             return JS_ATOM_NULL;

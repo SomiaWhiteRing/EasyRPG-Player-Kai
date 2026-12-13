@@ -128,10 +128,9 @@ void Sprite_Picture::Draw(Bitmap& dst) {
 		// layer still updates its picture state, but belongs to no draw pass.
 		if ((is_battle ? GetPriorityForBattleLayer(data.battle_layer) : GetPriorityForMapLayer(data.map_layer)) == 0) return;
 		if (data.current_top_trans == 100.0 || static_cast<uint32_t>(data.spritesheet_frame) >= static_cast<uint32_t>(pic.NumSpriteSheetFrames())) return;
-		Rect frame = bitmap->GetRect();
 		UpdateManiacPixels();
-		auto prepared = GetPreparedBitmap(frame);
-		if (!prepared) return;
+		MaterializeManiacPixels();
+		if (!maniac_prepared && maniac_private_w == 0) return;
 		int x = ManiacPicture::Nearest(data.current_x), y = ManiacPicture::Nearest(data.current_y);
 		if (data.flags.affected_by_shake) {
 			x += Main_Data::game_screen->GetShakeOffsetX();
@@ -142,7 +141,12 @@ void Sprite_Picture::Draw(Bitmap& dst) {
 		y += offset_y;
 		Game_Netplay::RecordPictureDraw(pic_id, x, y, true);
 		if (reflection == 2) x = dst.GetWidth() - x;
-		ManiacPicture::Draw(dst, *prepared, data, x, y, pic.GetManiacImageChromakey(), reflection == 1);
+		if (maniac_private_w > 0 && ManiacPicture::TryDrawNeutralStraight(dst,maniac_private_colors,
+				maniac_private_w,maniac_private_h,data,x,y,pic.GetManiacImageChromakey(),reflection==1)) {
+			return;
+		}
+		if (auto prepared = MaterializeManiacDisplayFallback())
+			ManiacPicture::Draw(dst, *prepared, data, x, y, pic.GetManiacImageChromakey(), reflection == 1);
 		return;
 	}
 
@@ -164,6 +168,7 @@ void Sprite_Picture::PresentNetplay(NetplayPose pose) {
 	}
 	if (pose.maniac_pixels && (!netplay_pose || pose.bitmap != netplay_pose->bitmap ||
 			pose.maniac_pixels != netplay_pose->maniac_pixels)) {
+		maniac_private_w = maniac_private_h = 0;
 		maniac_prepared = ManiacPicture::Prepare(pose.bitmap, *pose.maniac_pixels, std::move(maniac_prepared), true);
 	}
 	if (netplay_pose) *netplay_pose = std::move(pose);
@@ -283,7 +288,8 @@ void Sprite_Picture::UpdateManiacPixels() {
 	const auto state = ManiacPicture::DescribeFrame(*bitmap, picture.data,
 		Main_Data::game_screen->GetSaveData(), picture.GetManiacImageChromakey());
 	if (!state) return;
-	if (!maniac_prepared || maniac_source != bitmap || maniac_prepare_state != *state || maniac_source_revision != bitmap->GetManiacRevision()) {
+	if ((!maniac_prepared && maniac_private_w == 0) || maniac_source != bitmap ||
+			maniac_prepare_state != *state || maniac_source_revision != bitmap->GetManiacRevision()) {
 		maniac_source = bitmap;
 		maniac_prepare_state = *state;
 		maniac_source_revision = bitmap->GetManiacRevision();
@@ -298,22 +304,55 @@ void Sprite_Picture::UpdateManiacPixels() {
 void Sprite_Picture::MaterializeManiacPixels() const {
 	if (!maniac_pixels_pending) return;
 	auto& picture = Main_Data::game_pictures->GetPicture(pic_id);
+	maniac_pixels_pending = false;
+#ifdef PLAYER_WEB
+	const auto& s=maniac_prepare_state;
+	if (!netplay_pose && !Game_Netplay::InMatch() && picture.HasIndependentStraightHistory() && maniac_source &&
+			s[2] <= picture.maniac_image_width && s[3] <= picture.maniac_image_height &&
+			s[4]==100 && s[5]==100 && s[6]==100 && s[7]==100 && s[11]<=0 && s[12]==0 &&
+			maniac_source->CaptureManiacStraight(Rect(s[0],s[1],s[2],s[3]),maniac_private_colors)) {
+		maniac_private_w=s[2]; maniac_private_h=s[3];
+		// A cached Bitmap from a previous fallback is no longer current.
+		maniac_prepared.reset();
+		picture.RecordManiacNeutralStraight(maniac_private_colors,s[2],s[3]);
+		return;
+	}
+#endif
+	maniac_private_w = maniac_private_h = 0;
 	maniac_prepared = ManiacPicture::Prepare(maniac_source, maniac_prepare_state,
 		maniac_prepared, picture.maniac_resource_shared);
-	maniac_pixels_pending = false;
 	if (maniac_prepared) picture.RecordManiacProcessedFrame(maniac_prepared);
 }
 
 void Sprite_Picture::ResetManiacPixels() {
 	maniac_source.reset();
 	maniac_prepared.reset();
+	maniac_private_colors.clear();
+	maniac_private_w = maniac_private_h = 0;
 	maniac_pixels_pending = false;
 }
 
 BitmapRef Sprite_Picture::GetPreparedBitmap(Rect& rect) const {
 	if (!Player::IsPatchManiac()) return Sprite::GetPreparedBitmap(rect);
 	MaterializeManiacPixels();
-	if (maniac_prepared) rect = maniac_prepared->GetRect();
+	auto prepared = MaterializeManiacDisplayFallback();
+	if (prepared) {
+		rect = prepared->GetRect();
+		// Once the writable Bitmap has escaped, it is the authoritative
+		// prepared picture until the next actual preparation.
+		maniac_private_w = maniac_private_h = 0;
+		maniac_private_colors.clear();
+	}
+	return prepared;
+}
+
+BitmapRef Sprite_Picture::MaterializeManiacDisplayFallback() const {
+	if (!maniac_prepared && maniac_private_w > 0) {
+		maniac_prepared=Bitmap::Create(maniac_private_w,maniac_private_h,true);
+		if (maniac_prepared) {
+			maniac_prepared->InstallNeutralManiacStraight(maniac_private_colors);
+		}
+	}
 	return maniac_prepared;
 }
 

@@ -261,8 +261,22 @@ public:
 	void SetColorAt(int x, int y, const Color& color);
 	Color GetManiacColorAt(int x, int y) const;
 	void SetManiacColorAt(int x, int y, Color color, bool presentation = false);
+	void WriteManiacArgbRow(int x, int y, Span<const int32_t> row, bool opaque, bool skip_transparent);
+#ifdef PLAYER_WEB
+	bool TryWriteManiacArgbRectangle(int x, int y, int cols, int rows, int stride,
+		const int32_t* slots, bool opaque, bool skip_transparent);
+#endif
+	void RecordManiacFrame(const Bitmap& source);
 	/** Blends a straight color into an opaque presentation while retaining its logical alpha. */
 	void CompositeManiacPixel(int x, int y, Color source, int blend, int opacity);
+	bool TryCompositeManiacDouble(const Bitmap& source, Rect destination, int source_x, int source_y,
+		bool odd_x, bool odd_y, bool chromakey);
+	// Owned neutral prepared frame interface. The source span cannot alias this bitmap.
+	bool TryCompositeManiacDouble(Span<const Color> input, int sw, int sh, Rect destination,
+		int source_x, int source_y, bool odd_x, bool odd_y, bool chromakey);
+	bool TryCopyManiacStraightOpaque(const std::vector<Color>& input, int sw, int sh, int x, int y, bool chromakey);
+	bool CaptureManiacStraight(Rect rect, std::vector<Color>& out) const;
+	void InstallNeutralManiacStraight(const std::vector<Color>& input);
 	void CompositeManiacRow(int x, int y, const Bitmap& source, int source_y, Span<const int> columns,
 		int blend, int opacity, bool chromakey, bool reflect_x);
 	/** Copies straight Maniac colors; presentation makes only the display pixels opaque. */
@@ -640,6 +654,7 @@ public:
 
 protected:
 	friend class ImagePNG::PictureLoader;
+	friend class ManiacHistoryPlane;
 	DynamicFormat format;
 
 	ImageOpacity image_opacity = ImageOpacity::Alpha_8Bit;
@@ -693,6 +708,19 @@ protected:
 	 */
 	pixman_op_t GetOperator(pixman_image_t* mask = nullptr, BlendMode blend_mode = BlendMode::Default) const;
 	bool read_only = false;
+
+private:
+	// Number of complete rows whose stored display bytes are known to be
+	// the exact Maniac premultiplication of their straight RGBA colors.
+	// Only trusted full writes can extend the prefix.
+	int maniac_canonical_rows = 0;
+	// A caller may retain a mutable pointer across later pixel writes.
+	// Such bitmaps (and buffers owned by a caller) cannot regain proof.
+	bool mutable_pixels_escaped = false;
+	void InvalidateManiacCanonicalPixels() { maniac_canonical_rows = 0; }
+	pixman_image_t* RasterWriteImage();
+	void* RasterWritePixels();
+	void* CanonicalWritePixels();
 };
 
 struct ImageOut {
