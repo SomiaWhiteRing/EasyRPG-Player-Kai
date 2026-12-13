@@ -18,6 +18,7 @@
 // Headers
 #include <cmath>
 #include <cstdlib>
+#include <cstddef>
 #include <cstring>
 #include <type_traits>
 #include <algorithm>
@@ -27,6 +28,9 @@
 #include "utils.h"
 #include "cache.h"
 #include "bitmap.h"
+#ifdef PLAYER_WEB
+#include <emscripten.h>
+#endif
 #include "filefinder.h"
 #include "options.h"
 #include <lcf/data.h>
@@ -50,7 +54,7 @@ BitmapRef Bitmap::Create(int width, int height, const Color& color) {
 BitmapRef Bitmap::Create(Filesystem_Stream::InputStream stream, bool transparent, uint32_t flags) {
 	BitmapRef bmp = std::make_shared<Bitmap>(std::move(stream), transparent, flags);
 
-	if (!bmp->pixels()) {
+	if (!static_cast<const Bitmap&>(*bmp).pixels()) {
 		return BitmapRef();
 	}
 
@@ -60,7 +64,7 @@ BitmapRef Bitmap::Create(Filesystem_Stream::InputStream stream, bool transparent
 BitmapRef Bitmap::Create(const uint8_t* data, unsigned bytes, bool transparent, uint32_t flags) {
 	BitmapRef bmp = std::make_shared<Bitmap>(data, bytes, transparent, flags);
 
-	if (!bmp->pixels()) {
+	if (!static_cast<const Bitmap&>(*bmp).pixels()) {
 		return BitmapRef();
 	}
 
@@ -379,7 +383,7 @@ void StorePixel(uint8_t* destination, uint32_t pixel, int bytes) {
 void Bitmap::SetColorAt(int x, int y, const Color& color) {
 	if (x < 0 || y < 0 || x >= width() || y >= height()) return;
 	const uint32_t pixel = format.rgba_to_uint32_t(color.red, color.green, color.blue, color.alpha);
-	uint8_t* pos = static_cast<uint8_t*>(pixels()) + static_cast<size_t>(y) * pitch() + x * format.bytes;
+	uint8_t* pos = static_cast<uint8_t*>(RasterWritePixels()) + static_cast<size_t>(y) * pitch() + x * format.bytes;
 	StorePixel(pos, pixel, format.bytes);
 	if (!maniac_pixels.empty()) {
 		maniac_pixels[static_cast<size_t>(y) * width() + x] = color;
@@ -410,7 +414,7 @@ void Bitmap::EnableManiacPixels() {
 			maniac_pixels[static_cast<size_t>(y) * bitmap_width + x] =
 				pixel_owner->GetManiacColorAt(x + maniac_view_origin.x, y + maniac_view_origin.y);
 	} else {
-		const auto* data = static_cast<const uint8_t*>(pixels());
+		const auto* data = static_cast<const uint8_t*>(static_cast<const Bitmap&>(*this).pixels());
 		const int image_pitch = pitch();
 		// Use fixed channel layouts for the common 32-bit formats. This also
 		// lets the compiler combine the packed reads and straight color writes.
@@ -458,6 +462,172 @@ void Bitmap::SetManiacColorAt(int x, int y, Color color, bool presentation) {
 }
 
 namespace {
+bool IsManiac8888(const DynamicFormat& f) {
+	return f.bits == 32 && f.bytes == 4 && f.alpha_type == PF::Alpha &&
+		f.r.bits == 8 && f.g.bits == 8 && f.b.bits == 8 && f.a.bits == 8 && f.a.mask == 0xff000000 &&
+		f.g.mask == 0x0000ff00 && ((f.r.mask == 0x00ff0000 && f.b.mask == 0x000000ff) ||
+			(f.r.mask == 0x000000ff && f.b.mask == 0x00ff0000));
+}
+
+// Raw packed word access is only equivalent to the legacy unpack/pack for
+// the exact 32-bit byte layouts. Format alpha_type does not affect those
+// operations: a display target can store a physical high byte as XRGB.
+int ManiacOpaqueLayout(const DynamicFormat& format) {
+#ifdef WORDS_BIGENDIAN
+	return 0;
+#else
+	auto f = format;
+	f.alpha_type = PF::Alpha;
+	if (!IsManiac8888(f)) return 0;
+	return f.r.mask == 0x00ff0000 ? 2 : 1;
+#endif
+}
+
+constexpr uint32_t SwapManiacRB(uint32_t value) {
+	return (value & 0xff00ff00u) | ((value & 0xffu) << 16) | ((value >> 16) & 0xffu);
+}
+
+template <bool indexed>
+size_t BlitOpaqueManiacWords(const void* source, Color* logical, uint8_t* display, size_t length,
+		int source_layout, int target_layout, bool chromakey, const int* columns = nullptr,
+		unsigned source_width = 0) {
+	static_assert(sizeof(Color) == 4 && offsetof(Color, red) == 0 && offsetof(Color, green) == 1 &&
+		offsetof(Color, blue) == 2 && offsetof(Color, alpha) == 3);
+	const auto* source_bytes = static_cast<const uint8_t*>(source);
+	size_t written = 0;
+	const auto layout = [&](auto source_bgra, auto target_bgra, auto key) {
+		for (size_t x = 0; x < length; ++x) {
+			size_t i = x;
+			if constexpr (indexed) {
+				i = static_cast<unsigned>(columns[x]);
+				if (i >= source_width) continue;
+			}
+			uint32_t word;
+			std::memcpy(&word, source_bytes + 4 * i, sizeof(word));
+			if constexpr (decltype(key)::value) if (!(word & 0xff000000u)) continue;
+			const uint32_t straight = decltype(source_bgra)::value ? SwapManiacRB(word) : word;
+			const uint32_t visible = (decltype(source_bgra)::value != decltype(target_bgra)::value
+				? SwapManiacRB(word) : word) | 0xff000000u;
+			std::memcpy(logical + x, &straight, sizeof(straight));
+			std::memcpy(display + x * 4, &visible, sizeof(visible));
+			++written;
+		}
+	};
+	const auto key = [&](auto sb, auto db) {
+		if (chromakey) layout(sb, db, std::true_type{});
+		else layout(sb, db, std::false_type{});
+	};
+	const auto target = [&](auto sb) {
+		if (target_layout == 2) key(sb, std::true_type{});
+		else key(sb, std::false_type{});
+	};
+	if (source_layout == 2) target(std::true_type{});
+	else target(std::false_type{});
+	return written;
+}
+
+template <bool bgra>
+uint32_t PackManiacDisplay(Color color) {
+	const unsigned a = color.alpha;
+	const unsigned r = color.red * a / 255;
+	const unsigned g = color.green * a / 255;
+	const unsigned b = color.blue * a / 255;
+	return a << 24 | (bgra ? r : b) << 16 | g << 8 | (bgra ? b : r);
+}
+}
+
+#ifdef PLAYER_WEB
+bool Bitmap::TryWriteManiacArgbRectangle(int x, int y, int cols, int rows,
+		int stride, const int32_t* slots, bool opaque, bool skip_transparent) {
+	// Keep keyed writes and lazy logical initialization on the exact row path.
+	// This primitive never changes state before the side module accepts it.
+	const int w = width(), h = height(), disp_pitch = pitch();
+	const auto area = int64_t(cols) * rows;
+	if (!slots || (skip_transparent && !opaque) || pixel_owner || read_only ||
+			mutable_pixels_escaped || maniac_presentation ||
+			x < 0 || y < 0 || cols < 16 || rows <= 0 || cols > w - x || rows > h - y ||
+			stride < cols || area < 512 || area > INT32_MAX ||
+			maniac_pixels.size() != uint64_t(w) * h || !IsManiac8888(format) ||
+			disp_pitch % 4 || disp_pitch < int64_t(w) * 4) return false;
+	// One check per ordinary game Wasm instance. An old worker or an engine
+	// without SIMD support continues on the original loop without repeat calls.
+	static const bool has_pack = EM_ASM_INT({
+		return !!(Module.tryAttachManiacArgbPack && typeof wasmMemory !== 'undefined' &&
+			Module.tryAttachManiacArgbPack(wasmMemory));
+	});
+	if (!has_pack) return false;
+	static_assert(sizeof(Color) == 4 && offsetof(Color, red) == 0 && offsetof(Color, green) == 1 &&
+		offsetof(Color, blue) == 2 && offsetof(Color, alpha) == 3);
+	auto* display_base = static_cast<uint8_t*>(CanonicalWritePixels());
+	if (!display_base) return false;
+	auto* logical = maniac_pixels.data() + static_cast<size_t>(y) * w + x;
+	auto* display = display_base + static_cast<size_t>(y) * disp_pitch + x * 4;
+	const int flags = (opaque ? 1 : 0) | (format.r.mask == 0x00ff0000 ? 2 : 0);
+	const int written = EM_ASM_INT({
+		return Module.runManiacArgbPack($0 >>> 0, $1, $2 >>> 0, $3, $4 >>> 0, $5, $6, $7, $8);
+	}, slots, stride, logical, w, display, disp_pitch / 4, cols, rows, flags);
+	if (written < 0) return false;
+	// A trusted call may not report a partial write: unlike -1, that is not
+	// a guarantee of a pristine surface and cannot trigger a scalar retry.
+	if (written != area)
+		Output::Error("Maniac ARGB SIMD wrote {} pixels, expected {}", written, area);
+	maniac_revision += written;
+	// Exactly the same canonical prefix extension as repeated full-width
+	// unkeyed or forced rows, including a rectangle starting inside the prefix.
+	if (x == 0 && cols == w && y <= maniac_canonical_rows)
+		maniac_canonical_rows = std::max(maniac_canonical_rows, y + rows);
+	return true;
+}
+#endif
+
+void Bitmap::WriteManiacArgbRow(int x, int y, Span<const int32_t> row, bool opaque, bool skip_transparent) {
+	assert(x >= 0 && y >= 0 && y < height() && static_cast<size_t>(x) + row.size() <= static_cast<size_t>(width()));
+	size_t first = 0;
+	if (!opaque && skip_transparent) {
+		while (first < row.size() && !(static_cast<uint32_t>(row[first]) >> 24)) ++first;
+	}
+	if (first == row.size()) return;
+	EnableManiacPixels();
+	auto* logical = maniac_pixels.data() + static_cast<size_t>(y) * width() + x;
+	auto* display = static_cast<uint8_t*>(CanonicalWritePixels()) + static_cast<size_t>(y) * pitch() + x * format.bytes;
+	size_t written = 0;
+	const auto write = [&](auto layout, auto force, auto skip) {
+		for (size_t i = first; i < row.size(); ++i) {
+			const uint32_t raw = static_cast<uint32_t>(row[i]);
+			if constexpr (decltype(skip)::value) {
+				if (!(raw >> 24)) continue;
+			}
+			const auto a = decltype(force)::value ? uint8_t{255} : static_cast<uint8_t>(raw >> 24);
+			Color color(raw >> 16, raw >> 8, raw, a);
+			logical[i] = color;
+			if constexpr (decltype(layout)::value != 0) {
+				const auto packed = PackManiacDisplay<(decltype(layout)::value == 1)>(color);
+				std::memcpy(display + 4 * i, &packed, sizeof(packed));
+			} else {
+				MultiplyAlpha(color.red, color.green, color.blue, color.alpha);
+				const auto packed = format.rgba_to_uint32_t(color.red, color.green, color.blue, color.alpha);
+				StorePixel(display + format.bytes * i, packed, format.bytes);
+			}
+			if constexpr (decltype(skip)::value) ++written;
+		}
+		if constexpr (!decltype(skip)::value) written = row.size();
+	};
+	const auto mode = [&](auto layout) {
+		if (opaque) write(layout, std::true_type{}, std::false_type{});
+		else if (skip_transparent) write(layout, std::false_type{}, std::true_type{});
+		else write(layout, std::false_type{}, std::false_type{});
+	};
+	if (!IsManiac8888(format)) mode(std::integral_constant<int, 0>{});
+	else if (format.r.mask == 0x00ff0000) mode(std::integral_constant<int, 1>{});
+	else mode(std::integral_constant<int, 2>{});
+	maniac_revision += written;
+	if (!mutable_pixels_escaped && !maniac_presentation && IsManiac8888(format) &&
+			written == row.size() && x == 0 && row.size() == static_cast<size_t>(width()) &&
+			y == maniac_canonical_rows)
+		++maniac_canonical_rows;
+}
+
+namespace {
 template <bool bgra>
 Color BlendManiacColor(Color source, const uint8_t* pixel, const DynamicFormat& format, int blend, int opacity) {
 	if (blend == 0 && opacity >= 255) return source;
@@ -492,13 +662,155 @@ Color BlendManiacColor(Color source, const uint8_t* pixel, const DynamicFormat& 
 void Bitmap::CompositeManiacPixel(int x, int y, Color source, int blend, int opacity) {
 	if (x < 0 || y < 0 || x >= width() || y >= height()) return;
 	EnableManiacPixels();
-	auto* pixel = static_cast<uint8_t*>(pixels()) + static_cast<size_t>(y) * pitch() + x * format.bytes;
+	auto* pixel = static_cast<uint8_t*>(RasterWritePixels()) + static_cast<size_t>(y) * pitch() + x * format.bytes;
 	const Color color = BlendManiacColor<false>(source, pixel, format, blend, opacity);
 	const uint32_t packed = format.rgba_to_uint32_t(color.red, color.green, color.blue, 255);
 	StorePixel(pixel, packed, format.bytes);
 	maniac_pixels[static_cast<size_t>(y) * width() + x] = color;
 	maniac_presentation = true;
 	++maniac_revision;
+}
+
+bool Bitmap::TryCompositeManiacDouble(const Bitmap& source, Rect dest, int source_x, int source_y,
+		bool odd_x, bool odd_y, bool chromakey) {
+	if (&source == this || source.pixel_owner || source.maniac_pixels.empty() || source.maniac_presentation)
+		return false;
+	return TryCompositeManiacDouble(MakeSpan(source.maniac_pixels), source.width(), source.height(),
+		dest, source_x, source_y, odd_x, odd_y, chromakey);
+}
+
+bool Bitmap::TryCompositeManiacDouble(Span<const Color> input, int sw, int sh, Rect dest, int source_x, int source_y,
+		bool odd_x, bool odd_y, bool chromakey) {
+	const int w = width(), h = height();
+	auto packed_format = format;
+	// An XRGB target still stores the manufactured 255 alpha byte.
+	packed_format.alpha_type = PF::Alpha;
+	if (sw <= 0 || sh <= 0 || input.size() != size_t(sw) * sh ||
+			!IsManiac8888(packed_format) || dest.x < 0 || dest.y < 0 || dest.width <= 0 || dest.height <= 0 ||
+			dest.width > w - dest.x || dest.height > h - dest.y || source_x < 0 || source_y < 0 ||
+			(int64_t(dest.width) - 1 + odd_x) / 2 >= int64_t(sw) - source_x ||
+			(int64_t(dest.height) - 1 + odd_y) / 2 >= int64_t(sh) - source_y) return false;
+	EnableManiacPixels();
+	auto* display = static_cast<uint8_t*>(RasterWritePixels()) + static_cast<size_t>(dest.y) * pitch() + dest.x * 4;
+	auto* logical = maniac_pixels.data() + static_cast<size_t>(dest.y) * w + dest.x;
+	const int display_pitch = pitch();
+	const auto* in = input.data() + static_cast<size_t>(source_y) * sw + source_x;
+	size_t written = 0;
+	const auto draw = [&](auto bgra, auto key) {
+		auto* disp = display;
+		auto* out = logical;
+		const auto* row = in;
+		for (int y = 0; y < dest.height;) {
+			const int dy = std::min(((y + odd_y) & 1) ? 1 : 2, dest.height - y);
+			const auto write = [&](int x, const Color& c, auto twin) {
+				if constexpr (decltype(key)::value) {
+					if (!c.alpha) return;
+				}
+				const uint32_t word = 0xff000000u |
+					(uint32_t(decltype(bgra)::value ? c.red : c.blue) << 16) |
+					(uint32_t(c.green) << 8) | (decltype(bgra)::value ? c.blue : c.red);
+				static_assert(sizeof(Color) == 4);
+				if constexpr (decltype(twin)::value) {
+					uint32_t straight;
+					std::memcpy(&straight, &c, sizeof(straight));
+					const uint64_t dword = uint64_t(word) << 32 | word;
+					const uint64_t logical_word = uint64_t(straight) << 32 | straight;
+					std::memcpy(disp + 4 * x, &dword, sizeof(dword));
+					std::memcpy(out + x, &logical_word, sizeof(logical_word));
+					if (dy == 2) {
+						std::memcpy(disp + display_pitch + 4 * x, &dword, sizeof(dword));
+						std::memcpy(out + w + x, &logical_word, sizeof(logical_word));
+					}
+				} else {
+					std::memcpy(disp + 4 * x, &word, sizeof(word));
+					out[x] = c;
+					if (dy == 2) {
+						std::memcpy(disp + display_pitch + 4 * x, &word, sizeof(word));
+						out[w + x] = c;
+					}
+				}
+				written += (decltype(twin)::value ? 2 : 1) * dy;
+			};
+			int x = 0;
+			auto* pixel = row;
+			if (odd_x) write(x++, *pixel++, std::false_type{});
+			for (; x < dest.width - 1; x += 2) write(x, *pixel++, std::true_type{});
+			if (x < dest.width) write(x, *pixel, std::false_type{});
+			y += dy;
+			if (y == dest.height) break;
+			disp += dy * size_t(display_pitch);
+			out += dy * size_t(w);
+			row += sw;
+		}
+	};
+	const auto key = [&](auto bgra) {
+		if (chromakey) draw(bgra, std::true_type{});
+		else draw(bgra, std::false_type{});
+	};
+	if (format.r.mask == 0x00ff0000) key(std::true_type{});
+	else key(std::false_type{});
+	if (written) maniac_presentation = true;
+	maniac_revision += written;
+	return true;
+}
+
+bool Bitmap::CaptureManiacStraight(Rect rect, std::vector<Color>& out) const {
+	if (pixel_owner || maniac_presentation || maniac_pixels.size() != size_t(width()) * height()
+			|| rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0
+			|| rect.width > width() - rect.x || rect.height > height() - rect.y
+			|| rect.width > max_composite_dimension || rect.height > max_composite_dimension) return false;
+	const auto rw = size_t(rect.width);
+	out.resize(rw * rect.height);
+	const auto* first = maniac_pixels.data() + size_t(rect.y) * width() + rect.x;
+	if (rect.width == width()) {
+		std::memcpy(out.data(), first, out.size() * sizeof(Color));
+	} else {
+		for (int y=0;y<rect.height;++y)
+			std::memcpy(out.data() + size_t(y) * rw, first + size_t(y) * width(), rw * sizeof(Color));
+	}
+	return true;
+}
+
+void Bitmap::InstallNeutralManiacStraight(const std::vector<Color>& input) {
+	assert(input.size() == size_t(width()) * height());
+	InvalidateManiacCanonicalPixels();
+	maniac_pixels = input;
+	maniac_presentation = false;
+	auto* display = static_cast<uint8_t*>(CanonicalWritePixels());
+	const int stride = pitch();
+	for (int y=0;y<height();++y) {
+		auto* dst=display+size_t(y)*stride;
+		const auto* source=input.data()+size_t(y)*width();
+		for (int x=0; x<width(); ++x) {
+			Color p=source[x];
+			MultiplyAlpha(p.red,p.green,p.blue,p.alpha);
+			const uint32_t word=format.rgba_to_uint32_t(p.red,p.green,p.blue,p.alpha);
+			StorePixel(dst+size_t(x)*format.bytes,word,format.bytes);
+		}
+	}
+	if (!mutable_pixels_escaped && IsManiac8888(format)) maniac_canonical_rows = height();
+	++maniac_revision;
+}
+
+bool Bitmap::TryCopyManiacStraightOpaque(const std::vector<Color>& input, int sw, int sh, int x, int y, bool chromakey) {
+	const int target_layout=ManiacOpaqueLayout(format);
+	if (!target_layout || pixel_owner || sw<=0 || sh<=0 || input.size()!=size_t(sw)*sh) return false;
+	Rect src(0,0,sw,sh), dest(x,y,sw,sh);
+	if (!Rect::AdjustRectangles(dest,src,GetRect())) return true;
+	EnableManiacPixels();
+	auto* display=static_cast<uint8_t*>(RasterWritePixels());
+	bool written=false;
+	for(int i=0; i<dest.height; ++i) {
+		const auto* row=input.data()+size_t(src.y+i)*sw+src.x;
+		auto* logical=maniac_pixels.data()+size_t(dest.y+i)*width()+dest.x;
+		auto* visible=display+size_t(dest.y+i)*pitch()+size_t(dest.x)*4;
+		written |= BlitOpaqueManiacWords<false>(row,logical,visible,dest.width,1,target_layout,chromakey)!=0;
+	}
+	if(written) {
+		maniac_presentation=true;
+		++maniac_revision;
+	}
+	return true;
 }
 
 void Bitmap::CompositeManiacRow(int x, int y, const Bitmap& source, int source_y, Span<const int> columns,
@@ -516,9 +828,24 @@ void Bitmap::CompositeManiacRow(int x, int y, const Bitmap& source, int source_y
 	const auto* input = !logical_source->maniac_pixels.empty() && !logical_source->maniac_presentation
 		? logical_source->maniac_pixels.data() + static_cast<size_t>(source_y) * logical_source->width() + source_x : nullptr;
 	const auto* source_row = static_cast<const uint8_t*>(logical_source->pixels()) + static_cast<size_t>(source_y) * logical_source->pitch();
-	auto* display_row = static_cast<uint8_t*>(pixels()) + static_cast<size_t>(y) * pitch();
+	auto* display_row = static_cast<uint8_t*>(RasterWritePixels()) + static_cast<size_t>(y) * pitch();
 	auto* logical_row = maniac_pixels.data() + static_cast<size_t>(y) * width();
 	const int source_width = source.width();
+	if (blend == 0 && opacity >= 255 && !reflect_x
+			&& logical_source != this && !pixel_owner && !logical_source->pixel_owner
+			&& !logical_source->maniac_presentation && source_x >= 0 && source_y >= 0
+			&& source_width <= logical_source->width() - source_x && source_y < logical_source->height()) {
+		const int source_layout = input ? 1 : ManiacOpaqueLayout(logical_source->format);
+		const int target_layout = ManiacOpaqueLayout(format);
+		if (source_layout && target_layout) {
+			const void* in_words = input ? static_cast<const void*>(input) : source_row + source_x * size_t(4);
+			const size_t n = BlitOpaqueManiacWords<true>(in_words, logical_row + x, display_row + size_t(x) * 4,
+				columns.size(), source_layout, target_layout, chromakey, columns.data(), source_width);
+			maniac_revision += n;
+			if (n) maniac_presentation = true;
+			return;
+		}
+	}
 	int destination_x = reflect_x ? width() - 1 - x : x;
 	const int destination_step = reflect_x ? -1 : 1;
 	const auto* source_alpha = logical_source->maniac_pixels.empty() ? nullptr :
@@ -584,8 +911,64 @@ void Bitmap::PrepareManiacFrame(const Bitmap& source, const Rect& frame, const s
 		bool flip_x, bool flip_y, int flash, const std::array<int, 3>& flash_color, bool chromakey) {
 	// The complete destination is overwritten. Do not read/convert its previous
 	// display pixels through EnableManiacPixels, or allocate again on every frame.
+	InvalidateManiacCanonicalPixels();
 	maniac_pixels.resize(static_cast<size_t>(frame.width) * frame.height);
 	maniac_presentation = false;
+	const Bitmap* logical_source = &source;
+	int source_x = frame.x, source_y = frame.y;
+	while (logical_source->maniac_pixels.empty() && logical_source->pixel_owner) {
+		source_x += logical_source->maniac_view_origin.x;
+		source_y += logical_source->maniac_view_origin.y;
+		logical_source = logical_source->pixel_owner.get();
+	}
+	const bool straight = !logical_source->maniac_pixels.empty() && !logical_source->maniac_presentation;
+	auto* display = static_cast<uint8_t*>(CanonicalWritePixels());
+	const bool can_prove_output = !mutable_pixels_escaped && IsManiac8888(format) &&
+		frame.width == width() && frame.height == height();
+	if (straight && !flip_x && !flip_y && flash <= 0 &&
+			tone == std::array<int, 4>{100, 100, 100, 100} && IsManiac8888(format) &&
+			logical_source != this && source_x >= 0 && source_y >= 0 &&
+			frame.width <= logical_source->width() - source_x && frame.height <= logical_source->height() - source_y) {
+		if (can_prove_output && !logical_source->mutable_pixels_escaped &&
+				logical_source->maniac_canonical_rows >= source_y + frame.height &&
+				IsManiac8888(logical_source->format) && logical_source->pixman_format == pixman_format &&
+				logical_source->format.code_alpha() == format.code_alpha()) {
+			const auto row_pixels = static_cast<size_t>(frame.width);
+			const auto source_width = static_cast<size_t>(logical_source->width());
+			const auto source_pitch = static_cast<size_t>(logical_source->pitch());
+			const auto display_pitch = static_cast<size_t>(pitch());
+			const auto* source_display = static_cast<const uint8_t*>(logical_source->pixels())
+				+ static_cast<size_t>(source_y) * source_pitch + static_cast<size_t>(source_x) * 4;
+			for (int y = 0; y < frame.height; ++y) {
+				std::memcpy(maniac_pixels.data() + static_cast<size_t>(y) * row_pixels,
+					logical_source->maniac_pixels.data() + static_cast<size_t>(source_y + y) * source_width + source_x,
+					row_pixels * sizeof(Color));
+				std::memcpy(display + static_cast<size_t>(y) * display_pitch,
+					source_display + static_cast<size_t>(y) * source_pitch, row_pixels * 4);
+			}
+			maniac_canonical_rows = frame.height;
+			++maniac_revision;
+			return;
+		}
+		const auto pack = [&](auto bgra) {
+			for (int y = 0; y < frame.height; ++y) {
+				const auto* in = logical_source->maniac_pixels.data()
+					+ static_cast<size_t>(source_y + y) * logical_source->width() + source_x;
+				auto* out = maniac_pixels.data() + static_cast<size_t>(y) * frame.width;
+				auto* dst = display + static_cast<size_t>(y) * pitch();
+				std::memcpy(out, in, static_cast<size_t>(frame.width) * sizeof(Color));
+				for (int x = 0; x < frame.width; ++x) {
+					const auto pixel = PackManiacDisplay<decltype(bgra)::value>(in[x]);
+					std::memcpy(dst + 4 * x, &pixel, sizeof(pixel));
+				}
+			}
+		};
+		if (format.r.mask == 0x00ff0000) pack(std::true_type{});
+		else pack(std::false_type{});
+		if (can_prove_output) maniac_canonical_rows = frame.height;
+		++maniac_revision;
+		return;
+	}
 	std::array<std::array<uint8_t, 256>, 3> channels;
 	for (size_t c = 0; c < channels.size(); ++c) {
 		for (int value = 0; value < 256; ++value) {
@@ -595,15 +978,6 @@ void Bitmap::PrepareManiacFrame(const Bitmap& source, const Rect& frame, const s
 			channels[c][value] = static_cast<uint8_t>(result);
 		}
 	}
-	const Bitmap* logical_source = &source;
-	int source_x = frame.x, source_y = frame.y;
-	while (logical_source->maniac_pixels.empty() && logical_source->pixel_owner) {
-		source_x += logical_source->maniac_view_origin.x;
-		source_y += logical_source->maniac_view_origin.y;
-		logical_source = logical_source->pixel_owner.get();
-	}
-	const bool straight = !logical_source->maniac_pixels.empty() && !logical_source->maniac_presentation;
-	auto* display = static_cast<uint8_t*>(pixels());
 	const int display_pitch = pitch(), bytes = format.bytes;
 	const int saturation = tone[3];
 	for (int y = 0; y < frame.height; ++y) {
@@ -626,11 +1000,40 @@ void Bitmap::PrepareManiacFrame(const Bitmap& source, const Rect& frame, const s
 			StorePixel(pixel, packed, bytes);
 		}
 	}
+	if (can_prove_output) maniac_canonical_rows = frame.height;
+	++maniac_revision;
+}
+
+void Bitmap::RecordManiacFrame(const Bitmap& source) {
+	// Freshly prepared frames have exact premultiplied display pixels. Keep
+	// independent history storage and leave everything outside the frame alone.
+	if (&source == this || source.width() > width() || source.height() > height() ||
+			mutable_pixels_escaped || source.mutable_pixels_escaped ||
+			source.maniac_pixels.empty() || source.maniac_presentation ||
+			source.maniac_canonical_rows != source.height() ||
+			!IsManiac8888(format) || !IsManiac8888(source.format) ||
+			source.pixman_format != pixman_format || source.format.code_alpha() != format.code_alpha()) {
+		CopyManiacPixels(0, 0, source, source.GetRect());
+		return;
+	}
+	EnableManiacPixels();
+	const auto n = static_cast<size_t>(source.width());
+	auto* display = static_cast<uint8_t*>(CanonicalWritePixels());
+	// A partially overwritten row is only proven if it was already proven.
+	if (!maniac_presentation && source.width() == width())
+		maniac_canonical_rows = std::max(maniac_canonical_rows, source.height());
+	for (int y = 0; y < source.height(); ++y) {
+		std::memcpy(maniac_pixels.data() + static_cast<size_t>(y) * width(),
+			source.maniac_pixels.data() + static_cast<size_t>(y) * n, n * sizeof(Color));
+		std::memcpy(display + static_cast<size_t>(y) * pitch(),
+			static_cast<const uint8_t*>(source.pixels()) + static_cast<size_t>(y) * source.pitch(), n * 4);
+	}
 	++maniac_revision;
 }
 
 void Bitmap::ResetManiacPresentation() {
 	if (maniac_presentation) {
+		InvalidateManiacCanonicalPixels();
 		maniac_pixels.clear();
 		maniac_presentation = false;
 	}
@@ -652,9 +1055,33 @@ void Bitmap::CopyManiacPixels(int x, int y, const Bitmap& source, Rect source_re
 	}
 	const bool straight = !logical_source->maniac_pixels.empty() && !logical_source->maniac_presentation;
 	const int destination_width = width(), source_width = logical_source->width();
-	auto* display = static_cast<uint8_t*>(pixels());
+	auto* display = static_cast<uint8_t*>(RasterWritePixels());
 	const int display_pitch = pitch(), bytes = format.bytes;
 	bool written = false;
+	if (presentation && logical_source != this && !pixel_owner && !logical_source->pixel_owner
+			&& !logical_source->maniac_presentation && source_x >= 0 && source_y >= 0
+			&& source_rect.width <= source_width - source_x
+			&& source_rect.height <= logical_source->height() - source_y) {
+		const int source_layout = straight ? 1 : ManiacOpaqueLayout(logical_source->format);
+		const int target_layout = ManiacOpaqueLayout(format);
+		if (source_layout && target_layout) {
+			const auto* raw = static_cast<const uint8_t*>(logical_source->pixels());
+			for (int row = 0; row < source_rect.height; ++row) {
+				const int sy = source_y + row;
+				const void* in_words = straight ? static_cast<const void*>(logical_source->maniac_pixels.data() +
+					size_t(sy) * source_width + source_x) : raw + size_t(sy) * logical_source->pitch() + size_t(source_x) * 4;
+				auto* output = maniac_pixels.data() + size_t(destination.y + row) * destination_width + destination.x;
+				auto* pixel = display + size_t(destination.y + row) * display_pitch + size_t(destination.x) * 4;
+				written |= BlitOpaqueManiacWords<false>(in_words, output, pixel, source_rect.width,
+					source_layout, target_layout, chromakey) != 0;
+			}
+			if (written) {
+				maniac_presentation = true;
+				++maniac_revision;
+			}
+			return;
+		}
+	}
 	for (int row = 0; row < source_rect.height; ++row) {
 		const auto* input = straight ? logical_source->maniac_pixels.data()
 			+ static_cast<size_t>(source_y + row) * source_width + source_x : nullptr;
@@ -890,6 +1317,8 @@ static void initialize_palette() {
 }
 
 void Bitmap::Init(int width, int height, void* data, int pitch, bool destroy) {
+	InvalidateManiacCanonicalPixels();
+	mutable_pixels_escaped |= data && !destroy;
 	if (!pitch)
 		pitch = width * format.bytes;
 
@@ -926,7 +1355,7 @@ void Bitmap::ConvertImage(int& width, int& height, void*& pixels, bool transpare
 	Bitmap src(pixels, width, height, 0, img_format);
 	// The straight Maniac pixels were captured before premultiplication.
 	// Clear only the presentation buffer while decoding this source image.
-	std::memset(this->pixels(), 0, this->height() * pitch());
+	std::memset(RasterWritePixels(), 0, this->height() * pitch());
 	if (width > max_composite_dimension || height > max_composite_dimension) {
 		CopyLargeBitmap(0, 0, src, src.GetRect());
 	} else {
@@ -936,6 +1365,8 @@ void Bitmap::ConvertImage(int& width, int& height, void*& pixels, bool transpare
 }
 
 void Bitmap::CopyLargeBitmap(int x, int y, Bitmap const& src, Rect const& src_rect) {
+	// GetSubimage exposes our storage to Pixman through a temporary view.
+	InvalidateManiacCanonicalPixels();
 	Rect source = src_rect;
 	Rect dest(x, y, source.width, source.height);
 	if (!Rect::AdjustRectangles(source, dest, src.GetRect())
@@ -959,11 +1390,22 @@ void Bitmap::CopyLargeBitmap(int x, int y, Bitmap const& src, Rect const& src_re
 }
 
 void* Bitmap::pixels() {
-	if (!bitmap) {
-		return nullptr;
-	}
+	mutable_pixels_escaped = true;
+	return RasterWritePixels();
+}
 
-	return (void*) pixman_image_get_data(bitmap.get());
+pixman_image_t* Bitmap::RasterWriteImage() {
+	InvalidateManiacCanonicalPixels();
+	return bitmap.get();
+}
+
+void* Bitmap::RasterWritePixels() {
+	InvalidateManiacCanonicalPixels();
+	return CanonicalWritePixels();
+}
+
+void* Bitmap::CanonicalWritePixels() {
+	return bitmap ? pixman_image_get_data(bitmap.get()) : nullptr;
 }
 void const* Bitmap::pixels() const {
 	return (void const*) pixman_image_get_data(bitmap.get());
@@ -1022,7 +1464,7 @@ void Bitmap::Blit(int x, int y, Bitmap const& src, Rect const& src_rect, Opacity
 
 	pixman_image_composite32(src.GetOperator(mask.get(), blend_mode),
 							 src.bitmap.get(),
-							 mask.get(), bitmap.get(),
+							 mask.get(), RasterWriteImage(),
 							 src_rect.x, src_rect.y,
 							 0, 0,
 							 x, y,
@@ -1036,7 +1478,7 @@ void Bitmap::BlitFast(int x, int y, Bitmap const & src, Rect const & src_rect, O
 
 	pixman_image_composite32(PIXMAN_OP_SRC,
 		src.bitmap.get(),
-		nullptr, bitmap.get(),
+		nullptr, RasterWriteImage(),
 		src_rect.x, src_rect.y,
 		0, 0,
 		x, y,
@@ -1073,7 +1515,7 @@ void Bitmap::TiledBlit(int ox, int oy, Rect const& src_rect, Bitmap const& src, 
 	auto mask = CreateMask(opacity, src_rect);
 
 	pixman_image_composite32(src.GetOperator(mask.get(), blend_mode),
-							 src_bm.get(), mask.get(), bitmap.get(),
+							 src_bm.get(), mask.get(), RasterWriteImage(),
 							 ox, oy,
 							 0, 0,
 							 dst_rect.x, dst_rect.y,
@@ -1099,7 +1541,7 @@ void Bitmap::StretchBlit(Rect const& dst_rect, Bitmap const& src, Rect const& sr
 	auto mask = CreateMask(opacity, src_rect, &xform);
 
 	pixman_image_composite32(src.GetOperator(mask.get(), blend_mode),
-							 src.bitmap.get(), mask.get(), bitmap.get(),
+							 src.bitmap.get(), mask.get(), RasterWriteImage(),
 							 src_rect.x / zoom_x, src_rect.y / zoom_y,
 							 0, 0,
 							 dst_rect.x, dst_rect.y,
@@ -1134,7 +1576,7 @@ void Bitmap::WaverBlit(int x, int y, double zoom_x, double zoom_y, Bitmap const&
 		const int offset = 2 * zoom_x * depth * std::sin(phase + sy);
 
 		pixman_image_composite32(src.GetOperator(mask.get(), blend_mode),
-								 src.bitmap.get(), mask.get(), bitmap.get(),
+								 src.bitmap.get(), mask.get(), RasterWriteImage(),
 								 xoff, yoff + i,
 								 0, i,
 								 x + offset, dy,
@@ -1158,7 +1600,7 @@ void Bitmap::Fill(const Color &color) {
 
 	pixman_box32_t box = { 0, 0, width(), height() };
 
-	pixman_image_fill_boxes(PIXMAN_OP_SRC, bitmap.get(), &pcolor, 1, &box);
+	pixman_image_fill_boxes(PIXMAN_OP_SRC, RasterWriteImage(), &pcolor, 1, &box);
 }
 
 void Bitmap::FillRect(Rect const& dst_rect, const Color &color) {
@@ -1167,7 +1609,7 @@ void Bitmap::FillRect(Rect const& dst_rect, const Color &color) {
 	auto timage = PixmanImagePtr{pixman_image_create_solid_fill(&pcolor)};
 
 	pixman_image_composite32(PIXMAN_OP_OVER,
-			timage.get(), nullptr, bitmap.get(),
+			timage.get(), nullptr, RasterWriteImage(),
 			0, 0,
 			0, 0,
 			dst_rect.x, dst_rect.y,
@@ -1175,12 +1617,13 @@ void Bitmap::FillRect(Rect const& dst_rect, const Color &color) {
 }
 
 void Bitmap::Clear() {
-	if (!pixels()) {
+	auto* display = RasterWritePixels();
+	if (!display) {
 		// Happens when height or width of bitmap are 0
 		return;
 	}
 
-	memset(pixels(), '\0', height() * pitch());
+	memset(display, '\0', height() * pitch());
 	if (!maniac_pixels.empty()) {
 		std::fill(maniac_pixels.begin(), maniac_pixels.end(), Color{});
 		++maniac_revision;
@@ -1199,7 +1642,7 @@ void Bitmap::ClearRect(Rect const& dst_rect) {
 	box.x2 = Utils::Clamp<int32_t>(box.x2, 0, width());
 	box.y2 = Utils::Clamp<int32_t>(box.y2, 0, height());
 
-	pixman_image_fill_boxes(PIXMAN_OP_CLEAR, bitmap.get(), &pcolor, 1, &box);
+	pixman_image_fill_boxes(PIXMAN_OP_CLEAR, RasterWriteImage(), &pcolor, 1, &box);
 	if (!maniac_pixels.empty()) {
 		for (int y = std::max(0, box.y1); y < box.y2; ++y)
 			for (int x = std::max(0, box.x1); x < box.x2; ++x)
@@ -1302,7 +1745,7 @@ void Bitmap::ToneBlit(int x, int y, Bitmap const& src, Rect const& src_rect, con
 
 	if (&src != this) {
 		pixman_image_composite32(src.GetOperator(),
-		src.bitmap.get(), nullptr, bitmap.get(),
+		src.bitmap.get(), nullptr, RasterWriteImage(),
 		src_rect.x, src_rect.y,
 		0, 0,
 		x, y,
@@ -1312,7 +1755,7 @@ void Bitmap::ToneBlit(int x, int y, Bitmap const& src, Rect const& src_rect, con
 	if (tone.maniac) {
 		const int rows = std::min(src_rect.height, height() - y);
 		const int cols = std::min(src_rect.width, width() - x);
-		auto* row = static_cast<uint8_t*>(this->pixels()) + y * pitch() + x * format.bytes;
+		auto* row = static_cast<uint8_t*>(RasterWritePixels()) + y * pitch() + x * format.bytes;
 		for (int i = 0; i < rows; ++i, row += pitch()) {
 			auto* pixel = row;
 			for (int j = 0; j < cols; ++j, pixel += format.bytes) {
@@ -1342,7 +1785,7 @@ void Bitmap::ToneBlit(int x, int y, Bitmap const& src, Rect const& src_rect, con
 	const int gs = pixel_format.g.shift;
 	const int bs = pixel_format.b.shift;
 	int next_row = pitch() / sizeof(uint32_t);
-	uint32_t* pixels = (uint32_t*)this->pixels();
+	uint32_t* pixels = (uint32_t*)RasterWritePixels();
 	pixels = pixels + (y - 1) * next_row + x;
 
 	const uint16_t limit_height = std::min<uint16_t>(src_rect.height, height());
@@ -1467,7 +1910,7 @@ void Bitmap::BlendBlit(int x, int y, Bitmap const& src, Rect const& src_rect, co
 
 	if (&src != this)
 		pixman_image_composite32(src.GetOperator(),
-								 src.bitmap.get(), nullptr, bitmap.get(),
+								 src.bitmap.get(), nullptr, RasterWriteImage(),
 								 src_rect.x, src_rect.y,
 								 0, 0,
 								 x, y,
@@ -1477,7 +1920,7 @@ void Bitmap::BlendBlit(int x, int y, Bitmap const& src, Rect const& src_rect, co
 	auto timage = PixmanImagePtr{ pixman_image_create_solid_fill(&tcolor) };
 
 	pixman_image_composite32(PIXMAN_OP_OVER,
-							 timage.get(), src.bitmap.get(), bitmap.get(),
+							 timage.get(), src.bitmap.get(), RasterWriteImage(),
 							 0, 0,
 							 src_rect.x, src_rect.y,
 							 x, y,
@@ -1532,7 +1975,7 @@ void Bitmap::Flip(bool horizontal, bool vertical) {
 	pixman_image_set_transform(temp.get(), &xform.matrix);
 
 	pixman_image_composite32(PIXMAN_OP_SRC,
-							 temp.get(), nullptr, bitmap.get(),
+							 temp.get(), nullptr, RasterWriteImage(),
 							 0, 0, 0, 0, 0, 0, w, h);
 }
 
@@ -1546,7 +1989,7 @@ void Bitmap::MaskedBlit(Rect const& dst_rect, Bitmap const& mask, int mx, int my
 	auto source = PixmanImagePtr{ pixman_image_create_solid_fill(&tcolor) };
 
 	pixman_image_composite32(PIXMAN_OP_OVER,
-							 source.get(), mask.bitmap.get(), bitmap.get(),
+							 source.get(), mask.bitmap.get(), RasterWriteImage(),
 							 0, 0,
 							 mx, my,
 							 dst_rect.x, dst_rect.y,
@@ -1555,7 +1998,7 @@ void Bitmap::MaskedBlit(Rect const& dst_rect, Bitmap const& mask, int mx, int my
 
 void Bitmap::MaskedBlit(Rect const& dst_rect, Bitmap const& mask, int mx, int my, Bitmap const& src, int sx, int sy) {
 	pixman_image_composite32(PIXMAN_OP_OVER,
-							 src.bitmap.get(), mask.bitmap.get(), bitmap.get(),
+							 src.bitmap.get(), mask.bitmap.get(), RasterWriteImage(),
 							 sx, sy,
 							 mx, my,
 							 dst_rect.x, dst_rect.y,
@@ -1568,7 +2011,7 @@ void Bitmap::Blit2x(Rect const& dst_rect, Bitmap const& src, Rect const& src_rec
 	pixman_image_set_transform(src.bitmap.get(), &xform.matrix);
 
 	pixman_image_composite32(PIXMAN_OP_SRC,
-							 src.bitmap.get(), nullptr, bitmap.get(),
+							 src.bitmap.get(), nullptr, RasterWriteImage(),
 							 src_rect.x, src_rect.y,
 							 0, 0,
 							 dst_rect.x, dst_rect.y,
@@ -1642,7 +2085,7 @@ void Bitmap::RotateZoomOpacityBlit(int x, int y, int ox, int oy,
 	// OP_SRC draws a black rectangle around the rotated image making this operator unusable here
 	blend_mode = (blend_mode == BlendMode::Default ? BlendMode::Normal : blend_mode);
 	pixman_image_composite32(GetOperator(mask.get(), blend_mode),
-							 src_img, mask.get(), bitmap.get(),
+							 src_img, mask.get(), RasterWriteImage(),
 							 dst_rect.x, dst_rect.y,
 							 dst_rect.x, dst_rect.y,
 							 dst_rect.x, dst_rect.y,
@@ -1724,7 +2167,7 @@ void Bitmap::EdgeMirrorBlit(int x, int y, Bitmap const& src, Rect const& src_rec
 	auto draw = [&](int x, int y) {
 		pixman_image_composite32(src.GetOperator(mask.get()),
 				src.bitmap.get(),
-				mask.get(), bitmap.get(),
+				mask.get(), RasterWriteImage(),
 				src_rect.x, src_rect.y,
 				0, 0,
 				x, y,

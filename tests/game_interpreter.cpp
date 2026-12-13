@@ -33,6 +33,7 @@
 #include "output.h"
 #include "player.h"
 #include "scene_save.h"
+#include "scene.h"
 #include "game_targets.h"
 #include "game_windows.h"
 #include "game_dynrpg.h"
@@ -49,6 +50,43 @@ void CaptureLog(LogLevel lvl, std::string const& message, LogCallbackUserData us
 } // namespace
 
 TEST_SUITE_BEGIN("Game_Interpreter");
+
+TEST_CASE("Maniac picture wait and ordinary wait advance on distinct logical ticks") {
+	Graphics::Init();
+	MockGame game(MockMap::eNone);
+	struct RestoreState {
+		int patch = Player::game_config.patch_maniac.Get();
+		std::shared_ptr<Scene> scene = Scene::instance;
+		~RestoreState() {
+			Player::game_config.patch_maniac.Set(patch);
+			Scene::instance = std::move(scene);
+		}
+	} restore;
+	Player::game_config.patch_maniac.Set(1);
+	Scene::instance = std::make_shared<Scene>();
+
+	lcf::rpg::EventCommand move, wait, finish;
+	move.code = static_cast<int>(Game_Interpreter::Cmd::MovePicture);
+	move.parameters = {3, 0, 160, 120, 0, 100, 0, 0, 100, 100, 100, 100, 0, 0, 10, 1, 0, 0, 0, 0, 0, 0};
+	wait.code = static_cast<int>(Game_Interpreter::Cmd::Wait);
+	wait.parameters = {10, 0};
+	finish.code = static_cast<int>(Game_Interpreter::Cmd::ControlSwitches);
+	finish.parameters = {0, 1, 0, 0};
+	Game_Interpreter interpreter;
+	interpreter.Push({move, wait, finish}, 1);
+	interpreter.Update();
+	CHECK(Main_Data::game_pictures->GetPicture(3).data.time_left == 60);
+	REQUIRE(interpreter.GetState().stack.size() == 1);
+	CHECK(interpreter.GetState().stack[0].current_command == 1);
+	for (int i = 0; i < 59; ++i) interpreter.Update();
+	CHECK(interpreter.GetState().stack[0].current_command == 1);
+	interpreter.Update();
+	CHECK(interpreter.GetState().stack[0].current_command == 2);
+	for (int i = 0; i < 59; ++i) interpreter.Update();
+	CHECK_FALSE(Main_Data::game_switches->Get(1));
+	interpreter.Update();
+	CHECK(Main_Data::game_switches->Get(1));
+}
 
 TEST_CASE("Maniac global save copies UTF16 strings and short close discards cached banks") {
 	Graphics::Init();

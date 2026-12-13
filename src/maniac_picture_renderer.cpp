@@ -1,4 +1,5 @@
 /* This file is part of EasyRPG Player. GPL-3.0-or-later. */
+#include <climits>
 #include "maniac_picture_renderer.h"
 #include <algorithm>
 #include <array>
@@ -101,6 +102,17 @@ void Scaled(Bitmap& destination, const Bitmap& source, int x, int y, double perc
 	else { bottom = Round(y + (height / 2) * sy); top = bottom - Truncate(height * sy); }
 	Axis horizontal(0, width, left, right), vertical(0, height, top, bottom);
 	if (!horizontal.Clip(width, destination.GetWidth()) || !vertical.Clip(height, destination.GetHeight())) return;
+	// For a non-reversed exact 2x axis, Sample(n) is the original
+	// source plus floor((clipped destination offset + n) / 2).
+	if (blend == 0 && opacity >= 255 && !reflect_x && !horizontal.reversed && !vertical.reversed &&
+			int64_t(horizontal.original_size) * 2 == horizontal.original_length &&
+			int64_t(vertical.original_size) * 2 == vertical.original_length) {
+		const int dx = horizontal.destination - horizontal.original_destination;
+		const int dy = vertical.destination - vertical.original_destination;
+		if (dx >= 0 && dy >= 0 && destination.TryCompositeManiacDouble(source,
+				Rect(horizontal.destination, vertical.destination, horizontal.length, vertical.length),
+				horizontal.Sample(0), vertical.Sample(0), dx & 1, dy & 1, key)) return;
+	}
 	// Clipping fixes the horizontal sample sequence for the whole rectangle.
 	std::vector<int> columns(horizontal.length);
 	for (int ix = 0; ix < horizontal.length; ++ix) columns[ix] = horizontal.Sample(ix);
@@ -192,6 +204,26 @@ BitmapRef Prepare(const BitmapRef& source, const PrepareState& state, BitmapRef 
 	reuse->PrepareManiacFrame(*source, frame, tone, horizontal, vertical, flash,
 		{state[8] * 8, state[9] * 8, state[10] * 8}, state[13] != 0);
 	return reuse;
+}
+
+bool TryDrawNeutralStraight(Bitmap& destination, const std::vector<Color>& input, int sw, int sh,
+		const lcf::rpg::SavePicture& picture, int x, int y, bool chromakey, bool reflect_x) {
+	if (picture.current_top_trans == 100.0) return true;
+	const int opacity = Nearest(255.0 - picture.current_top_trans * 255.0 * 0.01);
+	const int blend = (static_cast<uint32_t>(picture.finish_bot_trans) >> 8) & 3;
+	if (picture.effect_mode != 0 || picture.current_rotation != 0.0 || blend || opacity < 255 || reflect_x
+			|| int64_t(std::abs(int64_t(x))) + int64_t(sw) * 2 >= INT_MAX
+			|| int64_t(std::abs(int64_t(y))) + int64_t(sh) * 2 >= INT_MAX) return false;
+	if (Truncate(picture.current_magnify) == 100 && Truncate(picture.maniac_current_magnify_height) == 100)
+		return destination.TryCopyManiacStraightOpaque(input,sw,sh,x-sw/2,y-sh/2,chromakey);
+	if (picture.current_magnify != 200.0 || picture.maniac_current_magnify_height != 200.0) return false;
+	const double sx = picture.current_magnify * 0.01, sy = picture.maniac_current_magnify_height * 0.01;
+	const int left=Round(x-(sw/2)*sx), top=Round(y-(sh/2)*sy);
+	Axis h(0,sw,left,left+Truncate(sw*sx)), v(0,sh,top,top+Truncate(sh*sy));
+	if (!h.Clip(sw,destination.GetWidth()) || !v.Clip(sh,destination.GetHeight())) return true;
+	const int dx=h.destination-h.original_destination,dy=v.destination-v.original_destination;
+	return dx>=0 && dy>=0 && destination.TryCompositeManiacDouble(MakeSpan(input),sw,sh,
+		Rect(h.destination,v.destination,h.length,v.length),h.Sample(0),v.Sample(0),(dx&1),(dy&1),chromakey);
 }
 
 void Draw(Bitmap& destination, const Bitmap& prepared, const lcf::rpg::SavePicture& picture,

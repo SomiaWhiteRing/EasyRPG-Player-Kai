@@ -15,6 +15,7 @@
  * along with EasyRPG Player. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
 #include <cmath>
 #include <climits>
 #include <cstring>
@@ -69,6 +70,64 @@ void SyncCurrentToFinish(lcf::rpg::SavePicture& data) {
 		data.current_effect_power = data.finish_effect_power;
 	}
 }
+
+// Only the processed-pixel command readers consume this plane. Unlike
+// Bitmap it cannot be drawn, used as a sprite or expose stale display bits.
+class ManiacHistoryPlane {
+public:
+	static std::shared_ptr<ManiacHistoryPlane> Create(int width, int height) {
+		if (width <= 0 || height <= 0 || width > Bitmap::max_composite_dimension ||
+				height > Bitmap::max_composite_dimension ||
+				uint64_t(width) * height > std::vector<Color>{}.max_size()) return {};
+		return std::make_shared<ManiacHistoryPlane>(width, height);
+	}
+
+	ManiacHistoryPlane(int width, int height)
+		: width(width), height(height), pixels(static_cast<size_t>(width) * height) {}
+
+	const int width;
+	const int height;
+
+	void CopyFrom(const Bitmap& frame) {
+		const int sw = frame.GetWidth(), sh = frame.GetHeight();
+		const int copy_w = std::min(width, sw), copy_h = std::min(height, sh);
+		if (copy_w <= 0 || copy_h <= 0) return;
+		if (!frame.maniac_presentation && frame.maniac_pixels.size() == static_cast<size_t>(sw) * sh) {
+			const auto* src = frame.maniac_pixels.data();
+			if (copy_w == width && sw == width) {
+				std::copy_n(src, static_cast<size_t>(copy_w) * copy_h, pixels.data());
+			} else {
+				for (int y = 0; y < copy_h; ++y)
+					std::copy_n(src + static_cast<size_t>(y) * sw, copy_w, pixels.data() + static_cast<size_t>(y) * width);
+			}
+		} else {
+			for (int y = 0; y < copy_h; ++y)
+				for (int x = 0; x < copy_w; ++x)
+					pixels[static_cast<size_t>(y) * width + x] = frame.GetManiacColorAt(x, y);
+		}
+	}
+
+	void CopyFromNeutral(const std::vector<Color>& frame, int sw, int sh) {
+		const int w = std::min(width,sw), h = std::min(height,sh);
+		if (w <= 0 || h <= 0 || frame.size() != size_t(sw)*sh) return;
+		if (w == width && w == sw) {
+			std::copy_n(frame.data(),size_t(w)*h,pixels.data());
+		} else {
+			for(int y=0;y<h;++y)
+				std::copy_n(frame.data()+size_t(y)*sw,w,pixels.data()+size_t(y)*width);
+		}
+	}
+
+	void Clear(int x, int y) {
+		if (x >= 0 && y >= 0 && x < width && y < height)
+			pixels[static_cast<size_t>(y) * width + x] = {};
+	}
+
+	Color Read(size_t offset) const { return pixels[offset]; }
+
+private:
+	std::vector<Color> pixels;
+};
 
 Game_Pictures::Picture::Picture(lcf::rpg::SavePicture save)
 	: data(std::move(save))
@@ -708,7 +767,31 @@ void Game_Pictures::RequestPictureSprite(Picture& pic, bool apply_origin) {
 
 	FileRequestAsync* request = AsyncHandler::RequestFile("Picture", name);
 	request->SetGraphicFile(true);
-	pic.request_id = request->Bind(&Game_Pictures::OnPictureSpriteReady, this, apply_origin);
+	const int id = pic.data.ID;
+	if (Main_Data::game_pictures.get() == this && GetPicturePtr(id) == &pic) {
+		const std::weak_ptr<Picture> target = pictures[id - 1];
+		pic.request_id = request->Bind([target, apply_origin](FileRequestResult* result) {
+			auto* manager = Main_Data::game_pictures.get();
+			auto picture = target.lock();
+			if (!manager || !picture || !picture->request_id || *picture->request_id != result->request_id) return;
+
+			// 3017 exchanges the holders and updates their IDs. A holder may
+			// also outlive its slot if a Maniac JavaScript object refers to it.
+			if (manager->GetPicturePtr(picture->data.ID) != picture.get()) {
+				manager->OnPictureSpriteReady(result, apply_origin);
+				return;
+			}
+
+			picture->request_id = nullptr;
+			picture->CreateSprite();
+			picture->OnPictureSpriteReady(apply_origin);
+		});
+	} else {
+		// A non-current manager or an irregular save slot retains the old
+		// lookup and callback semantics.
+		pic.request_id = request->Bind(&Game_Pictures::OnPictureSpriteReady, this, apply_origin);
+	}
+	// Assets that are already ready can complete within Start().
 	request->Start();
 }
 
@@ -735,7 +818,7 @@ BitmapRef Game_Pictures::Picture::GetMutableBitmap(bool flatten_spritesheet) {
 	if (Player::IsPatchManiac() && maniac_image_width <= 0) InitManiacPixelLayout(false);
 	// Preserve both the last processed frame and an initially hidden picture's
 	// zero allocation before a command detaches and changes the resource.
-	if (Player::IsPatchManiac()) GetManiacReadBitmap(true);
+	if (Player::IsPatchManiac()) GetManiacPixelReadView(true);
 	const bool flatten = flatten_spritesheet && (data.spritesheet_cols > 1 || data.spritesheet_rows > 1);
 	if (!bitmap_modified || flatten) {
 		// Pictures loaded from Cache may share this image with other pictures.
@@ -756,9 +839,16 @@ BitmapRef Game_Pictures::Picture::GetMutableBitmap(bool flatten_spritesheet) {
 		bitmap_modified = true;
 	}
 	if (maniac_processed && maniac_processed->IsReadOnly()) {
-		auto processed = Bitmap::Create(maniac_image_width, maniac_image_height, true);
-		processed->CopyManiacPixels(0, 0, *maniac_processed, maniac_processed->GetRect());
-		maniac_processed = std::move(processed);
+		auto owned = ManiacHistoryPlane::Create(maniac_image_width, maniac_image_height);
+		if (owned) {
+			owned->CopyFrom(*maniac_processed);
+			maniac_straight_history = std::move(owned);
+			maniac_processed.reset();
+		} else {
+			auto processed = Bitmap::Create(maniac_image_width, maniac_image_height, true);
+			processed->CopyManiacPixels(0, 0, *maniac_processed, maniac_processed->GetRect());
+			maniac_processed = std::move(processed);
+		}
 	}
 	maniac_resource_shared = false;
 	if (flatten) {
@@ -827,6 +917,7 @@ void Game_Pictures::Picture::ResetManiacPixelLayout() {
 	maniac_image_width = maniac_image_height = maniac_frame_width = maniac_frame_height = 0;
 	maniac_resource_shared = false;
 	maniac_processed.reset();
+	maniac_straight_history.reset();
 }
 
 void Game_Pictures::Picture::InitManiacPixelLayout(bool resource_shared) {
@@ -839,10 +930,22 @@ void Game_Pictures::Picture::InitManiacPixelLayout(bool resource_shared) {
 	maniac_image_width = resource_shared ? maniac_frame_width : raw.GetWidth();
 	maniac_image_height = resource_shared ? maniac_frame_height : raw.GetHeight();
 	maniac_resource_shared = resource_shared;
-	if (!resource_shared && maniac_image_width > 0 && maniac_image_height > 0) {
-		maniac_processed = Bitmap::Create(maniac_image_width, maniac_image_height, true);
-		if (maniac_processed) maniac_processed->Clear();
+	if (!resource_shared) EnsureManiacProcessedStorage();
+}
+
+void Game_Pictures::Picture::EnsureManiacProcessedStorage() {
+	if (maniac_processed || maniac_straight_history || maniac_image_width <= 0 || maniac_image_height <= 0) return;
+	if (!maniac_resource_shared) {
+		maniac_straight_history = ManiacHistoryPlane::Create(maniac_image_width, maniac_image_height);
+		if (maniac_straight_history) return;
 	}
+	maniac_processed = Bitmap::Create(maniac_image_width, maniac_image_height, true);
+	if (maniac_processed) maniac_processed->Clear();
+}
+
+void Game_Pictures::Picture::RecordManiacNeutralStraight(const std::vector<Color>& frame, int w, int h) {
+	assert(HasIndependentStraightHistory());
+	maniac_straight_history->CopyFromNeutral(frame,w,h);
 }
 
 void Game_Pictures::Picture::RecordManiacProcessedFrame(const BitmapRef& frame) {
@@ -852,39 +955,47 @@ void Game_Pictures::Picture::RecordManiacProcessedFrame(const BitmapRef& frame) 
 	// queries. Mutable kind2 allocations must retain pixels outside this frame.
 	if (maniac_resource_shared && frame->GetWidth() == maniac_image_width && frame->GetHeight() == maniac_image_height) {
 		maniac_processed = frame;
+		maniac_straight_history.reset();
 		return;
 	}
-	if (!maniac_processed) return;
 	// Native e40c0 writes this frame to origin0; the rest of a kind2 full
 	// allocation keeps its earlier/zero pixels. Display still uses Sprite's frame.
-	maniac_processed->CopyManiacPixels(0, 0, *frame, frame->GetRect());
+	if (maniac_straight_history) maniac_straight_history->CopyFrom(*frame);
+	else if (maniac_processed) maniac_processed->RecordManiacFrame(*frame);
 }
 
-BitmapRef Game_Pictures::Picture::GetManiacReadBitmap(bool processed) {
-	if (processed && sprite) {
-		sprite->MaterializeManiacPixels();
-		// Hidden/invalid first frames expose the original zero-filled allocation.
-		if (!maniac_processed && maniac_image_width > 0 && maniac_image_height > 0) {
-			maniac_processed = Bitmap::Create(maniac_image_width, maniac_image_height, true);
-			maniac_processed->Clear();
+Game_Pictures::Picture::ManiacPixelReadView Game_Pictures::Picture::GetManiacPixelReadView(bool processed) {
+	ManiacPixelReadView view;
+	if (processed) {
+		if (sprite) {
+			sprite->MaterializeManiacPixels();
+			// Hidden/invalid first frames expose the original zero-filled allocation.
+			EnsureManiacProcessedStorage();
 		}
+		view.bitmap = maniac_processed;
+		view.history = maniac_straight_history;
+	} else if (sprite) {
+		view.bitmap = sprite->GetBitmap();
 	}
-	return processed ? maniac_processed : sprite ? sprite->GetBitmap() : BitmapRef();
+	return view;
 }
 
-Color Game_Pictures::Picture::ReadManiacPixel(const Bitmap& source, bool processed, int x, int y) const {
-	if (data.spritesheet_cols <= 0) return {};
-	const int stride = processed ? maniac_image_width : source.GetWidth();
+Color Game_Pictures::Picture::ReadManiacPixel(const ManiacPixelReadView& source, bool processed, int x, int y) const {
+	if (!source || data.spritesheet_cols <= 0) return {};
+	const int source_width = source.history ? source.history->width : source.bitmap->GetWidth();
+	const int source_height = source.history ? source.history->height : source.bitmap->GetHeight();
+	const int stride = processed ? maniac_image_width : source_width;
 	int64_t offset = int64_t(y) * stride + x;
 	if (!processed || !maniac_resource_shared) {
 		offset += int64_t(data.spritesheet_frame / data.spritesheet_cols) * maniac_frame_height * stride
 			+ int64_t(data.spritesheet_frame % data.spritesheet_cols) * maniac_frame_width;
 	}
-	const int64_t capacity = int64_t(source.GetWidth()) * source.GetHeight();
+	const int64_t capacity = int64_t(source_width) * source_height;
 	// Native addresses pixels linearly. A frame X offset can pass image width
 	// yet still name an allocated next-row word; do not reject that valid word.
-	if (offset < 0 || offset >= capacity || source.GetWidth() <= 0) return {};
-	return source.GetManiacColorAt(static_cast<int>(offset % source.GetWidth()), static_cast<int>(offset / source.GetWidth()));
+	if (offset < 0 || offset >= capacity || source_width <= 0) return {};
+	if (source.history) return source.history->Read(static_cast<size_t>(offset));
+	return source.bitmap->GetManiacColorAt(static_cast<int>(offset % source_width), static_cast<int>(offset / source_width));
 }
 
 void Game_Pictures::Picture::ClearManiacTileRect(const Rect& rect) {
@@ -899,7 +1010,8 @@ void Game_Pictures::Picture::ClearManiacTileRect(const Rect& rect) {
 		for (int x = left; x < right; ++x) {
 			const int64_t offset = int64_t(y) * maniac_image_width + x;
 			if (offset < capacity) raw.SetManiacColorAt(static_cast<int>(offset % raw.GetWidth()), static_cast<int>(offset / raw.GetWidth()), Color(0,0,0,0));
-			if (maniac_processed) maniac_processed->SetManiacColorAt(x, y, Color(0,0,0,0));
+			if (maniac_straight_history) maniac_straight_history->Clear(x, y);
+			else if (maniac_processed) maniac_processed->SetManiacColorAt(x, y, Color(0,0,0,0));
 		}
 	}
 }
@@ -1215,6 +1327,17 @@ void Game_Pictures::Picture::Update(bool is_battle, bool prepare_pixels) {
 
 void Game_Pictures::Update(bool is_battle, bool prepare_pixels) {
 	++frame_counter;
+#ifdef PLAYER_WEB
+	if (Player::IsPatchManiac()) {
+		for (auto& pic : pictures) {
+			// These slots either fail the layer check or hit the no-op
+			// branch of Picture::Update. Keep the order of all live slots.
+			if (!pic->needs_update && (!prepare_pixels || !pic->sprite)) continue;
+			pic->Update(is_battle, prepare_pixels);
+		}
+		return;
+	}
+#endif
 	for (auto& pic: pictures) {
 		pic->Update(is_battle, prepare_pixels);
 	}

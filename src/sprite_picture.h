@@ -74,6 +74,9 @@ private:
 		const Tone& screen_tone, const Color& flash, int shake_x, int shake_y, int reflection, int offset_x, int offset_y);
 	std::unique_ptr<NetplayPose> netplay_pose;
 	mutable BitmapRef maniac_source;
+	mutable std::vector<Color> maniac_private_colors;
+	mutable int maniac_private_w = 0, maniac_private_h = 0;
+	BitmapRef MaterializeManiacDisplayFallback() const;
 	mutable BitmapRef maniac_prepared;
 	mutable std::array<int, 14> maniac_prepare_state{};
 	mutable uint64_t maniac_source_revision = 0;

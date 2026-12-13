@@ -29,6 +29,7 @@
 class Sprite_Picture;
 class Scene;
 class Window_Base;
+class ManiacHistoryPlane;
 
 /**
  * Pictures class.
@@ -145,8 +146,23 @@ public:
 		int maniac_frame_width = 0;
 		int maniac_frame_height = 0;
 		bool maniac_resource_shared = false;
-		BitmapRef maniac_processed;
 
+		// A processed read is deliberately not a Bitmap: owned history
+		// cannot be passed to a display or a sprite drawing API.
+		class ManiacPixelReadView {
+			friend struct Picture;
+			BitmapRef bitmap;
+			std::shared_ptr<const ManiacHistoryPlane> history;
+		public:
+			explicit operator bool() const { return bitmap || history; }
+		};
+
+	private:
+		BitmapRef maniac_processed;
+		std::shared_ptr<ManiacHistoryPlane> maniac_straight_history;
+		void EnsureManiacProcessedStorage();
+
+	public:
 		void Update(bool is_battle, bool prepare_pixels);
 		// Filename reuse retains the backing image's key even if the command
 		// replaces the saved transparency byte.
@@ -174,9 +190,11 @@ public:
 		BitmapRef GetMutableBitmap(bool flatten_spritesheet = false);
 		void InitManiacPixelLayout(bool resource_shared);
 		void ResetManiacPixelLayout();
+		bool HasIndependentStraightHistory() const { return !maniac_resource_shared && bool(maniac_straight_history); }
+		void RecordManiacNeutralStraight(const std::vector<Color>& frame, int w, int h);
 		void RecordManiacProcessedFrame(const BitmapRef& frame);
-		BitmapRef GetManiacReadBitmap(bool processed);
-		Color ReadManiacPixel(const Bitmap& source, bool processed, int x, int y) const;
+		ManiacPixelReadView GetManiacPixelReadView(bool processed);
+		Color ReadManiacPixel(const ManiacPixelReadView& source, bool processed, int x, int y) const;
 		void ClearManiacTileRect(const Rect& rect);
 		void CopyManiacTilePart(int x, int y, const Bitmap& source, const Rect& source_rect, bool skip_alpha_zero);
 		void RestoreModifiedBitmap();

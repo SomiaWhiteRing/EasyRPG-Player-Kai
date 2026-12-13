@@ -6779,12 +6779,12 @@ bool Game_Interpreter::CommandManiacGetPictureInfo(lcf::rpg::EventCommand const&
 		// A wholly clipped rectangle does not allocate or change the destination.
 		if (right <= left || bottom <= top) return true;
 		const bool processed = (parameter(2) & 1) != 0;
-		auto bitmap = pic.GetManiacReadBitmap(processed);
-		if (!bitmap) return true;
+		const auto source = pic.GetManiacPixelReadView(processed);
+		if (!source) return true;
 		std::vector<int32_t> values(static_cast<size_t>(count), 0);
 		for (int64_t sy = top; sy < bottom; ++sy) {
 			for (int64_t sx = left; sx < right; ++sx) {
-				const auto color = pic.ReadManiacPixel(*bitmap, processed, static_cast<int>(sx), static_cast<int>(sy));
+				const auto color = pic.ReadManiacPixel(source, processed, static_cast<int>(sx), static_cast<int>(sy));
 				uint32_t pixel = (uint32_t(color.red) << 16) | (uint32_t(color.green) << 8) | color.blue;
 				if (!(parameter(2) & 2)) pixel |= uint32_t(color.alpha) << 24;
 				values[static_cast<size_t>((sy - y) * width + sx - x)] = static_cast<int32_t>(pixel);
@@ -6879,6 +6879,23 @@ bool Game_Interpreter::CommandManiacGetPictureInfo(lcf::rpg::EventCommand const&
 	return true;
 }
 
+#ifdef PLAYER_WEB
+static void KaiAndNonOverlappingWords(int32_t* a, const int32_t* b, size_t count) {
+	// Memcpy loads/stores keep 4-byte-aligned variable-array addresses legal.
+	// Packed bitwise AND has no carry between adjacent 32-bit elements.
+	size_t i=0;
+	for (; count-i>=8; i+=8) {
+		for (size_t j=0;j<8;j+=2) {
+			uint64_t left,right;
+			std::memcpy(&left,a+i+j,sizeof(left));
+			std::memcpy(&right,b+i+j,sizeof(right));
+			left &= right;
+			std::memcpy(a+i+j,&left,sizeof(left));
+		}
+	}
+	for (; i<count; ++i) a[i] &= b[i];
+}
+#endif
 bool Game_Interpreter::CommandManiacControlVarArray(lcf::rpg::EventCommand const& com) {
 	if (!Player::IsPatchManiac()) {
 		return true;
@@ -6956,9 +6973,12 @@ bool Game_Interpreter::CommandManiacControlVarArray(lcf::rpg::EventCommand const
 	int32_t* a = pointer(base);
 	int32_t* b = needs_array ? pointer(rhs) : nullptr;
 	if (!a || (needs_array && !b)) return true;
-	const auto assign_arithmetic = [&](int32_t old, int32_t value) -> int32_t {
+	const auto arithmetic = [&](auto op) {
+		const auto min = static_cast<int64_t>(Main_Data::game_variables->GetMinValue());
+		const auto max = static_cast<int64_t>(Main_Data::game_variables->GetMaxValue());
+		const auto assign = [&](int32_t old, int32_t value) -> int32_t {
 		int64_t result = 0;
-		switch (operation) {
+		switch (decltype(op)::value) {
 			case 6: result = static_cast<int64_t>(old) + value; break;
 			case 7: result = static_cast<int64_t>(old) - value; break;
 			case 8: result = static_cast<int64_t>(old) * value; break;
@@ -6977,8 +6997,9 @@ bool Game_Interpreter::CommandManiacControlVarArray(lcf::rpg::EventCommand const
 			}
 		}
 		return static_cast<int32_t>(std::clamp(result,
-			static_cast<int64_t>(Main_Data::game_variables->GetMinValue()),
-			static_cast<int64_t>(Main_Data::game_variables->GetMaxValue())));
+			min, max));
+	};
+		for (int i = 0; i < count; ++i) a[i] = assign(a[i], b[i]);
 	};
 	switch (operation) {
 		case 0: std::memmove(b, a, static_cast<size_t>(count) * sizeof(int32_t)); break;
@@ -7008,16 +7029,40 @@ bool Game_Interpreter::CommandManiacControlVarArray(lcf::rpg::EventCommand const
 			}
 			break;
 		}
-		case 6: case 7: case 8: case 9: case 10:
-		case 11: case 12: case 13: case 14: case 15:
-			for (int i = 0; i < count; ++i) a[i] = assign_arithmetic(a[i], b[i]);
-			break;
-		case 16:
-			for (int i = 0; i < count; ++i) {
-				const int32_t reference = base < 0 ? negate32(a[i]) : a[i];
-				b[i] = ReadVariable(reference);
+		case 6: arithmetic(std::integral_constant<int, 6>{}); break;
+		case 7: arithmetic(std::integral_constant<int, 7>{}); break;
+		case 8: arithmetic(std::integral_constant<int, 8>{}); break;
+		case 9: arithmetic(std::integral_constant<int, 9>{}); break;
+		case 10: arithmetic(std::integral_constant<int, 10>{}); break;
+		case 11: arithmetic(std::integral_constant<int, 11>{}); break;
+		case 12:
+#ifdef PLAYER_WEB
+			if (count >= 64 && base > 0 && rhs > 0 && std::abs(int64_t(base) - rhs) >= count) {
+				KaiAndNonOverlappingWords(a, b, static_cast<size_t>(count));
+				break;
 			}
+#endif
+			arithmetic(std::integral_constant<int, 12>{});
+			break;
+		case 13: arithmetic(std::integral_constant<int, 13>{}); break;
+		case 14: arithmetic(std::integral_constant<int, 14>{}); break;
+		case 15: arithmetic(std::integral_constant<int, 15>{}); break;
+		case 16: {
+			const auto& data = Main_Data::game_variables->GetData();
+			const auto* values = data.data();
+			const auto size = data.size();
+			// Read live storage in order: a store can change the next address or value.
+			const auto gather = [&](auto self) {
+				for (int i = 0; i < count; ++i) {
+					const int32_t reference = decltype(self)::value ? negate32(a[i]) : a[i];
+					const uint32_t index = static_cast<uint32_t>(reference) - 1;
+					b[i] = index < size ? values[index] : ReadVariable(reference);
+				}
+			};
+			if (base < 0) gather(std::true_type{});
+			else gather(std::false_type{});
 			return true;
+		}
 		case 17:
 		case 18: {
 			const auto compare = [&](int32_t left, int32_t right) {
@@ -7145,27 +7190,36 @@ bool Game_Interpreter::CommandManiacEditPicture(lcf::rpg::EventCommand const& co
 		return true;
 	}
 	// Native 0x8c800 exposes the whole adjusted range before clipping right/bottom.
+	const int32_t* slots;
 	if (base < 0) {
 		const auto* frame = GetFramePtr();
 		auto* state = Main_Data::game_maniac_self_variables.get();
 		auto* bank = frame && state ? state->Ensure(frame->easyrpg_self_scope, frame->easyrpg_self_map_id, frame->easyrpg_self_event_id) : nullptr;
 		if (!bank) return true;
 		bank->numbers.resize(std::max(bank->numbers.size(), static_cast<size_t>(last + 1)));
+		slots = bank->numbers.data() + first;
 	} else {
 		Main_Data::game_variables->GetManiacWritable(static_cast<int>(last));
+		slots = Main_Data::game_variables->GetData().data() + (first > 0 ? first - 1 : 0);
 	}
 	const int dx = std::max(x, 0), dy = std::max(y, 0);
 	const int draw_width = static_cast<int>(std::min(stride, static_cast<int64_t>(bitmap->GetWidth()) - dx));
 	const int draw_height = static_cast<int>(std::min(rows, static_cast<int64_t>(bitmap->GetHeight()) - dy));
+	if (draw_width <= 0 || draw_height <= 0) return true;
 	const int options = parameter(7);
+#ifdef PLAYER_WEB
+	if (base > 0 && bitmap->TryWriteManiacArgbRectangle(dx, dy, draw_width, draw_height,
+			static_cast<int>(stride), slots, options & 1, options & 2)) return true;
+#endif
 	for (int py = 0; py < draw_height; ++py) {
-		for (int px = 0; px < draw_width; ++px) {
-			const int64_t slot = first + static_cast<int64_t>(py) * stride + px;
-			uint32_t pixel = slot == 0 ? Main_Data::game_variables->GetManiacRawSlot(0)
-				: ReadVariable(static_cast<int>(base < 0 ? -slot : slot));
-			if (options & 1) pixel |= 0xff000000;
-			else if ((options & 2) && !(pixel & 0xff000000)) continue;
-			bitmap->SetManiacColorAt(dx + px, dy + py, Color(pixel >> 16, pixel >> 8, pixel, pixel >> 24));
+		const auto offset = static_cast<size_t>(py) * stride;
+		if (first == 0 && py == 0) {
+			const auto zero = Main_Data::game_variables->GetManiacRawSlot(0);
+			bitmap->WriteManiacArgbRow(dx, dy, {&zero, 1}, options & 1, options & 2);
+			bitmap->WriteManiacArgbRow(dx + 1, dy, {slots, static_cast<size_t>(draw_width - 1)}, options & 1, options & 2);
+		} else {
+			const auto* row = slots + (first == 0 ? offset - 1 : offset);
+			bitmap->WriteManiacArgbRow(dx, dy + py, {row, static_cast<size_t>(draw_width)}, options & 1, options & 2);
 		}
 	}
 	return true;
@@ -7296,13 +7350,13 @@ bool Game_Interpreter::CommandManiacWritePicture(lcf::rpg::EventCommand const& c
 		auto* picture = Main_Data::game_pictures->GetPicturePtr(pic_id);
 		if (picture && picture->sprite) {
 			const bool processed = (parameter(4) & 1) != 0;
-			const auto source = picture->GetManiacReadBitmap(processed);
+			const auto source = picture->GetManiacPixelReadView(processed);
 			if (!source) return true;
 			const int width = picture->sprite->GetFrameWidth(), height = picture->sprite->GetFrameHeight();
 			if (width <= 0 || height <= 0) return true;
 			bitmap = Bitmap::Create(width, height, true);
 			for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x)
-				bitmap->SetManiacColorAt(x, y, picture->ReadManiacPixel(*source, processed, x, y));
+				bitmap->SetManiacColorAt(x, y, picture->ReadManiacPixel(source, processed, x, y));
 		}
 		force_opaque = (parameter(4) & 2) != 0;
 	}
