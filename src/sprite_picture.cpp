@@ -141,7 +141,7 @@ void Sprite_Picture::Draw(Bitmap& dst) {
 		y += offset_y;
 		Game_Netplay::RecordPictureDraw(pic_id, x, y, true);
 		if (reflection == 2) x = dst.GetWidth() - x;
-		if (maniac_private_w > 0 && ManiacPicture::TryDrawNeutralStraight(dst,maniac_private_colors,
+		if (maniac_private_w > 0 && ManiacPicture::TryDrawNeutralStraight(dst,*maniac_private_colors,
 				maniac_private_w,maniac_private_h,data,x,y,pic.GetManiacImageChromakey(),reflection==1)) {
 			return;
 		}
@@ -309,13 +309,16 @@ void Sprite_Picture::MaterializeManiacPixels() const {
 	const auto& s=maniac_prepare_state;
 	if (!netplay_pose && !Game_Netplay::InMatch() && picture.HasIndependentStraightHistory() && maniac_source &&
 			s[2] <= picture.maniac_image_width && s[3] <= picture.maniac_image_height &&
-			s[4]==100 && s[5]==100 && s[6]==100 && s[7]==100 && s[11]<=0 && s[12]==0 &&
-			maniac_source->CaptureManiacStraight(Rect(s[0],s[1],s[2],s[3]),maniac_private_colors)) {
-		maniac_private_w=s[2]; maniac_private_h=s[3];
-		// A cached Bitmap from a previous fallback is no longer current.
-		maniac_prepared.reset();
-		picture.RecordManiacNeutralStraight(maniac_private_colors,s[2],s[3]);
-		return;
+			s[4]==100 && s[5]==100 && s[6]==100 && s[7]==100 && s[11]<=0 && s[12]==0) {
+		// Do not resize storage still needed for uncovered history pixels.
+		if (!maniac_private_colors || maniac_private_w != s[2] || maniac_private_h != s[3])
+			maniac_private_colors = std::make_shared<std::vector<Color>>();
+		if (maniac_source->CaptureManiacStraight(Rect(s[0],s[1],s[2],s[3]), *maniac_private_colors)) {
+			maniac_private_w=s[2]; maniac_private_h=s[3];
+			maniac_prepared.reset();
+			picture.RecordManiacNeutralStraight(maniac_private_colors,s[2],s[3]);
+			return;
+		}
 	}
 #endif
 	maniac_private_w = maniac_private_h = 0;
@@ -327,7 +330,7 @@ void Sprite_Picture::MaterializeManiacPixels() const {
 void Sprite_Picture::ResetManiacPixels() {
 	maniac_source.reset();
 	maniac_prepared.reset();
-	maniac_private_colors.clear();
+	maniac_private_colors.reset();
 	maniac_private_w = maniac_private_h = 0;
 	maniac_pixels_pending = false;
 }
@@ -341,7 +344,7 @@ BitmapRef Sprite_Picture::GetPreparedBitmap(Rect& rect) const {
 		// Once the writable Bitmap has escaped, it is the authoritative
 		// prepared picture until the next actual preparation.
 		maniac_private_w = maniac_private_h = 0;
-		maniac_private_colors.clear();
+		maniac_private_colors.reset();
 	}
 	return prepared;
 }
@@ -350,7 +353,7 @@ BitmapRef Sprite_Picture::MaterializeManiacDisplayFallback() const {
 	if (!maniac_prepared && maniac_private_w > 0) {
 		maniac_prepared=Bitmap::Create(maniac_private_w,maniac_private_h,true);
 		if (maniac_prepared) {
-			maniac_prepared->InstallNeutralManiacStraight(maniac_private_colors);
+			maniac_prepared->InstallNeutralManiacStraight(*maniac_private_colors);
 		}
 	}
 	return maniac_prepared;

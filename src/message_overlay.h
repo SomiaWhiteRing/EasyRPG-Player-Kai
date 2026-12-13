@@ -53,6 +53,8 @@ public:
 
 	void OnResolutionChange();
 
+	bool NeedsPresentation() const { return show_all || IsAnyMessageVisible(); }
+
 private:
 	bool IsAnyMessageVisible() const;
 

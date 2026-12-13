@@ -274,7 +274,7 @@ public:
 	// Owned neutral prepared frame interface. The source span cannot alias this bitmap.
 	bool TryCompositeManiacDouble(Span<const Color> input, int sw, int sh, Rect destination,
 		int source_x, int source_y, bool odd_x, bool odd_y, bool chromakey);
-	bool TryCopyManiacStraightOpaque(const std::vector<Color>& input, int sw, int sh, int x, int y, bool chromakey);
+	bool TryCopyManiacStraight(const std::vector<Color>& input, int sw, int sh, int x, int y, bool chromakey, int opacity);
 	bool CaptureManiacStraight(Rect rect, std::vector<Color>& out) const;
 	void InstallNeutralManiacStraight(const std::vector<Color>& input);
 	void CompositeManiacRow(int x, int y, const Bitmap& source, int source_y, Span<const int> columns,

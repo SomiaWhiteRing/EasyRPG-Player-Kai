@@ -211,12 +211,12 @@ bool TryDrawNeutralStraight(Bitmap& destination, const std::vector<Color>& input
 	if (picture.current_top_trans == 100.0) return true;
 	const int opacity = Nearest(255.0 - picture.current_top_trans * 255.0 * 0.01);
 	const int blend = (static_cast<uint32_t>(picture.finish_bot_trans) >> 8) & 3;
-	if (picture.effect_mode != 0 || picture.current_rotation != 0.0 || blend || opacity < 255 || reflect_x
+	if (picture.effect_mode != 0 || picture.current_rotation != 0.0 || blend || opacity < 0 || reflect_x
 			|| int64_t(std::abs(int64_t(x))) + int64_t(sw) * 2 >= INT_MAX
 			|| int64_t(std::abs(int64_t(y))) + int64_t(sh) * 2 >= INT_MAX) return false;
 	if (Truncate(picture.current_magnify) == 100 && Truncate(picture.maniac_current_magnify_height) == 100)
-		return destination.TryCopyManiacStraightOpaque(input,sw,sh,x-sw/2,y-sh/2,chromakey);
-	if (picture.current_magnify != 200.0 || picture.maniac_current_magnify_height != 200.0) return false;
+		return destination.TryCopyManiacStraight(input, sw, sh, x-sw/2, y-sh/2, chromakey, opacity);
+	if (opacity < 255 || picture.current_magnify != 200.0 || picture.maniac_current_magnify_height != 200.0) return false;
 	const double sx = picture.current_magnify * 0.01, sy = picture.maniac_current_magnify_height * 0.01;
 	const int left=Round(x-(sw/2)*sx), top=Round(y-(sh/2)*sy);
 	Axis h(0,sw,left,left+Truncate(sw*sx)), v(0,sh,top,top+Truncate(sh*sy));

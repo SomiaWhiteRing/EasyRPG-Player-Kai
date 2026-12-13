@@ -1300,6 +1300,23 @@ if(PLAYER_BUILD_EXECUTABLE AND (PLAYER_TARGET_PLATFORM MATCHES "^SDL.*$" OR PLAY
 	target_link_libraries(${EXE_NAME} ${PROJECT_NAME})
 
 	if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+		# Keep scalar Web builds runnable on browsers without SIMD. Only the
+		# optional, memory-only array kernel requires simd128.
+		set(array_module "${CMAKE_CURRENT_BINARY_DIR}/maniac-array.wasm")
+		set(array_header "${CMAKE_CURRENT_BINARY_DIR}/maniac-array.inc")
+		execute_process(COMMAND "${CMAKE_C_COMPILER}" --print-prog-name=wasm-ld
+			OUTPUT_VARIABLE array_linker OUTPUT_STRIP_TRAILING_WHITESPACE)
+		add_custom_command(OUTPUT "${array_header}"
+			BYPRODUCTS "${array_module}" "${array_module}.o"
+			COMMAND "${CMAKE_C_COMPILER}" -O3 -msimd128 -c
+				"${CMAKE_CURRENT_SOURCE_DIR}/builds/emscripten/maniac-array.c" -o "${array_module}.o"
+			COMMAND "${array_linker}" --no-entry --import-memory --export=apply --strip-all
+				-z stack-size=0 "${array_module}.o" -o "${array_module}"
+			COMMAND "${CMAKE_COMMAND}" "-DINPUT=${array_module}" "-DOUTPUT=${array_header}"
+				-P "${CMAKE_CURRENT_SOURCE_DIR}/builds/emscripten/embed-array.cmake"
+			DEPENDS builds/emscripten/maniac-array.c builds/emscripten/embed-array.cmake VERBATIM)
+		target_sources(${PROJECT_NAME} PRIVATE "${array_header}")
+		set_property(SOURCE src/game_interpreter.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
 		option(PLAYER_WEB_JSPI "Use native WebAssembly Promise suspension" ON)
 		# Do not confuse this with our own -DUSE_SDL
 		# Prevent Emscripten from pulling in bundled SDL headers that break the build

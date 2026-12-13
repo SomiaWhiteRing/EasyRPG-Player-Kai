@@ -89,6 +89,7 @@ public:
 	const int height;
 
 	void CopyFrom(const Bitmap& frame) {
+		DetachNeutral();
 		const int sw = frame.GetWidth(), sh = frame.GetHeight();
 		const int copy_w = std::min(width, sw), copy_h = std::min(height, sh);
 		if (copy_w <= 0 || copy_h <= 0) return;
@@ -107,7 +108,13 @@ public:
 		}
 	}
 
-	void CopyFromNeutral(const std::vector<Color>& frame, int sw, int sh) {
+	void CopyFromNeutral(const std::shared_ptr<std::vector<Color>>& snapshot, int sw, int sh) {
+		const auto& frame = *snapshot;
+		if (sw == width && sh == height && frame.size() == size_t(sw) * sh) {
+			neutral = snapshot;
+			return;
+		}
+		DetachNeutral();
 		const int w = std::min(width,sw), h = std::min(height,sh);
 		if (w <= 0 || h <= 0 || frame.size() != size_t(sw)*sh) return;
 		if (w == width && w == sw) {
@@ -119,11 +126,21 @@ public:
 	}
 
 	void Clear(int x, int y) {
+		DetachNeutral();
 		if (x >= 0 && y >= 0 && x < width && y < height)
 			pixels[static_cast<size_t>(y) * width + x] = {};
 	}
 
-	Color Read(size_t offset) const { return pixels[offset]; }
+	Color Read(size_t offset) const { return neutral ? (*neutral)[offset] : pixels[offset]; }
+
+	// A full neutral frame is already a private snapshot. Keep it alive
+	// across sprite resets and copy only if history is edited separately.
+	void DetachNeutral() {
+		if (!neutral) return;
+		pixels = *neutral;
+		neutral.reset();
+	}
+	std::shared_ptr<const std::vector<Color>> neutral;
 
 private:
 	std::vector<Color> pixels;
@@ -701,6 +718,15 @@ void Game_Pictures::Move(int id, const MoveParams& params) {
 }
 
 void Game_Pictures::Picture::Erase() {
+#ifdef PLAYER_WEB
+	// Empty ranges can contain thousands of unallocated slots. Never
+	// bypass cancellation, a sprite reset, an attached window or history.
+	if (!sprite && !request_id && !bitmap_modified && !maniac_image_width && !maniac_image_height
+			&& !maniac_frame_width && !maniac_frame_height && !maniac_resource_shared
+			&& !maniac_straight_history && !maniac_processed && !IsWindowAttached()
+			&& data.name.empty() && !(data.maniac_image_flags & ~255)
+			&& data.maniac_image_dimensions.empty() && data.maniac_image_data.empty()) return;
+#endif
 	ResetManiacPixelLayout();
 	bitmap_modified = false;
 	data.maniac_image_flags &= 255;
@@ -723,6 +749,14 @@ void Game_Pictures::Erase(int id) {
 	if (EP_LIKELY(pic)) {
 		pic->Erase();
 	}
+}
+
+void Game_Pictures::EraseRange(int first, int last) {
+	// Erase(id) ignores out-of-range slots. Clip once without allocating
+	// pictures or replacing holders referenced by scripts and requests.
+	const int stop = std::min(last, static_cast<int>(pictures.size()));
+	for (int i = std::max(1, first) - 1; i < stop; ++i)
+		pictures[i]->Erase();
 }
 
 void Game_Pictures::EraseAll() {
@@ -943,7 +977,7 @@ void Game_Pictures::Picture::EnsureManiacProcessedStorage() {
 	if (maniac_processed) maniac_processed->Clear();
 }
 
-void Game_Pictures::Picture::RecordManiacNeutralStraight(const std::vector<Color>& frame, int w, int h) {
+void Game_Pictures::Picture::RecordManiacNeutralStraight(const std::shared_ptr<std::vector<Color>>& frame, int w, int h) {
 	assert(HasIndependentStraightHistory());
 	maniac_straight_history->CopyFromNeutral(frame,w,h);
 }
