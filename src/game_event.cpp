@@ -20,6 +20,7 @@
 #include "game_actor.h"
 #include "game_actors.h"
 #include "game_map.h"
+#include "game_maniac_self_variables.h"
 #include "game_message.h"
 #include "game_party.h"
 #include "game_player.h"
@@ -251,13 +252,24 @@ void Game_Event::RefreshPage() {
 }
 
 bool Game_Event::AreConditionsMet(const lcf::rpg::EventPage& page) {
+	const auto meets_switch_condition = [this](int id) {
+		if (id < 0 && Player::IsPatchManiac()) {
+			// Page conditions belong to the event being refreshed, not to the
+			// interpreter stack frame that triggered the refresh.
+			const auto* state = Main_Data::game_maniac_self_variables.get();
+			const auto* bank = state ? state->Find(2, GetMapId(), GetId()) : nullptr;
+			return Game_ManiacSelfVariables::ReadSwitch(bank, id) != 0;
+		}
+		return Main_Data::game_switches->Get(id);
+	};
+
 	// First switch (A)
-	if (page.condition.flags.switch_a && !Main_Data::game_switches->Get(page.condition.switch_a_id)) {
+	if (page.condition.flags.switch_a && !meets_switch_condition(page.condition.switch_a_id)) {
 		return false;
 	}
 
 	// Second switch (B)
-	if (page.condition.flags.switch_b && !Main_Data::game_switches->Get(page.condition.switch_b_id)) {
+	if (page.condition.flags.switch_b && !meets_switch_condition(page.condition.switch_b_id)) {
 		return false;
 	}
 
