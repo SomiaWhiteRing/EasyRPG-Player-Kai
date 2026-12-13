@@ -380,8 +380,30 @@ void Player::MainLoop() {
 
 	if (DisplayUi->IsFocusPaused()) return;
 
+#ifdef PLAYER_WEB
+	// A browser refresh need not coincide with a game tick. Keep replay,
+	// movie, netplay and transition presentation on the original path.
+	const auto ordinary_map = [] {
+		return IsPatchManiac() && Scene::instance && Scene::instance->type == Scene::Map
+			&& !game_config.netplay_enabled && !Game_Netplay::InMatch() && !Game_Netplay::HasPendingTerminalPresentation()
+			&& !Scene::IsAsyncPending() && !AsyncHandler::IsGraphicFilePending()
+			&& Main_Data::game_screen && !Main_Data::game_screen->IsMoviePlaying()
+			&& !EM_ASM_INT({ return Number(!!(Module.replayCheckpoint || Module.captureVideoFrame || Module.replayInput)); });
+	};
+	const bool paced_map = ordinary_map() && Game_Clock::GetGameSpeedFactor() == 1.0f;
+	// A late animation callback may be followed immediately by another
+	// callback. Avoid running two map updates back-to-back and then waiting
+	// almost two refreshes. Leave all elapsed time in the accumulator.
+	static Game_Clock::time_point last_map_update{};
+	static int last_map_fps = 0;
+	const bool defer_tick = paced_map && last_map_fps == Game_Clock::GetTargetGameFps()
+		&& frame_time - last_map_update < Game_Clock::GetTargetGameTimeStep() * 3 / 4;
+	last_map_fps = 0;
+#else
+	constexpr bool defer_tick = false;
+#endif
 	int num_updates = 0;
-	while (Game_Clock::NextGameTimeStep()) {
+	while (!defer_tick && Game_Clock::NextGameTimeStep()) {
 		if (num_updates > 0) {
 			Player::UpdateInput();
 
@@ -409,6 +431,12 @@ void Player::MainLoop() {
 		}
 
 		++num_updates;
+#ifdef PLAYER_WEB
+		// Yield after a costly catch-up burst. Do not consume the next
+		// timestep, reset the clock, or skip any interpreter commands.
+		if (num_updates >= 2 && paced_map && ordinary_map()
+				&& Game_Clock::now() - frame_time >= Game_Clock::GetTargetGameTimeStep()) break;
+#endif
 	}
 	if (num_updates == 0) {
 		// If no logical frames ran, we need to update the system keys only.
@@ -417,7 +445,20 @@ void Player::MainLoop() {
 
 	Cache::UpdatePicturePreload();
 #ifdef PLAYER_WEB
-	if (!maniac_skip_draw && !EM_ASM_INT({ return Number(!!Module.replayCheckpoint); })) Player::Draw();
+	static bool reusable_map_frame = false;
+	const bool reusable = paced_map && ordinary_map() && !DisplayUi->RenderFps()
+		&& !Graphics::GetMessageOverlay().NeedsPresentation();
+	if (reusable && num_updates == 1 && !maniac_skip_draw) {
+		last_map_update = frame_time;
+		last_map_fps = Game_Clock::GetTargetGameFps();
+	}
+	if (!maniac_skip_draw && !EM_ASM_INT({ return Number(!!Module.replayCheckpoint); })) {
+		if (num_updates || !reusable || !reusable_map_frame) Player::Draw();
+		else Graphics::Update();
+		reusable_map_frame = reusable;
+	} else {
+		reusable_map_frame = false;
+	}
 #else
 	if (!maniac_skip_draw) Player::Draw();
 #endif

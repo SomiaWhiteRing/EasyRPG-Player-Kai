@@ -16,6 +16,29 @@
  */
 
 // Headers
+#ifdef PLAYER_WEB
+#include <cstdint>
+#include <emscripten.h>
+#include "maniac-array.inc"
+
+static bool TryManiacArraySimd(int32_t* dst, const int32_t* src, int count, int op, const int32_t* mask = nullptr) {
+	// No imports that can observe intermediate values. Unsupported engines,
+	// including shared-memory hosts, use the regular arithmetic below.
+	static const bool available = EM_ASM_INT({
+		if (typeof wasmMemory === 'undefined' || !(wasmMemory.buffer instanceof ArrayBuffer)) return 0;
+		try {
+			const code = HEAPU8.subarray($0, $0 + $1);
+			if (!WebAssembly.validate(code)) return 0;
+			const instance = new WebAssembly.Instance(new WebAssembly.Module(code), {env: {memory: wasmMemory}});
+			Module.maniacArrayApply = instance.exports.apply;
+			return 1;
+		} catch { return 0; }
+	}, maniac_array_wasm, sizeof(maniac_array_wasm));
+	if (!available) return false;
+	EM_ASM({ Module.maniacArrayApply($0, $1, $2, $3, $4); }, dst, src, count, op, mask);
+	return true;
+}
+#endif
 #include <algorithm>
 #include <cmath>
 #include <ctime>
@@ -742,6 +765,32 @@ void Game_Interpreter::SkipToNextConditional(std::initializer_list<Cmd> codes, i
 bool Game_Interpreter::ExecuteCommand() {
 	auto& frame = GetFrame();
 	const auto& com = frame.commands[frame.current_command];
+#ifdef PLAYER_WEB
+	// In pf mode both array commands are continuation tails: neither
+	// refreshes pages nor consumes an interpreter budget slot. Only fuse
+	// literal, allocated, disjoint ranges; a second destination read could
+	// otherwise observe an intermediate write.
+	if (com.code == 3013 && com.parameters.size() == 5 && Player::IsManiacPf()
+			&& !Game_Battle::IsBattleRunning() && frame.current_command + 1 < int(frame.commands.size())) {
+		const auto& p = com.parameters;
+		const auto& next = frame.commands[frame.current_command + 1];
+		const auto& q = next.parameters;
+		auto& vars = *Main_Data::game_variables;
+		const int count = p[3];
+		if ((p[0] == 6 || p[0] == 7) && !p[1] && count >= 1024 && !(count % 4)
+				&& next.code == 3013 && q.size() == 5 && q[0] == 12 && !q[1] && q[2] == p[2] && q[3] == count
+				&& p[2] > 0 && p[4] > 0 && q[4] > 0
+				&& std::abs(p[2] - p[4]) >= count && std::abs(p[2] - q[4]) >= count
+				&& int64_t(std::max({p[2], p[4], q[4]})) + count < std::min<int64_t>(vars.GetData().size(), INT32_MAX)
+				&& vars.GetMinValue() == INT32_MIN && vars.GetMaxValue() == INT32_MAX
+				&& TryManiacArraySimd(vars.GetManiacWritable(p[2]), vars.GetManiacWritable(p[4]), count,
+					p[0], vars.GetManiacWritable(q[4]))) {
+			frame.current_command += 2;
+			maniac_dispatch = ManiacDispatch::Continue;
+			return true;
+		}
+	}
+#endif
 	return DispatchCommand(com);
 }
 
@@ -4024,13 +4073,9 @@ bool Game_Interpreter::CommandErasePicture(lcf::rpg::EventCommand const& com) { 
 				return true;
 		}
 
-		for (int i = pic_id; i <= pic_id_max; ++i) {
-			if (i <= 0) {
-				Output::Error("ErasePicture: Requested invalid picture id ({})", i);
-			}
-
-			Main_Data::game_pictures->Erase(i);
-		}
+		if (pic_id <= pic_id_max && pic_id <= 0)
+			Output::Error("ErasePicture: Requested invalid picture id ({})", pic_id);
+		Main_Data::game_pictures->EraseRange(pic_id, pic_id_max);
 	} else {
 		PicPointerPatch::AdjustId(pic_id);
 
@@ -6973,6 +7018,16 @@ bool Game_Interpreter::CommandManiacControlVarArray(lcf::rpg::EventCommand const
 	int32_t* a = pointer(base);
 	int32_t* b = needs_array ? pointer(rhs) : nullptr;
 	if (!a || (needs_array && !b)) return true;
+#ifdef PLAYER_WEB
+	const bool full_range = Main_Data::game_variables->GetMinValue() == INT32_MIN &&
+		Main_Data::game_variables->GetMaxValue() == INT32_MAX;
+	if (count >= 1024 && !(count % 4) && base > 0 && rhs > 0 && std::abs(base - rhs) >= count
+			&& (((operation == 6 || operation == 7) && full_range) || (operation >= 11 && operation <= 13))
+			&& TryManiacArraySimd(a, b, count, operation)) {
+		Game_Map::RefreshAfterManiacChange();
+		return true;
+	}
+#endif
 	const auto arithmetic = [&](auto op) {
 		const auto min = static_cast<int64_t>(Main_Data::game_variables->GetMinValue());
 		const auto max = static_cast<int64_t>(Main_Data::game_variables->GetMaxValue());

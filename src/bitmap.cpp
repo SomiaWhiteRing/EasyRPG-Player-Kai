@@ -792,13 +792,45 @@ void Bitmap::InstallNeutralManiacStraight(const std::vector<Color>& input) {
 	++maniac_revision;
 }
 
-bool Bitmap::TryCopyManiacStraightOpaque(const std::vector<Color>& input, int sw, int sh, int x, int y, bool chromakey) {
+bool Bitmap::TryCopyManiacStraight(const std::vector<Color>& input, int sw, int sh, int x, int y, bool chromakey, int opacity) {
 	const int target_layout=ManiacOpaqueLayout(format);
 	if (!target_layout || pixel_owner || sw<=0 || sh<=0 || input.size()!=size_t(sw)*sh) return false;
 	Rect src(0,0,sw,sh), dest(x,y,sw,sh);
 	if (!Rect::AdjustRectangles(dest,src,GetRect())) return true;
 	EnableManiacPixels();
 	auto* display=static_cast<uint8_t*>(RasterWritePixels());
+	// The Maniac blend uses /256 and weights summing to 257. Each
+	// channel fits in 16 bits (255 * 257), so red and blue can share
+	// one multiply without carrying into the other channel.
+	if (opacity >= 0 && opacity < 255) {
+		const uint32_t fg = opacity + 1, bg = 256 - opacity;
+		constexpr uint32_t rb = 0x00ff00ffu;
+		size_t written = 0;
+		for (int i = 0; i < dest.height; ++i) {
+			const auto* row = input.data() + size_t(src.y + i) * sw + src.x;
+			auto* logical = maniac_pixels.data() + size_t(dest.y + i) * width() + dest.x;
+			auto* visible = display + size_t(dest.y + i) * pitch() + dest.x * 4;
+			for (int j = 0; j < dest.width; ++j) {
+				uint32_t color, prev;
+				std::memcpy(&color, row + j, 4);
+				if (chromakey && !(color >> 24)) continue;
+				std::memcpy(&prev, visible + j * 4, 4);
+				if (target_layout == 2) color = SwapManiacRB(color);
+				const uint32_t result = ((((color & rb) * fg + (prev & rb) * bg) >> 8) & rb)
+					| ((((color >> 8) & 255) * fg + ((prev >> 8) & 255) * bg) & 0xff00u);
+				const uint32_t straight = target_layout == 2 ? SwapManiacRB(result) : result;
+				const uint32_t packed = result | 0xff000000u;
+				std::memcpy(logical + j, &straight, 4);
+				std::memcpy(visible + j * 4, &packed, 4);
+				++written;
+			}
+		}
+		if (written) {
+			maniac_revision += written;
+			maniac_presentation = true;
+		}
+		return true;
+	}
 	bool written=false;
 	for(int i=0; i<dest.height; ++i) {
 		const auto* row=input.data()+size_t(src.y+i)*sw+src.x;
