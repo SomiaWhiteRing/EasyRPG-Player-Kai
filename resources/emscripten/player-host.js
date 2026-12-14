@@ -36,7 +36,7 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
   let closed = false, started = false, stopping = false, stopPromise;
   let movie, movieId, movieRect, movieLoadTimer;
   let consoleInput, consoleWindow, startupTimer;
-  let mousePosition;
+  let mousePosition, pointerLockWanted = false, pointerLockPending = false, pointerLocked = false;
   let fileOutputConfirmation;
   let nameInput;
   const systemNameInput = /Android|iPhone|iPad|iPod|Mobile|IEMobile|Opera Mini/i.test(navigator.userAgent || '');
@@ -133,6 +133,8 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
     return current;
   };
   const report = message => {
+    pointerLockWanted = false;
+    releasePointerLock();
     nameInput?.finish(null);
     closeConsoleWindow(true);
     console.error(message);
@@ -1052,6 +1054,7 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
     }
     else if (data.type === 'stopped') {
       stopping = true;
+      releasePointerLock();
       nameInput?.finish(null);
       fileOutputConfirmation?.cancel();
       closeConsoleWindow();
@@ -1124,6 +1127,9 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
         if (file) send({type: 'upload', kind: data.kind, slot: data.slot, name: file.name, bytes: await file.arrayBuffer()});
       };
       input.click();
+    } else if (data.type === 'pointer-lock-intent') {
+      pointerLockWanted = data.wanted;
+      if (!pointerLockWanted) releasePointerLock();
     } else if (data.type === 'cursor') canvas.style.cursor = data.visible ? 'default' : 'none';
     else if (data.type === 'fullscreen') options.onFullscreen?.();
     else if (data.type === 'url') {
@@ -1182,8 +1188,16 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
   listen(document, 'keydown', keyEvent); listen(document, 'keyup', keyEvent);
   // The site's touch controls live outside the iframe, but belong to the same player.
   const gameFocused = () => !page.document.hidden && page.document.hasFocus() && !nameInput && !consoleWindow?.dialog.contains(document.activeElement);
-  const focus = () => send({type: 'focus', focused: gameFocused(), visible: !page.document.hidden,
-    fullscreen: !!page.document.fullscreenElement});
+  const canLockPointer = () => pointerLockWanted && !closed && !stopping && !fileOutputConfirmation &&
+    !consoleInput && gameFocused() && document.activeElement === canvas;
+  function releasePointerLock() {
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
+  }
+  const focus = () => {
+    if (!canLockPointer()) releasePointerLock();
+    send({type: 'focus', focused: gameFocused(), visible: !page.document.hidden,
+      fullscreen: !!page.document.fullscreenElement});
+  };
   let lastRuntimePulse = performance.now();
   const runtimeTimer = options.netplayEndpoint && setInterval(() => {
     const now = performance.now();
@@ -1204,7 +1218,36 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
   listen(document, 'fullscreenchange', applyVideoLayout);
   for (const target of new Set([page, window])) listen(target, 'resize', applyVideoLayout);
   listen(document, 'focusin', focus);
-  listen(canvas, 'pointerleave', () => mouse(undefined, false));
+  const releaseMouseButtons = () => {
+    for (const name of ['MOUSE_LEFT', 'MOUSE_MIDDLE', 'MOUSE_RIGHT'])
+      if (keys[name]) send({type: 'key', key: keys[name], pressed: false});
+  };
+  listen(document, 'pointerlockchange', () => {
+    pointerLockPending = false;
+    const locked = document.pointerLockElement === canvas;
+    if (locked && !canLockPointer()) { releasePointerLock(); return; }
+    if (locked === pointerLocked) return;
+    pointerLocked = locked;
+    send({type: 'pointer-locked', locked});
+    if (!locked) releaseMouseButtons();
+  });
+  listen(document, 'pointerlockerror', () => { pointerLockPending = false; });
+  const requestMouseLock = event => {
+    // The worker can signal intent, but only a fresh, real click in the
+    // canvas may grant it. Escape never triggers an automatic re-lock.
+    if (!event.isTrusted || event.pointerType !== 'mouse' || event.button !== 0 ||
+        !canLockPointer() || pointerLockPending || document.pointerLockElement ||
+        typeof canvas.requestPointerLock !== 'function') return;
+    pointerLockPending = true;
+    try {
+      canvas.requestPointerLock()?.then(() => {
+        if (!canLockPointer()) releasePointerLock();
+      }, () => { pointerLockPending = false; });
+    } catch { pointerLockPending = false; }
+  };
+  listen(canvas, 'pointerleave', () => {
+    if (document.pointerLockElement !== canvas) mouse(undefined, false);
+  });
   listen(canvas, 'wheel', event => {
     const key = keys[event.deltaY < 0 ? 'MOUSE_SCROLLUP' : 'MOUSE_SCROLLDOWN'];
     if (!key) return;
@@ -1217,22 +1260,35 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
     return {x: Math.floor((event.clientX-rect.left)*width/rect.width), y: Math.floor((event.clientY-rect.top)*height/rect.height)};
   };
   listen(canvas, 'pointermove', event => {
-    mouse(pointerPosition(event), true, event.pointerType !== 'mouse');
+    if (document.pointerLockElement !== canvas || event.pointerType !== 'mouse')
+      mouse(pointerPosition(event), true, event.pointerType !== 'mouse');
+  });
+  listen(canvas, 'mousemove', event => {
+    if (!pointerLocked || document.pointerLockElement !== canvas || !(event.movementX || event.movementY)) return;
+    const {width, height} = canvas.getBoundingClientRect();
+    if (width > 0 && height > 0)
+      send({type: 'mouse-relative', dx: event.movementX / width, dy: event.movementY / height});
   });
   for (const type of ['pointerdown', 'pointerup', 'pointercancel', 'lostpointercapture']) listen(canvas, type, event => {
     const pressed = type === 'pointerdown';
     if (pressed) {
-      event.preventDefault(); canvas.focus(); canvas.setPointerCapture(event.pointerId);
+      event.preventDefault(); canvas.focus();
+      if (document.pointerLockElement !== canvas) canvas.setPointerCapture(event.pointerId);
+      requestMouseLock(event);
       void context.resume().catch(() => {});
     }
-    // Capture-loss and cancellation events need not contain usable coordinates.
-    const position = mouse(type === 'pointerdown' || type === 'pointerup' ? pointerPosition(event) : undefined,
-      true, event.pointerType !== 'mouse');
+    // Locked mouse buttons must not overwrite the relative cursor with stale
+    // absolute coordinates; touch and ordinary pointing retain their old path.
+    const position = document.pointerLockElement === canvas && event.pointerType === 'mouse' ? undefined :
+      mouse(type === 'pointerdown' || type === 'pointerup' ? pointerPosition(event) : undefined,
+        true, event.pointerType !== 'mouse');
     if (event.pointerType === 'touch') {
       send({type: 'touch', ...position, id: event.pointerId, pressed});
     } else if (type === 'pointercancel' || type === 'lostpointercapture') {
-      for (const name of ['MOUSE_LEFT', 'MOUSE_MIDDLE', 'MOUSE_RIGHT'])
-        if (keys[name]) send({type: 'key', key: keys[name], pressed: false});
+      // A successful lock can implicitly release the DOM pointer capture
+      // acquired by this down event. Keep the button until the real up.
+      if (type !== 'lostpointercapture' || document.pointerLockElement !== canvas)
+        releaseMouseButtons();
     } else {
       const key = keys[['MOUSE_LEFT', 'MOUSE_MIDDLE', 'MOUSE_RIGHT'][event.button]];
       if (key) send({type: 'key', key, pressed});
@@ -1365,6 +1421,8 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
   }
   startStartupTimer();
   const shutdown = async () => {
+    pointerLockWanted = false;
+    releasePointerLock();
     clearInterval(runtimeTimer);
     for (const session of netplayRtc.values()) session.close();
     nameInput?.finish(null);
@@ -1426,6 +1484,7 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
     stop() {
       return stopPromise ||= (async () => {
         stopping = true;
+        releasePointerLock();
         nameInput?.finish(null);
         fileOutputConfirmation?.cancel();
         closeConsoleWindow();
