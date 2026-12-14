@@ -1193,8 +1193,23 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
   function releasePointerLock() {
     if (document.pointerLockElement === canvas) document.exitPointerLock();
   }
+  // Pointer Events report additional button presses and releases as moves.
+  // The buttons mask uses left/right/middle order, unlike event.button.
+  const mouseKeys = ['MOUSE_LEFT', 'MOUSE_RIGHT', 'MOUSE_MIDDLE'];
+  let mouseButtons = 0;
+  const syncMouseButtons = buttons => {
+    const changed = mouseButtons ^ buttons;
+    if (!changed) return;
+    mouseButtons = buttons;
+    for (let i = 0; i < mouseKeys.length; i++) {
+      const bit = 1 << i;
+      const key = keys[mouseKeys[i]];
+      if ((changed & bit) && key) send({type: 'key', key, pressed: !!(buttons & bit)});
+    }
+  };
   const focus = () => {
     if (!canLockPointer()) releasePointerLock();
+    if (!gameFocused()) syncMouseButtons(0);
     send({type: 'focus', focused: gameFocused(), visible: !page.document.hidden,
       fullscreen: !!page.document.fullscreenElement});
   };
@@ -1218,10 +1233,6 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
   listen(document, 'fullscreenchange', applyVideoLayout);
   for (const target of new Set([page, window])) listen(target, 'resize', applyVideoLayout);
   listen(document, 'focusin', focus);
-  const releaseMouseButtons = () => {
-    for (const name of ['MOUSE_LEFT', 'MOUSE_MIDDLE', 'MOUSE_RIGHT'])
-      if (keys[name]) send({type: 'key', key: keys[name], pressed: false});
-  };
   listen(document, 'pointerlockchange', () => {
     pointerLockPending = false;
     const locked = document.pointerLockElement === canvas;
@@ -1229,7 +1240,7 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
     if (locked === pointerLocked) return;
     pointerLocked = locked;
     send({type: 'pointer-locked', locked});
-    if (!locked) releaseMouseButtons();
+    if (!locked) syncMouseButtons(0);
   });
   listen(document, 'pointerlockerror', () => { pointerLockPending = false; });
   const requestMouseLock = event => {
@@ -1262,6 +1273,7 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
   listen(canvas, 'pointermove', event => {
     if (document.pointerLockElement !== canvas || event.pointerType !== 'mouse')
       mouse(pointerPosition(event), true, event.pointerType !== 'mouse');
+    if (event.pointerType === 'mouse' && mouseButtons) syncMouseButtons(event.buttons);
   });
   listen(canvas, 'mousemove', event => {
     if (!pointerLocked || document.pointerLockElement !== canvas || !(event.movementX || event.movementY)) return;
@@ -1287,8 +1299,12 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
     } else if (type === 'pointercancel' || type === 'lostpointercapture') {
       // A successful lock can implicitly release the DOM pointer capture
       // acquired by this down event. Keep the button until the real up.
-      if (type !== 'lostpointercapture' || document.pointerLockElement !== canvas)
-        releaseMouseButtons();
+      if (type === 'lostpointercapture' && document.pointerLockElement === canvas) return;
+      if (event.pointerType === 'mouse') syncMouseButtons(0);
+      else for (const name of mouseKeys)
+        if (keys[name]) send({type: 'key', key: keys[name], pressed: false});
+    } else if (event.pointerType === 'mouse') {
+      syncMouseButtons(event.buttons);
     } else {
       const key = keys[['MOUSE_LEFT', 'MOUSE_MIDDLE', 'MOUSE_RIGHT'][event.button]];
       if (key) send({type: 'key', key, pressed});
