@@ -198,23 +198,31 @@ function closeNetplayPort(port) {
 
 // Like GGPO/Slippi, repeat unacknowledged inputs in new packets. The game still
 // receives each frame exactly once, in order; only the wire is unreliable.
-function createNetplayInputTransport(send, deliver, disconnect) {
+function createNetplayInputTransport(send, deliver, disconnect, onInputGaps) {
   const marker = 0x31504e49; // INP1
   const limit = 256;
   let match = 0, localNext = 1, acknowledged = 0, receivedThrough = 0, delivered = 0;
   let ready = false, lastSent = 0;
   const pending = [], incoming = new Map();
   let packetsSent = 0, packetsReceived = 0, repeatedFrames = 0, highestSent = 0;
-  let lastPacketAt = 0, lastAckAt = 0;
+  let lastPacketAt = 0, lastAckAt = 0, ackRttMs = -1;
+  let ackTimer, ackPackets = 0, lastDelivery = 0, maxGap = 0, gaps = 0;
+  let peerBuffered = 0;
+  let lastFrameAt = 0, maxSendGap = 0, maxHandoff = 0, firstGap = 0, recentGaps = 0;
+  let viaSocket = 0, viaDirect = 0, viaTurn = 0, viaTurn443 = 0;
   const transmit = (ackOnly = false) => {
     if (!match) return;
+    // Every history packet already acknowledges the contiguous input prefix.
+    clearTimeout(ackTimer);
+    ackTimer = undefined;
+    if (ackOnly) ++ackPackets;
     const count = ackOnly ? 0 : pending.length;
     const packet = new DataView(new ArrayBuffer(16 + count));
     packet.setUint32(0, marker, true);
     packet.setInt32(4, match, true);
     packet.setInt32(8, receivedThrough, true);
     packet.setInt32(12, count ? acknowledged + 1 : 0, true);
-    for (let i = 0; i < count; ++i) packet.setUint8(16 + i, pending[i]);
+    for (let i = 0; i < count; ++i) packet.setUint8(16 + i, pending[i].input);
     repeatedFrames += Math.max(0, Math.min(highestSent, acknowledged + count) - acknowledged);
     highestSent = Math.max(highestSent, acknowledged + count);
     ++packetsSent;
@@ -222,9 +230,28 @@ function createNetplayInputTransport(send, deliver, disconnect) {
     send(packet.buffer);
   };
   const flush = () => {
+    if (!ready || delivered === receivedThrough) return;
+    const now = performance.now();
+    if (lastDelivery) {
+      const gap = Math.round(now - lastDelivery);
+      maxGap = Math.max(maxGap, gap);
+      if (gap >= 100) {
+        ++gaps;
+        if (!recentGaps || now - firstGap > 5000) {
+          firstGap = now;
+          recentGaps = 0;
+        }
+        if (++recentGaps >= 3) onInputGaps?.();
+      }
+    }
+    lastDelivery = now;
     while (ready && delivered < receivedThrough) {
       const frame = ++delivered, [input, at, path] = incoming.get(frame);
       incoming.delete(frame);
+      if (path === 'websocket') ++viaSocket;
+      else if (path === 'direct') ++viaDirect;
+      else if (path === 'turn') ++viaTurn;
+      else if (path === 'turn443') ++viaTurn443;
       deliver(match, frame, input, at, path);
     }
   };
@@ -234,7 +261,13 @@ function createNetplayInputTransport(send, deliver, disconnect) {
     if (pending.length && performance.now() - lastSent >= 50) transmit();
   }, 50);
   return {
-    close: () => clearInterval(timer),
+    peerBufferedFrames() {
+      return ready && peerBuffered && performance.now() - lastDelivery < 250 ? peerBuffered : 0;
+    },
+    close() {
+      clearInterval(timer);
+      clearTimeout(ackTimer);
+    },
     stats(now) {
       return {
         inputSentPackets: packetsSent, inputReceivedPackets: packetsReceived, inputRepeatedFrames: repeatedFrames,
@@ -242,9 +275,17 @@ function createNetplayInputTransport(send, deliver, disconnect) {
         inputReceivedThrough: receivedThrough, inputDelivered: delivered, inputLocalNext: localNext,
         inputPacketAgeMs: lastPacketAt ? Math.round(now - lastPacketAt) : -1,
         inputAckAgeMs: lastAckAt ? Math.round(now - lastAckAt) : -1,
+        inputAckOnly: ackPackets, inputAckRttMs: ackRttMs, inputGaps100: gaps, inputMaxGapMs: maxGap,
+        inputMaxSendGapMs: maxSendGap, inputMaxRtcHandoffMs: maxHandoff, inputPeerBuffered: peerBuffered,
+        inputViaSocket: viaSocket, inputViaDirect: viaDirect, inputViaTurn: viaTurn, inputViaTurn443: viaTurn443,
       };
     },
     start(id, remoteReady) {
+      clearTimeout(ackTimer);
+      ackTimer = undefined;
+      ackPackets = lastDelivery = maxGap = gaps = peerBuffered = 0;
+      lastFrameAt = maxSendGap = maxHandoff = firstGap = recentGaps = 0;
+      viaSocket = viaDirect = viaTurn = viaTurn443 = 0;
       match = id;
       localNext = 1;
       acknowledged = receivedThrough = delivered = 0;
@@ -252,6 +293,7 @@ function createNetplayInputTransport(send, deliver, disconnect) {
       pending.length = 0;
       incoming.clear();
       packetsSent = packetsReceived = repeatedFrames = highestSent = lastPacketAt = lastAckAt = 0;
+      ackRttMs = -1;
     },
     ready(id) {
       if (id !== match) return;
@@ -271,6 +313,8 @@ function createNetplayInputTransport(send, deliver, disconnect) {
     },
     discard(id) {
       if (id !== match) return;
+      clearTimeout(ackTimer);
+      ackTimer = undefined;
       pending.length = 0;
       incoming.clear();
       ready = false;
@@ -280,11 +324,14 @@ function createNetplayInputTransport(send, deliver, disconnect) {
         disconnect(pending.length === limit ? 'input_backlog' : 'input_sequence');
         return;
       }
-      pending.push(input);
+      const at = performance.now();
+      if (lastFrameAt) maxSendGap = Math.max(maxSendGap, Math.round(at - lastFrameAt));
+      lastFrameAt = at;
+      pending.push({input, at});
       ++localNext;
       transmit();
     },
-    receive(data, path) {
+    receive(data, path, rtcAt) {
       const count = data.byteLength - 16;
       if (count < 0 || count > limit) return disconnect('input_packet_size');
       const packet = new DataView(data);
@@ -292,16 +339,26 @@ function createNetplayInputTransport(send, deliver, disconnect) {
       if (packet.getInt32(4, true) !== match || !match) return;
       ++packetsReceived;
       lastPacketAt = performance.now();
+      if (count && rtcAt !== undefined)
+        maxHandoff = Math.max(maxHandoff, Math.round(performance.timeOrigin + lastPacketAt - rtcAt));
       const ack = packet.getInt32(8, true), first = packet.getInt32(12, true);
       if (ack < 0 || ack >= localNext || (count ? first < 1 || first + count - 1 > delivered + limit : first !== 0)) {
         disconnect('input_ack_range');
         return;
       }
       if (ack > acknowledged) {
+        // The most recent newly acknowledged frame includes actual input
+        // delivery and the peer's ACK delay, independent of the HUD probe.
+        ackRttMs = Math.round(lastPacketAt - pending[ack - acknowledged - 1].at);
         pending.splice(0, ack - acknowledged);
         acknowledged = ack;
         lastAckAt = performance.now();
       }
+      // Compare the remote sender's newest frame with the ACK carried by
+      // that same packet. A positive difference proves it already has our
+      // future inputs. Older duplicates and ACK-only packets cannot set it.
+      const newest = first + count - 1;
+      if (count && newest > receivedThrough) peerBuffered = Math.max(0, ack - newest);
       for (let i = 0; i < count; ++i) {
         const frame = first + i;
         if (frame > delivered) {
@@ -313,14 +370,17 @@ function createNetplayInputTransport(send, deliver, disconnect) {
       }
       while (incoming.has(receivedThrough + 1)) ++receivedThrough;
       flush();
-      if (count) transmit(true);
+      // Coalesce duplicate arrivals across paths into the next 60 Hz send.
+      // A stopped sender still replies, including to a retry after a lost ACK.
+      if (count && ackTimer === undefined) ackTimer = setTimeout(() => transmit(true), 20);
     },
   };
 }
 
 function createNetplayRouteSelection({round, paths, offer, inputProtocol, diagnostics = false}, {sendControl, sendSocket, sendRelay, socketReady, receive, activate, disconnect, transportStats, reportFailure}) {
   const candidates = new Map();
-  let selected, active, backup;
+  let selected, active, backup, directInput, extraTurn;
+  let inputAssist = false, requested = false, split = false, alternate = false;
   const send = (type, path, fields) => sendControl({type, round, path, ...fields});
   const sendData = (candidate, data) => {
     if (candidate.port) candidate.port.postMessage({type: 'data', data}, [data]);
@@ -364,13 +424,13 @@ function createNetplayRouteSelection({round, paths, offer, inputProtocol, diagno
     return true;
   };
 
-  for (const {id, iceServers, relayOnly} of paths) {
+  const connect = ({id, iceServers, relayOnly}) => {
     const candidate = {id, open: id === 'websocket', early: []};
     candidates.set(id, candidate);
     if (id === 'websocket' || id === 'relay') {
       if (id === 'relay') candidate.echoed = new Set();
       send('ready', id);
-      continue;
+      return;
     }
     const {port1, port2} = new MessageChannel();
     candidate.port = port1;
@@ -383,7 +443,10 @@ function createNetplayRouteSelection({round, paths, offer, inputProtocol, diagno
       if (candidates.get(id) !== candidate) return;
       if (data.type === 'open') {
         candidate.open = true;
-        send('ready', id);
+        if (id === 'turn443') {
+          extraTurn = candidate;
+          port1.postMessage({type: 'ice-pair'});
+        } else send('ready', id);
       } else if (data.type === 'signal') {
         send('signal', id, {value: data.value});
       } else if (data.type === 'data') {
@@ -392,29 +455,40 @@ function createNetplayRouteSelection({round, paths, offer, inputProtocol, diagno
           return;
         }
         if (receiveProbe(candidate, data.data)) return;
-        if (active === candidate || backup === candidate) receive(data.data, candidate.id);
+        if (active === candidate || backup === candidate ||
+            ((candidate === directInput || candidate === extraTurn) && data.data.byteLength >= 16))
+          receive(data.data, candidate.id, data.rtcAt);
         else if (selected === candidate && candidate.early.length < 256) candidate.early.push(data.data);
       } else if (data.type === 'closed') {
         if (active === candidate) reportFailure(data.reason || 'peer_closed');
         const backupClosed = backup === candidate;
         if (backupClosed) backup = undefined;
+        if (directInput === candidate) directInput = undefined;
+        if (extraTurn === candidate) extraTurn = undefined;
         send('failed', id, {reason: data.reason, connectionId: data.connectionId});
         dispose(candidate);
         if (!socketReady() && (active === candidate || backupClosed)) disconnect();
-      } else if (data.type === 'ice-pair' && data.final && (active === candidate || backup === candidate)) {
+      } else if (data.type === 'ice-pair' && data.final &&
+          (active === candidate || backup === candidate || directInput === candidate || extraTurn === candidate)) {
         send('ice-pair', id, {value: data.value});
       } else if (data.type === 'transport-stats' && (active === candidate || backup === candidate)) {
         transportStats(data.value);
       }
     };
-    postMessage({type: 'netplay-rtc', path: id, port: port2, iceServers, offer, diagnostics, relayOnly, inputProtocol, compareRelay: false}, [port2]);
-  }
+    postMessage({type: 'netplay-rtc', path: id, round, port: port2, iceServers, offer, diagnostics, relayOnly, inputProtocol, compareRelay: false}, [port2]);
+  };
+  for (const path of paths) connect(path);
 
   return {
     round,
     hasBackup: () => Boolean(backup),
+    requestInputPath() {
+      if (!inputAssist || requested || !socketReady()) return;
+      requested = true;
+      send('input-gaps', 'turn443');
+    },
     peerRoute() {
-      if (backup) return 2;
+      if (backup || extraTurn) return 2;
       if (!active || !candidates.has(active.id)) return 0;
       if (active.id === 'websocket') return socketReady() ? 3 : 0;
       return active.id === 'turn' ? 2 : 1;
@@ -432,8 +506,16 @@ function createNetplayRouteSelection({round, paths, offer, inputProtocol, diagno
     },
     receive(message) {
       const {type, path} = message;
-      if (message.round !== round || active) return;
+      if (message.round !== round) return;
       const candidate = candidates.get(path);
+      if (active) {
+        if (!inputAssist || path !== 'turn443') return;
+        if (type === 'input-assist') {
+          if (message.split) split = true;
+          if (!candidate && message.iceServers) connect({id: path, iceServers: message.iceServers, relayOnly: true});
+        } else if (type === 'signal') candidate?.port.postMessage({type: 'signal', value: message.value});
+        return;
+      }
       if (type === 'signal') {
         candidate?.port?.postMessage({type: 'signal', value: message.value});
       } else if (type === 'probe' && isOpen(candidate) && !candidate.rtts) {
@@ -476,19 +558,35 @@ function createNetplayRouteSelection({round, paths, offer, inputProtocol, diagno
         const mirror = message.backup === 'turn';
         const backupCandidate = mirror ? candidates.get('turn') : undefined;
         if (isOpen(backupCandidate)) backup = backupCandidate;
+        inputAssist = Boolean(message.inputAssist);
+        const direct = candidates.get('direct');
+        if (message.inputAssist === 'direct' && isOpen(direct)) directInput = direct;
         for (const other of candidates.values()) {
-          if (other === active || other === backup) stopProbe(other);
+          if (other === active || other === backup || other === directInput) stopProbe(other);
           else dispose(other, 'route_not_selected');
         }
-        const sendMirroredInput = mirror ? data => {
+        const sendMirroredInput = mirror || inputAssist ? data => {
           sendSocket(data);
-          backup?.port.postMessage({type: 'input', data}, [data]);
+          // A fast but lossy direct path can win individual frames without
+          // owning the room. Two TURN associations instead share the load
+          // in just the impaired direction. Each carries the full INP1 tail.
+          directInput?.port.postMessage({type: 'input', data});
+          let target = backup ?? extraTurn;
+          if (backup && extraTurn) {
+            if (data.byteLength === 16) extraTurn.port.postMessage({type: 'input', data});
+            else if (split) {
+              alternate = !alternate;
+              if (alternate) target = extraTurn;
+            }
+          }
+          target?.port.postMessage({type: 'input', data}, [data]);
         } : undefined;
         activate(active.port, round, inputProtocol, sendMirroredInput, message.ready);
         for (const packet of active.early) receive(packet);
         active.early.length = 0;
         active.port?.postMessage({type: 'ice-pair'});
         backup?.port.postMessage({type: 'ice-pair'});
+        directInput?.port.postMessage({type: 'ice-pair'});
       }
     },
   };
@@ -496,6 +594,7 @@ function createNetplayRouteSelection({round, paths, offer, inputProtocol, diagno
 
 function createNetplayDiagnostics(send, snapshot, requestStats) {
   let match = 0, startedAt = 0, lastTick = 0, lastPoll = 0, lastSample = 0, lastRequest = 0;
+  let finalTransport;
   let timer, wait, frame = {}, sequence = 0, droppedEvents = 0;
   let waitCount = 0, waitTotalMs = 0, waitMaxMs = 0, workerGapMs = 0, gameTickGapMs = 0, hostGapMs = 0;
   let runtime = {visible: 1, focused: 1}, hostAt = 0;
@@ -511,7 +610,7 @@ function createNetplayDiagnostics(send, snapshot, requestStats) {
       v: 1, kind, sequence: ++sequence, atMs: timestamp(now), match, matchStartedAtMs: timestamp(startedAt),
       ...frame, ...runtime, waitCount, waitTotalMs: Math.round(waitTotalMs), waitMaxMs: Math.round(waitMaxMs),
       workerGapMs, gameTickGapMs, hostGapMs, gameTickAgeMs: Math.round(now - lastTick),
-      hostAgeMs: hostAt ? Math.round(now - hostAt) : -1, ...snapshot(now), ...details,
+      hostAgeMs: hostAt ? Math.round(now - hostAt) : -1, ...(finalTransport ?? snapshot(now)), ...details,
     };
     if (queued.length === 32) { queued.shift(); ++droppedEvents; }
     queued.push({...report, droppedEvents});
@@ -537,6 +636,7 @@ function createNetplayDiagnostics(send, snapshot, requestStats) {
     if (!match) return;
     finishWait(performance.now(), reason);
     emit('end', {reason});
+    finalTransport = undefined;
     clearInterval(timer);
     timer = undefined;
     match = 0;
@@ -544,6 +644,9 @@ function createNetplayDiagnostics(send, snapshot, requestStats) {
   return {
     flush,
     end,
+    preserveTransport() {
+      if (match) finalTransport = snapshot(performance.now());
+    },
     reset() {
       end('session_close');
       queued.length = 0;
@@ -1094,6 +1197,7 @@ function createNetplay(endpoint, rtcSupported, runtimeBase, recordingMaps) {
   return {
     close,
     send,
+    peerBufferedFrames: () => inputTransport?.peerBufferedFrames() ?? 0,
     progress(match, frame, confirmed, received, waiting, pending, ready, replay) {
       if (routeEnded) return true;
       diagnostics.progress(match, frame, confirmed, received, waiting, pending, ready, replay);
@@ -1256,6 +1360,7 @@ function createNetplay(endpoint, rtcSupported, runtimeBase, recordingMaps) {
       address.searchParams.set('routeSelection', '1');
       if (rtcSupported) {
         address.searchParams.set('routeInputMirror', '1');
+        address.searchParams.set('routeInputAssist', '1');
         address.searchParams.set('routeRecheck', '2');
       }
       address.searchParams.set('inputProtocol', '1');
@@ -1304,9 +1409,10 @@ function createNetplay(endpoint, rtcSupported, runtimeBase, recordingMaps) {
         if (protocol !== 1) return;
         inputTransport = createNetplayInputTransport(
           sendInput, receiveInput,
-          reason => { diagnostics.failure(reason); ended(); });
+          reason => { diagnostics.failure(reason); ended(); },
+          () => routeSelection?.requestInputPath());
       };
-      const receiveMatchData = (data, path = 'websocket') => {
+      const receiveMatchData = (data, path = 'websocket', rtcAt) => {
         if (data instanceof ArrayBuffer && data.byteLength === 10) {
           recheck?.receiveSocket(data);
           return;
@@ -1315,7 +1421,7 @@ function createNetplay(endpoint, rtcSupported, runtimeBase, recordingMaps) {
             new DataView(data).getUint32(0, true) === finishMarker) {
           receiveFinish(new TextDecoder().decode(new Uint8Array(data, 4)), 'finish_' + path, false);
         } else if (inputTransport && data instanceof ArrayBuffer && data.byteLength >= 16) {
-          if (!(finish?.status < 0 && new DataView(data).getInt32(4, true) === finish.match)) inputTransport.receive(data, path);
+          if (!(finish?.status < 0 && new DataView(data).getInt32(4, true) === finish.match)) inputTransport.receive(data, path, rtcAt);
         } else if (data instanceof ArrayBuffer && data.byteLength === 8) {
           const packet = new DataView(data), kind = packet.getInt32(0, true), number = packet.getInt32(4, true);
           if (kind === 0) send(1, number);
@@ -1428,6 +1534,9 @@ function createNetplay(endpoint, rtcSupported, runtimeBase, recordingMaps) {
               reportFailure: reason => { diagnostics.failure(reason); diagnostics.end(reason); },
               activate(port, round, protocol, sendMirroredInput, ready) {
                 if (checking) {
+                  // A finish-time promotion can precede the last rendered
+                  // result. Keep this match's counters until diagnostics.end.
+                  if (!ready) diagnostics.preserveTransport();
                   recheck = undefined;
                   closeRtc();
                   routeSelection = selection;
@@ -1523,7 +1632,7 @@ function createNetplay(endpoint, rtcSupported, runtimeBase, recordingMaps) {
               return;
             }
             if (rtcPort !== port1) return;
-            if (data.type === 'data') receiveMatchData(data.data, 'rtc');
+            if (data.type === 'data') receiveMatchData(data.data, 'rtc', data.rtcAt);
             else if (data.type === 'transport-stats') transportStats(data.value);
             else if (data.type === 'signal') sendRtc('signal:' + JSON.stringify(data.value));
             else if (data.type === 'diagnostic') {

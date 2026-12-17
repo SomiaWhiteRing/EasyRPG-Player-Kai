@@ -897,7 +897,8 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
             return;
           }
         }
-        port.postMessage({type: 'data', data}, [data]);
+        const rtcAt = dataChannel === inputChannel ? performance.timeOrigin + performance.now() : undefined;
+        port.postMessage({type: 'data', data, rtcAt}, [data]);
       };
       dataChannel.onclose = () => fail('channel_closed');
       dataChannel.onerror = () => fail('channel_error');
@@ -1138,7 +1139,8 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
         if (url.protocol === 'https:' || url.protocol === 'http:') window.open(url.href, '_blank', 'noopener,noreferrer');
       } catch { /* Invalid game-supplied URL. */ }
     } else if (data.type === 'netplay-rtc') {
-      const path = data.path ?? 'legacy';
+      // A new direct probe must not close a live input-only direct path.
+      const path = data.round === undefined ? 'legacy' : data.round + ':' + data.path;
       netplayRtc.get(path)?.close();
       const session = {};
       netplayRtc.set(path, session);

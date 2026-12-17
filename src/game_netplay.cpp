@@ -797,6 +797,13 @@ struct Match {
 	std::array<int, 3> rules{};
 	std::optional<bool> blind_selection;
 	std::optional<InputStream> input_stream;
+#ifdef PLAYER_WEB
+	// Only completed calls hand back command lists. The executing frames
+	// and rollback snapshots always own their commands, even on recursion.
+	std::map<int, std::vector<lcf::rpg::EventCommand>> reusable_common_commands;
+	int last_buttons = 0;
+	int changed_input_frame = 0;
+#endif
 	MapWorld world;
 	Game_Netplay::Rollback<MapWorld> timeline;
 };
@@ -1249,6 +1256,33 @@ bool Game_Netplay::InMatch() {
 #endif
 }
 
+bool Game_Netplay::InLiveMatch() {
+#ifdef PLAYER_NETPLAY
+	return match && !match->input_stream;
+#else
+	return false;
+#endif
+}
+
+bool Game_Netplay::TakeLocalInputChange() {
+#ifdef PLAYER_WEB
+	// Project reads the current visible frame on the upcoming map tick.
+	// Waiting for that frame avoids drawing the old pose on key-down.
+	if (match && match->changed_input_frame && match->timeline.VisibleFrame() >= match->changed_input_frame) {
+		match->changed_input_frame = 0;
+		return true;
+	}
+#endif
+	return false;
+}
+
+std::vector<lcf::rpg::EventCommand>* Game_Netplay::ReusableCommonCommands(int id) {
+#ifdef PLAYER_WEB
+	if (frame && InLiveMatch()) return &match->reusable_common_commands[id];
+#endif
+	return nullptr;
+}
+
 bool Game_Netplay::TakeCatchUpTick() {
 #ifdef PLAYER_NETPLAY
 	// The other player has already sent our next input frame for a sustained
@@ -1517,6 +1551,10 @@ bool Game_Netplay::UpdateMap() {
 	if (auto index = match->timeline.QueueLocal(input)) {
 		match->world.pending_signal = false;
 #ifdef PLAYER_WEB
+		const int buttons = input & (confirmed_signal_bit - 1);
+		if (buttons != match->last_buttons && !match->changed_input_frame)
+			match->changed_input_frame = *index;
+		match->last_buttons = buttons;
 		EM_ASM({ Module.netplay.send($0, $1, $2); }, match->id, *index, input);
 #else
 		NetplayLan::SendFrame(match->id, *index, input);

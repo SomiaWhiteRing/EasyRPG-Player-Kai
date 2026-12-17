@@ -79,8 +79,47 @@ or 2 erased.
 The input timeline predicts missing remote frames by holding the latest known
 buttons. The confirmed one-frame event signal (bit 7) is never repeated by
 prediction. Actual inputs and confirmation-required replay retain their original
-meaning. In a mirrored WebSocket/TURN session, both paths send input immediately;
-the RTC channel still coalesces pending history and ACKs while its buffer is busy.
+meaning. INP1 sends each new input immediately, carrying an acknowledgement
+of the contiguous remote prefix. Copies on different paths share one pending
+ACK. If no outgoing packet carries it within 20 ms, the client sends a separate
+ACK, including when the remote retries a lost final acknowledgement.
+
+When both clients advertise `routeInputAssist=1`, a compatible automatic
+relay can keep a connected direct path for redundant input while retaining
+WebSocket control. Three delivery gaps of at least 100 ms within five seconds
+of the first gap request an independent TURN association on UDP 443. Only
+the direction toward the reporting client stripes input histories across
+the two available TURN associations. WebSocket still carries every packet.
+No extra path gates the start or the result. The original peer probe remains
+unchanged. Diagnostics separately report the ACK time for the newest
+acknowledged input, first-arrival frame counts, delivery gaps and host-to-worker
+RTC handoff time.
+
+The Web player also drains browser events between live simulation ticks when
+a catch-up batch has already consumed two frame periods. This does not wait
+for a new display refresh, skip a simulation step, or force another draw.
+Offline input streams keep their normal playback schedule.
+
+The first local button change in a batch marks its actual queued frame.
+When projection reaches that frame and one game tick of wall time has
+already elapsed, the player can finish the batch with a normal draw.
+The next callback keeps the remaining time. Holding the same direction
+or sending the confirmation-only event bit does not trigger extra draws.
+
+For a new remote history, compare the acknowledgement with the newest input
+in that packet. A positive difference is a lower bound on how far we are
+ahead, measured in input frames, without subtracting clocks on different
+machines. The leading player reduces its clock rate by 1% per frame above
+two, capped at 6%. A sample older than 250 ms does not affect the clock.
+This changes when the next local tick runs, never the frame numbers or the
+result. The diagnostic field `inputPeerBuffered` reports the sampled difference.
+
+During a live Web simulation, a returning Maniac common event can leave its
+command list with the match for the next invocation. This avoids copying
+every command's parameters on each game tick. Only the list is reusable.
+Call frames, arguments, variables, waits and rollback snapshots stay separate.
+A recursive call with no spare list takes a fresh copy from the database.
+The lists are released with the match. Offline playback does not use them.
 
 ## Synchronized map events
 

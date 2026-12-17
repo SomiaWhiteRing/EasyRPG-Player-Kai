@@ -433,6 +433,15 @@ void Player::MainLoop() {
 	Instrumentation::FrameScope iframe;
 
 	const auto frame_time = Game_Clock::now();
+#ifdef PLAYER_WEB
+	// Only the leading client gives up a small fraction of wall time. The
+	// normal input update restores the user's speed setting after the clock
+	// is sampled. No input or simulation index is skipped.
+	if (Game_Netplay::InLiveMatch()) {
+		const int ahead = EM_ASM_INT({ return Module.netplay?.peerBufferedFrames?.() ?? 0; });
+		Game_Clock::SetGameSpeedFactor(1.0f - 0.01f * std::clamp(ahead - 2, 0, 6));
+	}
+#endif
 	Game_Clock::OnNextFrame(frame_time);
 
 	Player::UpdateInput();
@@ -464,6 +473,8 @@ void Player::MainLoop() {
 	const bool defer_tick = paced_map && last_map_fps == Game_Clock::GetTargetGameFps()
 		&& frame_time - last_map_update < Game_Clock::GetTargetGameTimeStep() * 3 / 4;
 	last_map_fps = 0;
+	auto input_slice_start = frame_time;
+	bool show_local_change = false;
 #else
 	constexpr bool defer_tick = false;
 #endif
@@ -473,6 +484,16 @@ void Player::MainLoop() {
 				Game_Clock::now() - frame_time < Game_Clock::GetTargetGameTimeStep() / 2 &&
 				Game_Netplay::TakeCatchUpTick()))) {
 		if (num_updates > 0) {
+#ifdef PLAYER_WEB
+			// This worker also receives network input. When several map ticks
+			// are due, drain browser events between batches without forcing a
+			// redraw or waiting for the next animation frame.
+			if (Game_Netplay::InLiveMatch() &&
+					Game_Clock::now() - input_slice_start >= 2 * Game_Clock::GetTargetGameTimeStep()) {
+				emscripten_sleep(0);
+				input_slice_start = Game_Clock::now();
+			}
+#endif
 			Player::UpdateInput();
 
 			if (!DisplayUi->ProcessEvents()) {
@@ -485,6 +506,9 @@ void Player::MainLoop() {
 		if (DisplayUi->IsFocusPaused()) break;
 
 		Scene::old_instances.clear();
+#ifdef PLAYER_WEB
+		if (game_config.netplay_enabled) show_local_change |= Game_Netplay::TakeLocalInputChange();
+#endif
 		Scene::instance->MainFunction();
 
 		Graphics::GetMessageOverlay().Update();
@@ -500,6 +524,11 @@ void Player::MainLoop() {
 
 		++num_updates;
 #ifdef PLAYER_WEB
+		// Once the new local buttons have reached projection, present them
+		// instead of hiding the response behind a long catch-up batch.
+		// Leave the remaining elapsed time in the normal accumulator.
+		if (show_local_change && !maniac_skip_draw &&
+				Game_Clock::now() - frame_time >= Game_Clock::GetTargetGameTimeStep()) break;
 		// Yield after a costly catch-up burst. Do not consume the next
 		// timestep, reset the clock, or skip any interpreter commands.
 		if (num_updates >= 2 && paced_map && ordinary_map()

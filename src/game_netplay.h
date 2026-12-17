@@ -4,10 +4,12 @@
 #include <optional>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 class MapUpdateAsyncContext;
 
 namespace lcf::rpg {
+	class EventCommand;
 	class Music;
 	class Sound;
 }
@@ -17,6 +19,9 @@ namespace Game_Netplay {
 	void Command(std::string_view comment);
 	void Close();
 	bool InMatch();
+	bool InLiveMatch();
+	bool TakeLocalInputChange();
+	std::vector<lcf::rpg::EventCommand>* ReusableCommonCommands(int id);
 	bool TakeCatchUpTick();
 	bool WaitingForInput();
 	struct TransferFade {

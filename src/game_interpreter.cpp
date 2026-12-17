@@ -662,7 +662,10 @@ void Game_Interpreter::Push(Game_Event* ev, const lcf::rpg::EventPage* page, boo
 }
 
 void Game_Interpreter::Push(Game_CommonEvent* ev) {
-	auto list = ev->GetList();
+	// Reuse the command list only. Push still builds a fresh execution
+	// frame, with its own arguments, return state and instruction index.
+	auto* spare = Game_Netplay::ReusableCommonCommands(ev->GetId());
+	auto list = spare && !spare->empty() ? std::move(*spare) : ev->GetList();
 	if (!list.empty() || (Player::IsPatchManiac())) {
 		Push(std::move(list), 0, false);
 		auto& frame = _state.stack.back();
@@ -1154,6 +1157,10 @@ bool Game_Interpreter::OnFinishStackFrame() {
 		frame.current_command = 0;
 	} else {
 		// If a called frame, or base frame of foreground interpreter, pop the stack.
+		if (!is_base_frame && frame.maniac_event_info == 0x25) {
+			if (auto* spare = Game_Netplay::ReusableCommonCommands(frame.maniac_event_id))
+				*spare = std::move(frame.commands);
+		}
 		_state.stack.pop_back();
 	}
 
