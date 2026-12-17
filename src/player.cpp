@@ -67,6 +67,7 @@
 #include "graphics.h"
 #include <lcf/inireader.h>
 #include "input.h"
+#include <lcf/ldb/chunks.h>
 #include <lcf/ldb/reader.h>
 #include <lcf/lmt/reader.h>
 #include <lcf/lmu/reader.h>
@@ -171,6 +172,57 @@ namespace {
 		return EXIT_SUCCESS;
 	}
 
+	// A glyph query only needs System.font_id. Skip event lists, graphics and
+	// the rest of the database instead of decoding them on every process start.
+	bool ReadDefaultFont(std::istream& input, bool& mincho) {
+		lcf::LcfReader reader(input);
+		reader.Seek(0, lcf::LcfReader::FromEnd);
+		auto end = reader.Tell();
+		reader.Seek(0);
+		if (!reader.IsOk() || reader.ReadInt() != 11) return false;
+		std::string header;
+		reader.ReadString(header, 11);
+		if (header != "LcfDataBase") return false;
+
+		bool in_system = false;
+		while (reader.IsOk() && reader.Tell() < end) {
+			int id = reader.ReadInt();
+			if (!id) break;
+			int size = reader.ReadInt();
+			if (!reader.IsOk() || size < 0 || reader.Tell() > end ||
+					static_cast<uint32_t>(size) > end - reader.Tell()) return false;
+			if (!in_system && id == lcf::LDB_Reader::ChunkDatabase::system) {
+				in_system = true;
+				end = reader.Tell() + size;
+			} else if (in_system && id == lcf::LDB_Reader::ChunkSystem::font_id) {
+				auto next = reader.Tell() + size;
+				mincho = reader.ReadInt() == lcf::rpg::System::Font_mincho;
+				return reader.IsOk() && reader.Tell() == next;
+			} else {
+				reader.Seek(size, lcf::LcfReader::FromCurrent);
+			}
+		}
+		// Gothic is the LCF default when the field is omitted.
+		mincho = false;
+		return in_system && reader.IsOk();
+	}
+
+	bool ServeGlyphs(bool mincho) {
+		// Missing-glyph probes are normal and must not fill a caller's stderr pipe.
+		Output::SetLogLevel(LogLevel::Error);
+		std::cout << "KAI-GLYPH-STREAM-1 " << Player::encoding << ' ' << mincho << '\n' << std::flush;
+		std::string line;
+		while (std::getline(std::cin, line)) {
+			std::istringstream request(line);
+			int size;
+			if (!(request >> size) || (size != 8 && size != 10 && size != 12)) return false;
+			if (!Font::WriteGlyphMasks(request, std::cout, mincho, size == 12 ? 0 : size)) return false;
+			// A blank line terminates one complete table, including empty tables.
+			if (!(std::cout << '\n' << std::flush)) return false;
+		}
+		return std::cin.eof();
+	}
+
 	// Report only local, unambiguous font selections. A page may inherit either
 	// slot when another event can change the database default.
 	bool WriteMessageFontSlots(const FilesystemView& fs, std::ostream& out) {
@@ -251,7 +303,10 @@ void Player::Init(std::vector<std::string> args) {
 		}
 		auto masks = std::find(args.begin(), args.end(), "--glyph-masks");
 		bool mincho = false;
-		if (masks != args.end() && (++masks == args.end() || (*masks != "0" && *masks != "1" && *masks != "default"))) exit(EXIT_FAILURE);
+		if (masks != args.end() && (++masks == args.end() ||
+				(*masks != "0" && *masks != "1" && *masks != "default" && *masks != "stream"))) {
+			exit(EXIT_FAILURE);
+		}
 		if (project != args.end()) {
 			if (++project == args.end()) exit(EXIT_FAILURE);
 			auto fs = FileFinder::Root().Create(FileFinder::MakeCanonical(*project, 0));
@@ -264,16 +319,26 @@ void Player::Init(std::vector<std::string> args) {
 				exit(WriteMessageFontSlots(fs, std::cout) ? EXIT_SUCCESS : EXIT_FAILURE);
 			translation.InitTranslations(language == args.end() ? std::string_view{} : *language);
 			LoadFonts();
-			if (masks != args.end() && *masks == "default") {
+			if (masks != args.end() && (*masks == "default" || *masks == "stream")) {
 				auto input = fs.OpenFile("RPG_RT.ldb");
-				auto db = input ? lcf::LDB_Reader::Load(input) : nullptr;
-				if (!db) exit(EXIT_FAILURE);
-				mincho = db->system.font_id == lcf::rpg::System::Font_mincho;
+				if (!input) exit(EXIT_FAILURE);
+				if (!ReadDefaultFont(input, mincho)) {
+					// Leave nonstandard databases to the regular liblcf reader.
+					input.clear();
+					input.seekg(0);
+					auto db = lcf::LDB_Reader::Load(input);
+					if (!db) exit(EXIT_FAILURE);
+					mincho = db->system.font_id == lcf::rpg::System::Font_mincho;
+				}
 			}
 		}
 		if (masks != args.end()) {
-			int pixel_size = 0;
 			auto size = std::find(args.begin(), args.end(), "--glyph-size");
+			if (*masks == "stream") {
+				if (size != args.end()) exit(EXIT_FAILURE);
+				exit(ServeGlyphs(mincho) ? EXIT_SUCCESS : EXIT_FAILURE);
+			}
+			int pixel_size = 0;
 			if (size != args.end()) {
 				if (++size == args.end() || (*size != "8" && *size != "10")) return exit(EXIT_FAILURE);
 				pixel_size = std::stoi(*size);
@@ -1733,6 +1798,9 @@ Engine options:
  --measure-widths CP  Read decimal Unicode scalars from stdin, or * for all.
                       --glyph-masks 0|1|default returns glyph advances, offsets
                       and bitmap masks for that project font slot.
+                      --glyph-masks stream uses the default slot until EOF.
+                      Each line starts with size (8, 10 or 12), then scalars.
+                      A blank line ends each response after the startup banner.
                       Print KAI-WIDTHS-1 CP, then scalar/gothic/mincho pixel
                       advances. --project-path loads the game's Font and Font2.
                       --font-language CODE overrides the project's default language.
