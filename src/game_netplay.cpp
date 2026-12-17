@@ -56,6 +56,8 @@ struct Effects {
 	std::map<int, int> samples;
 	std::map<int, int> picture_retirements;
 	bool input_signal = false;
+	int motion = 0;
+	bool picture_birth = false;
 	bool stop = false;
 	bool result = false;
 	std::optional<std::array<int, 2>> score;
@@ -307,7 +309,8 @@ struct MapWorld {
 		Game_ManiacJs::RunNetplayProjection(seat, stopping);
 	}
 
-	bool Step(int index, std::array<int, 2> inputs, bool known, Effects& effects, bool& needs_confirmation) {
+	bool Step(int index, std::array<int, 2> inputs, bool known, Effects& effects, bool& needs_confirmation,
+			bool publishable = true) {
 		#if defined(_WIN32) && defined(HAVE_NLOHMANN_JSON)
 		effects.inputs = inputs;
 #endif
@@ -317,6 +320,10 @@ struct MapWorld {
 		const bool complete = Game_Map::UpdateNetplay();
 		frame = nullptr;
 		if (!complete) return false;
+		if (needs_confirmation || effects.picture_birth || !effects.picture_retirements.empty() ||
+				!effects.audio.empty() || effects.input_signal || effects.result || effects.stop) {
+			effects.motion = 0;
+		}
 		for (const auto& [id, update] : context.continuations) {
 			switch (update.action) {
 			case Game_Netplay::PictureContinuation::Capture:
@@ -339,6 +346,7 @@ struct MapWorld {
 				break;
 			}
 		}
+		if (!publishable) return true;
 		if (effects.stop) effects.terminal = std::make_unique<Snapshot>(Capture());
 		if (checkpoint_worker) return true;
 		for (auto& pose : opening_pictures) {
@@ -375,7 +383,75 @@ struct MapWorld {
 		return stopping;
 	}
 
+	// Pace only live matches whose project marks interchangeable poses.
+	// Retain a short high-water mark of the actual confirmation delay:
+	// repeated jitter keeps its cushion, an isolated gap eventually expires.
+	void Pace(int next, int confirmed) {
+		if (stopping) return;
+		const int delay = next - confirmed;
+		while (!peaks.empty() && peaks.front().first <= next - 240) peaks.pop_front();
+		while (!peaks.empty() && peaks.back().second <= delay) peaks.pop_back();
+		peaks.emplace_back(next, delay);
+		const int reserve = std::max(presentation_buffer, peaks.front().second + 2 - delay);
+		const int extra = static_cast<int>(pending.size()) - 1 - reserve;
+		if (!motion || next < next_catchup || extra <= 0 ||
+				pending[0].motion != motion || pending[1].motion != motion) return;
+		// Publish already processed the inputs, checks and recording. Only
+		// coalesce the visual sample, never a sound or a picture lifetime.
+		const auto& first = pending[0].pictures;
+		const auto& second = pending[1].pictures;
+		if (first.size() != second.size()) return;
+		for (size_t i = 0; i < first.size(); ++i) {
+			const auto& a = first[i];
+			const auto& b = second[i];
+			if (a.data.ID != b.data.ID || a.birth != b.birth || a.bitmap != b.bitmap ||
+					a.data.current_top_trans != b.data.current_top_trans) return;
+		}
+		pending.pop_front();
+		if (preview > 0) --preview;
+		// Spend a large surplus during safe runs, taper off near the target.
+		next_catchup = next + (extra >= 16 ? 3 : extra >= 6 ? 6 : 12);
+	}
+
+	// Bridge a short starvation with position offsets only. The game still
+	// reads the last confirmed samples, and the predicted frame never owns
+	// a sprite, a birth, a sound or a result.
+	void PreviewMotion(const Game_Netplay::Rollback<MapWorld>& timeline) {
+		if (motion != 1 || stopping) {
+			preview = 0;
+			return;
+		}
+		if (advanced && !preview) return;
+		const int depth = std::min(2, preview + (advanced ? 0 : 1));
+		preview = 0;
+		const Effects* pose = nullptr;
+		for (int i = 0; i < depth; ++i) {
+			const int offset = i - static_cast<int>(pending.size());
+			const auto* step = offset < 0 ? &pending[i] : timeline.Preview(offset);
+			if (!step || step->motion != 1) break;
+			pose = step;
+			++preview;
+		}
+		if (!pose) return;
+		for (const auto& next : pose->pictures) {
+			const int id = next.data.ID;
+			if (projections.count(id)) continue;
+			const auto sprite = displayed.find(id);
+			if (sprite == displayed.end() || !sprite->second->IsVisible()) continue;
+			const auto& current = *sprite->second->GetNetplayPose();
+			if (next.birth != current.birth || next.bitmap != current.bitmap ||
+					current.data.current_top_trans == 100 || next.data.current_top_trans == 100) continue;
+			const int dx = ManiacPicture::Nearest(next.data.current_x) - ManiacPicture::Nearest(current.data.current_x);
+			const int dy = ManiacPicture::Nearest(next.data.current_y) - ManiacPicture::Nearest(current.data.current_y);
+			if ((!dx && !dy) || std::abs(dx) > 12 * preview || std::abs(dy) > 12 * preview) continue;
+			const auto view = Game_Netplay::PictureTransform(id, next.captured_view ? &*next.captured_view : nullptr);
+			projections.emplace(id, Projection{0, view.offset_x, view.offset_y,
+				view.confirmed_offset_x + dx, view.confirmed_offset_y + dy});
+		}
+	}
+
 	bool Present(bool sound_effects = true, bool record = true) {
+		advanced = false;
 		if (pending.empty()) {
 			presentation_playing = false;
 			return false;
@@ -384,6 +460,8 @@ struct MapWorld {
 		presentation_playing = true;
 		auto effects = std::move(pending.front());
 		pending.pop_front();
+		advanced = true;
+		motion = effects.motion;
 		presented_samples = std::move(effects.samples);
 		for (const auto& [id, birth] : effects.picture_retirements)
 			presented_retirements.insert_or_assign(id, birth);
@@ -439,6 +517,11 @@ struct MapWorld {
 	const int seat;
 	const int presentation_buffer;
 	bool presentation_playing = false;
+	int motion = 0;
+	bool advanced = false;
+	int preview = 0;
+	int next_catchup = 0;
+	std::deque<std::pair<int, int>> peaks;
 	size_t projection_pending = 0;
 };
 
@@ -710,6 +793,7 @@ struct Match {
 	bool started = false;
 	bool terminal_presentation_pending = false;
 	bool stall_exit = false;
+	int peer_ahead_ticks = 0;
 	std::array<int, 3> rules{};
 	std::optional<bool> blind_selection;
 	std::optional<InputStream> input_stream;
@@ -919,6 +1003,8 @@ void Game_Netplay::Command(std::string_view comment) {
 			write(variable, frame->known);
 		} else if (command == "signal") {
 			frame->effects.input_signal |= vars.Get(variable) != 0;
+		} else if (command == "motion") {
+			frame->effects.motion = vars.Get(variable);
 		} else if (command == "sample") {
 			int count;
 			if (!(args >> count) || count < 1 || count > vars.GetSizeWithLimit() - variable + 1) return;
@@ -974,6 +1060,7 @@ void Game_Netplay::Command(std::string_view comment) {
 			const int picture = vars.Get(variable);
 			if (picture <= 0 || picture > Main_Data::game_pictures->GetMaxPictureId()) return;
 			if (command == "birth") {
+				frame->effects.picture_birth = true;
 				frame->picture_births.insert_or_assign(picture, frame->index);
 			} else if (const auto birth = frame->picture_births.find(picture); birth != frame->picture_births.end()) {
 				frame->effects.picture_retirements.insert_or_assign(picture, birth->second);
@@ -1160,6 +1247,22 @@ bool Game_Netplay::InMatch() {
 #else
 	return false;
 #endif
+}
+
+bool Game_Netplay::TakeCatchUpTick() {
+#ifdef PLAYER_NETPLAY
+	// The other player has already sent our next input frame for a sustained
+	// run. Recover lost clock time only where the next pose can be coalesced.
+	if (match && match->peer_ahead_ticks >= 24) {
+		const auto& world = match->world;
+		if (!world.stopping && world.motion && !world.pending.empty() &&
+				world.pending.front().motion == world.motion) {
+			match->peer_ahead_ticks = 0;
+			return true;
+		}
+	}
+#endif
+	return false;
 }
 
 bool Game_Netplay::HasPendingTerminalPresentation() {
@@ -1420,11 +1523,18 @@ bool Game_Netplay::UpdateMap() {
 #endif
 	}
 	// Event projections read the confirmed pose that will be drawn on this tick.
+	match->world.Pace(match->timeline.VisibleFrame() + 1, match->timeline.ConfirmedFrame());
 	match->world.Present();
 	const auto pending_count = match->world.pending.size();
 	if (!match->timeline.Update(Game_Clock::GetFrame())) Close();
 	else {
+		const auto& timeline = match->timeline;
+		if (timeline.ReceivedFrame() > timeline.VisibleFrame() && timeline.ConfirmedFrame() == timeline.VisibleFrame())
+			++match->peer_ahead_ticks;
+		else
+			match->peer_ahead_ticks = 0;
 		match->world.Project(pending_count);
+		match->world.PreviewMotion(match->timeline);
 		match->world.PresentContinuations();
 	}
 	return true;

@@ -26,6 +26,15 @@ public:
 	int ReplayFrame() const { return replay ? replay->next - 1 : next - 1; }
 	bool WaitingForInput() const { return next - confirmed >= window && remote_next == confirmed; }
 
+	// Only expose a consecutive pose from the current branch. A divergent
+	// foreground or a pending confirmation request is never a preview source.
+	const typename World::Effects* Preview(int offset) const {
+		if (replay || confirmed + offset >= next) return nullptr;
+		const auto& frame = frames.at(confirmed + offset);
+		if (frame.needs_confirmation || (frame.actual && frame.used != *frame.actual)) return nullptr;
+		return &frame.effects;
+	}
+
 	bool Receive(int frame, int input) {
 		if (frame != remote_next || frame > next + window + input_delay) return false;
 		frames[frame].actual = input;
@@ -42,13 +51,19 @@ public:
 
 	bool Update(int display_frame) {
 		if (CommitReady()) return true;
+		// Repair the existing suffix BEFORE extending it. When all its inputs
+		// are in, a slow display must not ration recovery to one pass per draw:
+		// one draw can contain several game ticks.
+		if (last_replay_display != display_frame || (replay && remote_next >= next)) {
+			if (!Reconcile(display_frame)) return false;
+			if (CommitReady()) return true;
+		}
 		if (next - confirmed < window) {
 			auto& frame = frames.at(next);
 			const bool known = !replay && confirmed == next && frame.actual.has_value();
-			if (!Step(next, known)) return false;
+			if (!Step(next, known, !replay)) return false;
 			++next;
 		}
-		if (last_replay_display != display_frame && !Reconcile(display_frame)) return false;
 		CommitReady();
 		return true;
 	}
@@ -85,9 +100,11 @@ private:
 		typename World::Snapshot state;
 	};
 
-	bool Step(int index, bool known) {
+	bool Step(int index, bool known, bool publishable = true) {
 		auto& frame = frames.at(index);
-		if (index % checkpoint_interval == 0) {
+		// A frame run on the old foreground while replay is active will
+		// always be replaced before it can become a rollback origin.
+		if (publishable && index % checkpoint_interval == 0) {
 			frame.before = std::make_unique<typename World::Snapshot>(world.Capture());
 		}
 		// Actual input can arrive before replay catches up. Only predict missing
@@ -98,7 +115,7 @@ private:
 		std::array<int, 2> inputs{};
 		inputs[seat] = frame.local;
 		inputs[1 - seat] = frame.used;
-		return world.Step(index, inputs, known, frame.effects, frame.needs_confirmation);
+		return world.Step(index, inputs, known, frame.effects, frame.needs_confirmation, publishable);
 	}
 
 	static bool NeedsReplay(const Frame& frame) {
@@ -117,13 +134,16 @@ private:
 		const int minimum_steps = std::clamp(next - replay->last_visible + 1, 2, 8);
 		replay->last_visible = next;
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
-		auto visible = world.Capture();
+		// A short correction always completes in this pass. Avoid copying
+		// the entire map only to throw that copy away.
+		std::optional<typename World::Snapshot> visible;
+		if (next - replay->next > minimum_steps) visible.emplace(world.Capture());
 		world.Restore(std::move(replay->state));
 		int steps = 0;
 		while (replay->next < next && steps < 8 &&
 				(steps < minimum_steps || std::chrono::steady_clock::now() < deadline)) {
 			if (!Step(replay->next, replay->next < remote_next)) {
-				world.Restore(std::move(visible));
+				if (visible) world.Restore(std::move(*visible));
 				return false;
 			}
 			++replay->next;
@@ -133,7 +153,7 @@ private:
 			replay.reset();
 		} else {
 			replay->state = world.Capture();
-			world.Restore(std::move(visible));
+			world.Restore(std::move(*visible));
 		}
 		return true;
 	}
