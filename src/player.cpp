@@ -403,7 +403,10 @@ void Player::MainLoop() {
 	constexpr bool defer_tick = false;
 #endif
 	int num_updates = 0;
-	while (!defer_tick && Game_Clock::NextGameTimeStep()) {
+	while (!defer_tick && (Game_Clock::NextGameTimeStep() ||
+			(num_updates == 1 && game_config.netplay_enabled &&
+				Game_Clock::now() - frame_time < Game_Clock::GetTargetGameTimeStep() / 2 &&
+				Game_Netplay::TakeCatchUpTick()))) {
 		if (num_updates > 0) {
 			Player::UpdateInput();
 

@@ -122,6 +122,7 @@ starts or resumes. The default is one frame.
 | `@netplay retire V` | Hide the current lifetime of picture V from the immediate view when this frame is presented. A later birth in the same slot can draw immediately. |
 | `@netplay track A B FLAGS [X [Y [U [V]]]]` | Set the view of an inclusive picture slot range stored in A and B. Add 1 for confirmed drawing or 8 to use the confirmed picture only when the immediate picture is invisible. Add 16 to capture confirmed poses while drawing immediately so later switches can use the already buffered poses. Add 32 to retain the view with the captured pose across slot reuse. Add 64 to also retain the view and use a confirmed birth only when no immediate picture is visible and that birth has not already been previewed. Add 2 for horizontal reflection or 4 to reflect the position only. X and Y give offsets before reflection. U and V add offsets when using the fallback. |
 | `@netplay sample V COUNT` | Attach a range of variables to the current frame for presentation. |
+| `@netplay motion V` | Mark this frame as part of a run of interchangeable poses. Zero or an omitted command protects the frame. Equal nonzero values allow confirmed poses to be coalesced. Only group 1 also allows a position preview of up to two frames. |
 | `@netplay shown V D COUNT` | Copy the most recently presented samples starting at V into variables starting at D. Missing samples read as zero. |
 | `@netplay upcoming V D R U` | Find the first queued confirmed frame where sample V is nonzero. Write its playback distance to D and sample R from that frame to U. Both outputs are zero when no frame matches. |
 | `@netplay drawn P X Y` | Read the last drawn coordinates of the picture slot stored in P, after offsets and before reflection. Missing coordinates read as zero. |
@@ -137,6 +138,24 @@ are published once from confirmed frames in simulation order. A picture can
 be tracked before it appears. Reserve the immediate track for effects whose
 speculative positions and lifetimes the game can safely expose.
 Use displayed samples and coordinates only for presentation decisions.
+
+Motion groups apply to live matches. Protect attack startup, changes of
+direction that matter for dodging, contact and other timing cues. The player
+keeps sounds, signals, explicit picture births and retirements, results and
+stops in order. It can pass over an intermediate pose only within a group,
+when its following pose uses the same visible slots, lifetimes and resources.
+The catch-up rate decreases as the queue approaches its recent jitter margin.
+If confirmed playback runs short, a preview borrows only coordinates from
+the current branch for existing pictures without a game projection. It does
+not change the confirmed samples or publish effects. Local input playback
+and replay seeking continue to consume every frame supplied by the driver.
+
+When a live client has been fully confirmed with the next remote input in
+hand for 24 consecutive ticks, it may recover one logical tick on a light
+draw. The current and following presentation groups must match and be
+nonzero. Each tick still samples, sends and simulates its own input. This
+adjustment never runs during replay or when another catch-up tick already
+ran on the same draw.
 
 Web clients request diagnostics with `diagnostics=1`. A compatible room service
 replies with `room:diagnostics:1` and accepts bounded JSON messages prefixed by

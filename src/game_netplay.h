@@ -17,6 +17,7 @@ namespace Game_Netplay {
 	void Command(std::string_view comment);
 	void Close();
 	bool InMatch();
+	bool TakeCatchUpTick();
 	bool WaitingForInput();
 	struct TransferFade {
 		int erase = 0;
