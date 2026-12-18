@@ -19,6 +19,7 @@
 #include "baseui.h"
 #include "bitmap.h"
 #include "player.h"
+#include "game_netplay.h"
 #include "main_data.h"
 #include "game_system.h"
 #include "async_handler.h"
@@ -97,6 +98,8 @@ bool BaseUi::IsRightShiftPressed() const {
 }
 
 bool BaseUi::ShouldPauseWhenFocusLost() const {
+	// Keep producing neutral input while unfocused, even with an explicit pause preference.
+	if (Game_Netplay::InLiveMatch()) return false;
 	auto cfg = vcfg;
 	vGetConfig(cfg);
 	if (!cfg.pause_when_focus_lost_configured && !cfg.pause_when_focus_lost.IsLocked()) {
