@@ -46,6 +46,21 @@ public:
 		return true;
 	}
 
+	// A peer can suggest a better prediction, never confirm input. Ignore
+	// repeated hints and anything already confirmed by the relay.
+	// Only the relay can release effects or assert one-shot signals.
+	void Hint(int source, int index, int input) {
+		if (!predict || stopped || !CanReceive(index) || index < confirmed ||
+				source < 0 || source >= players || source == seat || !IsByte(input)) return;
+		auto& frame = Row(index);
+		if (frame.actual[source] >= 0) return;
+		if (frame.hints.empty()) frame.hints.resize(players, -1);
+		if (frame.hints[source] >= 0) return;
+		const int hint = input & 0x7f;
+		frame.hints[source] = hint;
+		if (!frame.used.empty() && frame.used[source] != hint) frame.diverged = true;
+	}
+
 	// Validate the entire authoritative row before modifying any seat.
 	bool ReceiveFrame(int index, const std::vector<int>& inputs) {
 		if (!CanReceive(index) || inputs.size() != static_cast<std::size_t>(players) ||
@@ -118,6 +133,7 @@ private:
 	struct Frame {
 		explicit Frame(int count) : actual(count, -1), missing(count) {}
 		std::vector<int> actual;
+		std::vector<int> hints;
 		std::vector<int> used;
 		int missing;
 		bool diverged = false;
@@ -160,8 +176,11 @@ private:
 			// Predict from the preceding simulation tick, never from a packet
 			// received for a later tick. Bit 7 is a one-shot signal.
 			const auto* previous = index ? &frames.at(index - 1).used : nullptr;
-			for (int i = 0; i < players; ++i)
-				if (frame.used[i] < 0) frame.used[i] = previous ? ((*previous)[i] & 0x7f) : 0;
+			for (int i = 0; i < players; ++i) {
+				if (frame.used[i] >= 0) continue;
+				if (!frame.hints.empty() && frame.hints[i] >= 0) frame.used[i] = frame.hints[i];
+				else frame.used[i] = previous ? ((*previous)[i] & 0x7f) : 0;
+			}
 		}
 		frame.diverged = false;
 		frame.needs_confirmation = false;

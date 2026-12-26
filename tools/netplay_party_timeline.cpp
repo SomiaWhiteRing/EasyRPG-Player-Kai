@@ -118,6 +118,31 @@ void Prediction() {
 	CHECK(known.restores == 1 && known.published == 1);
 }
 
+void DirectHints() {
+	const Table rows{{1, 3, 5}, {2, 4, 6}};
+	World world(rows);
+	world.read_known = false;
+	Timeline game(world, 0, 3, true);
+	game.Hint(0, 0, 9); // cannot spoof local input
+	game.Hint(1, 0, 131);
+	game.Hint(1, 0, 99); // duplicate
+	game.Hint(2, 0, 8); // disagreement with the relay
+	CHECK(game.QueueLocal(1) == 0 && game.Update(0));
+	CHECK(world.last == Row({1, 3, 8}) && game.ReceivedFrame() == -1 && world.published == 0);
+	CHECK(game.ReceiveFrame(0, rows[0]) && game.Update(1));
+	CHECK(world.restores == 1 && world.published == 1 && world.last == rows[0]);
+	CHECK(game.QueueLocal(2) == 1 && game.Update(2));
+	game.Hint(1, 1, 4);
+	game.Hint(2, 1, 6);
+	CHECK(game.Update(3) && world.last == rows[1] && world.published == 1);
+	CHECK(game.ReceiveFrame(1, rows[1]) && game.Update(4) && world.published == 2);
+	World lockstep(rows);
+	Timeline locked(lockstep, 0, 3, false);
+	locked.Hint(1, 0, 3);
+	locked.Hint(2, 0, 5);
+	CHECK(locked.QueueLocal(1) == 0 && locked.Update(0) && lockstep.steps == 0);
+}
+
 void MissingAndRecovery() {
 	Table rows(60, Row(4));
 	rows[0][1] = 129;
@@ -189,6 +214,7 @@ void Jitter(int n, int seat, bool rollback) {
 int main() {
 	LockstepAndViewer();
 	Prediction();
+	DirectHints();
 	MissingAndRecovery();
 	for (int n : {2, 3, 4, 7, 17, 65, 257})
 		for (int seat : {0, n - 1})

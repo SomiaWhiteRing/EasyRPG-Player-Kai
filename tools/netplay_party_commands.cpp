@@ -9,7 +9,18 @@ struct Variables {
 };
 
 struct Port {
-	int opens = 0, sends = 0;
+	int opens = 0, sends = 0, policy = 0;
+	std::string operation;
+	std::array<int, 6> values{};
+	void Hybrid(int v) { policy = v; }
+	void Extension(const char* name, const std::array<int,6>& packet, int count) {
+		operation = name; values = packet; ++sends;
+		assert(count >= 0 && count <= 6);
+	}
+	void Inspect(const char* name, int id, int field, std::array<int,6>& out) {
+		operation = name;
+		out = {id, field, 3, 4, 5, 6};
+	}
 	std::array<int, 7> args{};
 	void Open(int a,int b,int c,int d,int e,int f,int g) { ++opens; args = {a,b,c,d,e,f,g}; }
 	void Ready(int) { ++sends; }
@@ -41,6 +52,27 @@ int main() {
 		std::istringstream args(text);
 		Game_Netplay::PartyCommand(args, vars, [&](int k,int value){ v.at(k) = value; }, port, active);
 	};
+	v[1] = 2; v[2] = 110;
+	call("hybrid 1");
+	assert(port.policy == 2);
+	call("spawn 1..6");
+	assert(port.operation == "spawn" && port.values[1] == 110 && port.sends == 1);
+	call("act 1 1 2");
+	assert(port.operation == "act" && port.values[2] == 110);
+	call("decide 1 2");
+	assert(port.sends == 2);
+	call("smooth 1..6");
+	assert(v[3] == 2 && v[4] == 110 && v[6] == 4);
+	call("event 1 2 3 3 5 6");
+	assert(port.operation == "smooth");
+	call("publish");
+	assert(port.operation == "publish");
+	call("answer 7..9");
+	assert(v[9] == 3);
+	call("entity 1..6");
+	assert(v[6] == 5);
+	port.sends = 0;
+	v = {};
 	v[1] = 438;
 	call("open 1");
 	assert((port.args == std::array<int,7>{438,0,0,2,0,0,1}));

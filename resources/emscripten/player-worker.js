@@ -1192,7 +1192,7 @@ function projectLegacyStart(first, second, rounds, blind) {
 
 // Independent of the paired transport. A legacy endpoint must reject the JSON
 // handshake before seating anyone, even if it ignores the kaiParty query.
-function createPartyNetplay(endpoint) {
+function createPartyNetplay(endpoint, rtcSupported = false) {
   if (!endpoint || typeof WebSocket !== 'function') return;
   let base;
   try { base = new URL(endpoint); } catch { return; }
@@ -1206,8 +1206,109 @@ function createPartyNetplay(endpoint) {
   const value = n => integer(n, -2147483648);
   let socket, timer, address, join, state, token, ready, lastMessage, deadline;
   let lastFinish, end, pull, live, received, complete, pending, queued, sent;
+  let nextPolicy = 0, policy = 0, routes;
+  const releaseRoutes = () => {
+    if (!routes) return;
+    state.via_rtc = routes.get('via_rtc');
+    state.direct = routes.get('peak');
+    routes.close();
+    routes = undefined;
+  };
   const messages = [], poses = new Map(), shared = new Map();
+  // Social commands share the authenticated socket, never the rollback queue.
+  // Replies are correlated with the latest request, even across a zone change.
+  let epoch, serial, zoneStart, answer, turn, request;
+  const entities = new Map(), attributes = new Map(), clocks = new Map(), events = [];
+  function resetZone() {
+    entities.clear();
+    attributes.clear();
+    clocks.clear();
+  }
+  function resetExtensions() {
+    resetZone();
+    zoneStart = serial = epoch = 0;
+    answer = turn = request = [];
+    events.length = 0;
+  }
+  function update(p) {
+    const v = p.values;
+    if (!Array.isArray(v) || v.length > 6 || !v.every(value)) return close(5);
+    if (p.op === 'reply') {
+      if (p.serial === serial && serial > zoneStart && value(p.status)) {
+        state.status = p.status;
+        answer = v;
+      }
+      return;
+    }
+    const [id, a, b] = v;
+    if (p.name === 'turn' && v.length === 3) {
+      turn = v;
+      request = [];
+    } else if (p.name === 'request' && v.length === 4 && state.host) {
+      request = v;
+    } else if (p.name === 'event' && v.length === 6) {
+      if (events.length >= 256) return close(10);
+      events.push(v);
+    } else if (p.name === 'wallet' && v.length === 1) {
+      state.wallet = id;
+    } else if (p.epoch !== epoch) return;
+    else if (p.name === 'entity' && v.length === 6) {
+      if (!v[5]) {
+        entities.delete(id);
+        attributes.delete(id);
+      } else {
+        if (!entities.has(id) && entities.size >= 1024) return close(10);
+        entities.set(id, {data: v, last: entities.get(id)?.data ?? v, at: performance.now()});
+      }
+    } else if (p.name === 'clock' && v.length === 3) {
+      if (!clocks.has(id) && clocks.size >= 64) return close(10);
+      if (a || b) clocks.set(id, [a, b]);
+      else clocks.delete(id);
+    } else if (p.name === 'attr' && v.length === 3 && entities.has(id)) {
+      const fields = attributes.get(id) ?? new Map();
+      if (b && !fields.has(a) && fields.size >= 16) return close(10);
+      if (b) fields.set(a, b);
+      else fields.delete(a);
+      attributes.set(id, fields);
+    }
+  }
+  function query(name, id, field) {
+    switch (name) {
+      case 'turn': return turn;
+      case 'request': return request;
+      case 'event': return events.shift() ?? [];
+      case 'answer': return answer;
+      case 'entity': return entities.get(id)?.data.slice(1) ?? [];
+      case 'clock': return clocks.get(id) ?? [];
+      case 'get_attr': return [attributes.get(id)?.get(field) ?? 0];
+      case 'smooth': {
+        // Render-only interpolation in pixels for stock 16px RM tiles.
+        const entity = entities.get(id);
+        if (!entity) return [];
+        const {last, data, at} = entity;
+        const t = field > 0 ? Math.min(1, (performance.now() - at) / field) : 1;
+        const pixel = i => Math.round(16 * (last[i] + (data[i] - last[i]) * t));
+        return [pixel(1), pixel(2), data[3], 1];
+      }
+      default: return [];
+    }
+  }
+  function command(name, args) {
+    answer = [];
+    if (state.phase !== 2 || !state.world || serial === 2147483647) {
+      state.status = -3;
+      return false;
+    }
+    state.status = 0;
+    if (!send({op: 'command', serial: ++serial, name, args})) {
+      state.status = -9;
+      return false;
+    }
+    return true;
+  }
   const resetMatch = () => {
+    releaseRoutes();
+    state.direct = state.via_rtc = 0;
     lastFinish = end = undefined;
     live = pull = false;
     complete = queued = sent = 0;
@@ -1217,6 +1318,7 @@ function createPartyNetplay(endpoint) {
   };
   const unacked = new Map();
   const detach = leave => {
+    releaseRoutes();
     clearTimeout(timer);
     const old = socket;
     socket = undefined;
@@ -1228,12 +1330,14 @@ function createPartyNetplay(endpoint) {
   };
   const close = (error = 0) => {
     detach(true);
+    nextPolicy = 0;
     state = {phase: error ? -1 : 0, error};
     token = undefined;
     ready = [];
     messages.length = 0;
     poses.clear();
     shared.clear();
+    resetExtensions();
     resetMatch();
   };
   close();
@@ -1263,6 +1367,7 @@ function createPartyNetplay(endpoint) {
       if (unacked.get(frame) !== keys) return close(8);
       unacked.delete(frame);
     }
+    routes?.confirm(seat, frame, keys);
     received[seat - 1]++;
     if (frame === complete && received.every(n => n > complete)) complete++;
     if (!pending.has(frame)) pending.set(frame, []);
@@ -1298,11 +1403,21 @@ function createPartyNetplay(endpoint) {
     if (phase >= 4 && (match !== state.match || count !== state.count || self !== state.self)) return close(7);
     if (phase === 5 && (!lastFinish || lastFinish.value !== packet.result ||
         (state.endFrame !== undefined && lastFinish.frame !== state.endFrame))) return close(8);
+    if (phase === 2 && mode === 2) {
+      state.world = Number(packet.world === 1);
+      state.ordered = state.world;
+      state.team = integer(packet.team, 0, 999999) ? packet.team : 0;
+      state.archive = Number(packet.archive === 1);
+      state.persistent = Number(packet.persistent === 1);
+    }
     if (packet.token) token = packet.token;
     ready = Array.isArray(packet.ready) ? packet.ready : [];
     Object.assign(state, {phase, count, self, mode, host: host ? 1 : 0, match: match || 0,
       seed: seed || 0, map: packet.map || 0, result: packet.result || 0, error: packet.error || 0});
-    if (phase === 5) state.recovering = 0;
+    if (phase === 5) {
+      state.recovering = 0;
+      releaseRoutes();
+    }
     requestPage();
   }
   function receive(data) {
@@ -1311,7 +1426,22 @@ function createPartyNetplay(endpoint) {
     try { p = JSON.parse(data); } catch { return close(5); }
     if (!p || typeof p.op !== 'string') return close(5);
     lastMessage = performance.now();
+    if (p.op === 'update' || p.op === 'reply') return update(p);
     if (p.op === 'room') return enterRoom(p);
+    if (p.op === 'route') {
+      if (!join.hybrid || p.match !== state.match || state.recovering ||
+          (state.phase !== 3 && state.phase !== 4)) return;
+      if (p.kind !== 'peers') return routes?.signal(p);
+      if (routes || !Array.isArray(p.seats) || !p.seats.length || p.seats.length > 4 ||
+          !p.seats.every(n => integer(n, 1, state.count) && n !== state.self) ||
+          new Set(p.seats).size !== p.seats.length) return;
+      const iceServers = ['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)
+        ? [] : [{urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.nextcloud.com:443']}];
+      routes = createPartyRoutes(state.match, state.self, p.seats, policy, iceServers,
+        packet => socket?.bufferedAmount < 65536 && send(packet),
+        (seat, frame) => state.phase === 4 && frame >= received[seat - 1] && frame <= complete + 64);
+      return;
+    }
     if (p.op === 'error') {
       state.error = integer(p.error, 1) ? p.error : 5;
       if (p.fatal) close(state.error);
@@ -1327,7 +1457,11 @@ function createPartyNetplay(endpoint) {
       poses.delete(p.seat);
     } else if (p.op === 'clear') {
       poses.clear();
-      if (p.roster) messages.length = 0;
+      if (p.roster || p.epoch === epoch) resetZone();
+      if (p.roster) {
+        messages.length = 0;
+        turn = request = [];
+      }
     } else if ((p.op === 'shared' || p.op === 'cas') && integer(p.key) && value(p.value)) {
       if (!p.value) shared.delete(p.key);
       else {
@@ -1398,7 +1532,11 @@ function createPartyNetplay(endpoint) {
   }
 
   return {
+    hybrid(value) {
+      if (state.phase <= 0) nextPolicy = value === 1 || value === 2 ? value : 0;
+    },
     open(room, kind, mode, min, max, role, rules) {
+      policy = nextPolicy;
       close();
       if (!integer(room, 1, 999999) || !integer(kind, 0, 2) || !integer(mode, 0, 2) ||
           !integer(min, 1) || !integer(max) || (max && min > max) || !integer(role, 0, 2) ||
@@ -1406,14 +1544,20 @@ function createPartyNetplay(endpoint) {
       address = new URL(base);
       address.pathname = address.pathname.replace(/\/?$/, '/' + room);
       join = {op: 'join', kind, mode, min, max, role, rules};
+      if (policy && rtcSupported && !role && mode === 1 &&
+          typeof MessageChannel === 'function' && typeof postMessage === 'function') join.hybrid = 1;
+      if (mode === 2) join.ext = 1;
       state = {phase: 1, mode, role};
       connect();
     },
     close: () => close(),
     abort: error => close(error),
     get(field) {
+      if (field === 'status' && state.phase !== 2) return -9;
       if (field === 'available') return 1;
       if (field === 'endFrame') return state.endFrame ?? -1;
+      if (routes && (field === 'direct' || field === 'via_rtc')) return routes.get(field);
+      if (field === 'direct' && state.phase !== 5) return 0;
       return integer(state[field], -2147483648) ? state[field] : 0;
     },
     isReady(seat) { return ready[seat - 1] ? 1 : 0; },
@@ -1424,6 +1568,7 @@ function createPartyNetplay(endpoint) {
       if (state.phase !== 4 || state.role || lastFinish) return false;
       if (frame !== sent || !integer(keys, 0, 255) || unacked.size >= 256) return close(5);
       unacked.set(sent++, keys);
+      routes?.input(frame, keys);
       return state.recovering || send({op: 'input', match: state.match, frame, keys});
     },
     takeFrame(maxFrame) {
@@ -1436,7 +1581,7 @@ function createPartyNetplay(endpoint) {
         requestPage();
         return sample;
       }
-      return null;
+      return routes?.take(maxFrame) ?? null;
     },
     finish(frame, value) {
       if (state.phase !== 4 || lastFinish) return false;
@@ -1454,7 +1599,13 @@ function createPartyNetplay(endpoint) {
     zone(value) {
       if (state.phase !== 2) return false;
       poses.clear();
-      return send({op: 'zone', value});
+      if (!state.world) return send({op: 'zone', value});
+      resetZone();
+      zoneStart = serial;
+      answer = [];
+      state.status = -7;
+      epoch = epoch % 2147483647 + 1;
+      return send({op: 'zone', value, epoch});
     },
     pose: (x, y, dir) => state.phase === 2 && send({op: 'pose', x, y, dir}),
     getPose: seat => poses.get(seat) || null,
@@ -1463,7 +1614,136 @@ function createPartyNetplay(endpoint) {
       state.casStatus = 0;
       return send({op: 'cas', key, expected, value});
     },
+    command, query,
     shared: key => shared.get(key) ?? 0,
+  };
+}
+
+// The host owns RTCPeerConnection. Use its existing MessagePort bridge, one
+// per selected neighbour. The ordered relay remains authoritative. RTC can
+// improve rollback predictions but cannot release a frame or affect a replay.
+function createPartyRoutes(match, self, seats, policy, iceServers, send, offerHint) {
+  const links = new Map();
+  let early = 0, peak = 0;
+  function directCount() {
+    let count = 0;
+    for (const link of links.values()) if (link.active) ++count;
+    return count;
+  }
+  const close = link => {
+    if (!links.delete(link.seat)) return;
+    clearTimeout(link.timer);
+    link.port.postMessage({type: 'close'});
+    link.port.close();
+  };
+  const relay = (link, kind, fields) => send({op: 'route', match, to: link.seat, kind, ...fields});
+  const push = (link, command, sequence, keys = 0) => {
+    const data = new ArrayBuffer(12);
+    const view = new DataView(data);
+    view.setUint8(0, command);
+    view.setUint8(1, keys);
+    view.setUint32(4, match);
+    view.setUint32(8, sequence);
+    link.port.postMessage({type: 'input', data}, [data]);
+  };
+  // Measure a full round trip to the SAME player over each path. Require
+  // consecutive wins before activating direct, but fall back on one timeout.
+  function probe(link) {
+    const seq = ++link.sequence;
+    link.probe = {seq, start: performance.now()};
+    push(link, 1, seq);
+    if (!relay(link, 'ping', {seq})) return close(link);
+    link.timer = setTimeout(() => {
+      link.probe = null;
+      link.active = false;
+      link.wins = 0;
+      probe(link);
+    }, 1200);
+  }
+  function measure(link, path, seq) {
+    const sample = link.probe;
+    if (!sample || sample.seq !== seq || sample[path] !== undefined) return;
+    sample[path] = performance.now() - sample.start;
+    if (sample.rtc === undefined || sample.relay === undefined) return;
+    clearTimeout(link.timer);
+    link.probe = null;
+    if (policy === 2 || sample.rtc + 1 < sample.relay) {
+      link.active = ++link.wins >= 2;
+      if (link.active) peak = Math.max(peak, directCount());
+    } else {
+      link.active = false;
+      link.wins = 0;
+    }
+    link.timer = setTimeout(() => probe(link), seq < 3 ? 150 : 1800);
+  }
+  function receive(link, data) {
+    if (data?.byteLength !== 12) return close(link);
+    const view = new DataView(data);
+    if (view.getUint32(4) !== match) return;
+    const kind = view.getUint8(0), seq = view.getUint32(8);
+    if (kind === 1) {
+      const now = performance.now();
+      if (now - link.lastPing >= 50) {
+        link.lastPing = now;
+        push(link, 2, seq);
+      }
+    } else if (kind === 2) measure(link, 'rtc', seq);
+    else if (kind === 3 && offerHint(link.seat, seq) && !link.hints.has(seq)) {
+      link.hints.set(seq, {keys: view.getUint8(1), taken: false});
+      ++early;
+    }
+  }
+  for (const seat of seats) {
+    const {port1: port, port2} = new MessageChannel();
+    const link = {port, seat, hints: new Map(), lastPing: -Infinity, sequence: 0, wins: 0};
+    links.set(seat, link);
+    link.timer = setTimeout(() => close(link), 10000);
+    port.onmessage = ({data}) => {
+      if (!links.has(seat)) return;
+      if (data.type === 'signal') {
+        if (!relay(link, 'signal', {value: data.value})) close(link);
+      } else if (data.type === 'open') {
+        clearTimeout(link.timer);
+        probe(link);
+      } else if (data.type === 'data') receive(link, data.data);
+      else if (data.type === 'closed') close(link);
+    };
+    postMessage({type: 'netplay-rtc', round: 'party-' + match, path: seat, offer: self < seat,
+      port: port2, iceServers, compareRelay: false, inputProtocol: 1}, [port2]);
+  }
+  return {
+    signal({from, kind, value, seq}) {
+      const link = links.get(from);
+      if (!link) return;
+      if (kind === 'signal') link.port.postMessage({type: 'signal', value});
+      else if (kind === 'ping') relay(link, 'pong', {seq});
+      else if (kind === 'pong') measure(link, 'relay', seq);
+    },
+    input(frame, keys) {
+      for (const link of links.values()) if (link.active) push(link, 3, frame, keys);
+    },
+    confirm(seat, frame, keys) {
+      const link = links.get(seat);
+      const hint = link?.hints.get(frame);
+      if (!hint) return;
+      link.hints.delete(frame);
+      if (hint.keys !== keys) close(link); // Drop conflicting peer path only.
+    },
+    take(maximum) {
+      for (const link of links.values()) {
+        for (const [frame, hint] of link.hints) {
+          if (frame > maximum || hint.taken) continue;
+          hint.taken = true;
+          return [-link.seat, frame, hint.keys];
+        }
+      }
+      return null;
+    },
+    get(field) {
+      if (field === 'via_rtc') return early;
+      return field === 'peak' ? peak : directCount();
+    },
+    close() { for (const link of links.values()) close(link); },
   };
 }
 
@@ -2568,7 +2848,7 @@ self.onmessage = async ({data}) => {
         engine.netplay.close();
         engine.netplay = next;
         engine.party?.close();
-        engine.party = createPartyNetplay(data.netplaySpaces[space]);
+        engine.party = createPartyNetplay(data.netplaySpaces[space], data.netplayRtc);
         return true;
       };
       videoExportService = createVideoExportService(data, createGameServices(data.gameServices, data.workId, data.runtimeBase, switchSpace));
@@ -2585,7 +2865,7 @@ self.onmessage = async ({data}) => {
         readGameFile: storage?.read,
         mountSaves: storage && ((FS, paths) => storage.mountSaves(FS, paths, writeStorage)),
         movieSource: storage?.movieSource,
-        party: createPartyNetplay(data.netplayEndpoint),
+        party: createPartyNetplay(data.netplayEndpoint, data.netplayRtc),
         netplay: createNetplay(data.netplayEndpoint, data.netplayRtc, data.runtimeBase, data.recordingMaps),
         gameServices: videoExportService,
         observeInputCheckpoint: observe ? (frame, digest) =>
