@@ -1,7 +1,7 @@
 # Game-owned netplay transport
 
-For rooms with multiple players, see [Party commands for the stock editor](netplay-party.md).
-The original two-seat interface below keeps its existing handshake and recording format.
+See [Party commands for the stock editor](netplay-party.md) for larger rooms.
+Two-seat games keep the existing handshake and recording format.
 
 Place the declaration in the project root next to RPG_RT.ldb.
 
