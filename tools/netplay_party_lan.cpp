@@ -63,9 +63,33 @@ void Run(int mode, bool close_on_result = false) {
 	NetplayParty::Launch();
 	if (mode == 2) {
 		CHECK(local.phase == 2 && local.error == 6);
+		// Map subscriptions belong to connections, not transient seat numbers.
+		third.Command(Zone, 77);
+		fourth.Command(Zone, 42);
+		wait([&]{ return local.players[2].zone == 77 && local.players[3].zone == 42; });
+		NetplayParty::CompareExchange(32, 0, 7);
 		second.Close();
 		wait([&]{ return fourth.self == 3 && third.self == 2 && local.Count() == 3; });
 		CHECK(!NetplayParty::IsReady(1) && !NetplayParty::IsReady(2));
+		third.Command(Pose, 14, 29, 6);
+		wait([&]{ return local.positions.count(2); });
+		wait([&]{ return fourth.shared.count(32); });
+		third.Command(Message, 3, 42);
+		wait([&]{ return !fourth.messages.empty(); });
+		CHECK(!fourth.positions.count(2));
+		CHECK(NetplayParty::Get("casStatus") == 1);
+		const int old = third.generation;
+		second.Open(room, 2, mode, 3, 0, 0, 251);
+		wait([&]{ return every([](Session* s){return s->Count() == 4;}); });
+		third.Command(Pose, 9, 7, 4);
+		third.Command(Message, 4, 42);
+		wait([&]{ return local.positions.count(2) && !second.messages.empty(); });
+		CHECK(!second.positions.count(2) && !fourth.positions.count(2));
+		// A queued write with an expired roster must be refused explicitly.
+		third.cas_status = 0;
+		third.links.front().Queue({Cas, old, 0, 32, 7, 8});
+		wait([&]{ return third.cas_status; });
+		CHECK(third.cas_status == -1 && NetplayParty::Shared(32) == 7);
 		NetplayParty::Close();
 		return;
 	}

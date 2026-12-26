@@ -230,11 +230,18 @@ struct Session {
 	void Lobby() {
 		generation = generation % 999999 + 1;
 		self = 1;
-		int count = 1;
-		for (auto& link : links) if (link.seat) link.seat = ++count;
-		players.assign(count, {});
+		// Reset readiness and poses, but retain subscriptions by connection.
+		// A newly admitted link initially has a seat beyond the old roster.
+		std::vector<Player> roster(1);
+		if (!players.empty()) roster.front().zone = players.front().zone;
+		for (auto& link : links) if (link.seat) {
+			auto& member = roster.emplace_back();
+			if (Seat(link.seat)) member.zone = players[link.seat - 1].zone;
+			link.seat = static_cast<int>(roster.size());
+		}
+		players.swap(roster);
 		phase = 2;
-		match = seed = result = map = complete = cas_status = error = 0;
+		match = seed = result = map = complete = error = 0;
 		last = -1;
 		messages.clear();
 		positions.clear();
@@ -319,7 +326,7 @@ struct Session {
 				messages.clear();
 				positions.clear();
 				frames.clear();
-				complete = cas_status = 0;
+				complete = 0;
 			} else if (phase != a - 1 || generation != p[1] || b != Count() || self != c ||
 					p[2] < 1 || p[2] > 999999 || p[6] < 1 || p[6] > 999999 ||
 					(a > 3 && (p[2] != match || p[6] != seed))) return false;
@@ -376,10 +383,16 @@ struct Session {
 	}
 
 	bool Action(int from, const Packet& p) {
-		if (p[1] != generation || p[2] != match) return true; // stale lobby command
 		if (!Seat(from)) return false;
-		auto& player = players[from - 1];
 		const int a = p[3], b = p[4], c = p[5];
+		if (p[1] != generation || p[2] != match) {
+			// A roster change can overtake a pending CAS. Tell the same
+			// connection it failed so its event never waits indefinitely.
+			if (phase == 2 && p[0] == Cas && a >= 0 && a <= 999999)
+				Deliver({Cas, 0, 0, a, shared.count(a) ? shared.at(a) : 0, -1}, from);
+			return true;
+		}
+		auto& player = players[from - 1];
 		if (phase == 2) {
 			if (p[0] == Ready) Deliver({Ready, 0, 0, from, a != 0});
 			else if (p[0] == Message && a >= 0 && a <= Count()) Deliver({Message, 0, 0, from, b}, a);
