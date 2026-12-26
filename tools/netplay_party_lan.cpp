@@ -63,6 +63,23 @@ void Run(int mode, bool close_on_result = false) {
 	NetplayParty::Launch();
 	if (mode == 2) {
 		CHECK(local.phase == 2 && local.error == 6);
+		CHECK(NetplayParty::Get("ordered") == 1);
+		NetplayParty::Extension("turns", {1, 20, 2, 8}, 4);
+		wait([&]{ return every([](Session* s){return s->turn[0] == 1;}); });
+		NetplayParty::Extension("act", {1, 2, 37}, 3);
+		CHECK(local.request[3] == 37);
+		NetplayParty::Extension("decide", {1, 1, 73}, 3);
+		wait([&]{return every([](Session* s){return s->turn[1] == 2 && s->events.front()[4] == 73;});});
+		second.Command(Act, 2, 3, 9);
+		wait([&]{return local.request[0] == 2;});
+		second.Command(Decide, 2, 1, 77);
+		wait([&]{return second.status == -4;});
+		NetplayParty::Extension("decide", {2, 0, 0}, 3);
+		wait([&]{return every([](Session* s){return s->events.size() == 2 && !s->events.back()[5];});});
+		NetplayParty::Extension("turns", {}, 4);
+		NetplayParty::Extension("turns", {2, 0, 3, 9}, 4);
+		NetplayParty::Extension("act", {4, 3, 6}, 3);
+		wait([&]{return every([](Session* s){return s->events.size() == 4 && s->events.back()[4] == 6;});});
 		// Map subscriptions belong to connections, not transient seat numbers.
 		third.Command(Zone, 77);
 		fourth.Command(Zone, 42);

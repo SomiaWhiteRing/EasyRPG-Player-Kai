@@ -47,7 +47,7 @@ constexpr int ahead = 120;
 // Service budget: one complete lookahead window must fit a connection queue.
 constexpr int capacity = static_cast<int>(queue_bytes / (sizeof(Packet) * ahead));
 enum Op { Query = 1, Offer, Join, State, Ready, Loaded, Input, Finish, Message,
-	Zone, Pose, Gone, Clear, Cas, Shared, Ping };
+	Zone, Pose, Gone, Clear, Cas, Shared, Ping, Turns, Act, Decide, Turn, Event, Reply };
 static_assert(sizeof(Packet) == 36);
 
 #ifdef _WIN32
@@ -120,7 +120,7 @@ Packet Decode(const char* data) {
 struct Link {
 	Socket socket;
 	int seat = 0;
-	bool connecting = false, failed = false;
+	bool connecting = false, failed = false, ordered = false;
 	std::string input, output;
 	Clock::time_point seen = Clock::now(), ping = seen;
 	void Queue(const Packet& p) {
@@ -166,6 +166,19 @@ struct Session {
 	std::map<int, int> shared;
 	std::deque<std::array<int, 2>> messages;
 	std::deque<Triple> frames;
+	using Fields = std::array<int, 6>;
+	std::deque<Fields> events;
+	Fields turn{}, request{}, answer{};
+	int status = 0, counter = 0, delay = 0, low_code = 0, high_code = 0;
+	bool ordered = false;
+	Clock::time_point turn_deadline{};
+
+	void CancelTurns() {
+		if (turn[2] && events.size() < 256)
+			events.push_back({turn[0], turn[1], request[2], request[3], 0, -2});
+		turn = request = answer = {};
+		status = -7;
+	}
 
 	bool Host() const { return listener.fd != invalid; }
 	int Count() const { return static_cast<int>(players.size()); }
@@ -185,6 +198,10 @@ struct Session {
 		udp.Reset();
 		listener.Reset();
 		links.clear();
+		CancelTurns();
+		events.clear();
+		status = counter = 0;
+		ordered = false;
 		players.clear();
 		shared.clear();
 		positions.clear();
@@ -196,7 +213,7 @@ struct Session {
 		last = -1;
 	}
 
-	Packet Hello(int op) const { return {op, magic, room, mode, minimum, maximum, rules}; }
+	Packet Hello(int op) const { return {op, magic, room, mode, minimum, maximum, rules, op == Join && mode == 2 ? 1 : 0}; }
 	bool Compatible(const Packet& p) const {
 		return p[1] == magic && p[2] == room && p[3] == mode && p[4] == minimum &&
 			p[5] == maximum && p[6] == rules;
@@ -224,10 +241,13 @@ struct Session {
 
 	void Publish() {
 		for (auto& link : links) if (link.seat)
-			link.Queue({State, generation, match, phase, Count(), link.seat, seed, map, result});
+			link.Queue({State, generation, match, phase, Count(), link.seat, seed, map, phase == 2 && ordered ? -1 : result});
 	}
 
 	void Lobby() {
+		CancelTurns();
+		ordered = mode == 2 && std::all_of(links.begin(), links.end(),
+			[](const Link& link) { return !link.seat || link.ordered; });
 		generation = generation % 999999 + 1;
 		self = 1;
 		// Reset readiness and poses, but retain subscriptions by connection.
@@ -320,6 +340,8 @@ struct Session {
 			if (a < 2 || a > 5 || b < 1 || b > capacity || (maximum && b > maximum) ||
 					c < 2 || c > b || p[1] < 1) return false;
 			if (a == 2) {
+				CancelTurns();
+				ordered = mode == 2 && p[8] == -1;
 				players.assign(b, {});
 				self = c;
 				generation = p[1];
@@ -349,7 +371,15 @@ struct Session {
 				progress = Clock::now();
 			}
 		} else if (p[0] == Message && Seat(a) && messages.size() < 256) messages.push_back({a, b});
-		else if (p[0] == Clear) positions.clear();
+		else if (p[0] == Turn && ordered) {
+			turn = {a, b, c};
+			request = {};
+		} else if (p[0] == Event && ordered && events.size() < 256) {
+			events.push_back({a, b, c, p[6], p[7], p[8]});
+		} else if (p[0] == Reply && ordered) {
+			status = a;
+			answer = {b, c};
+		} else if (p[0] == Clear) positions.clear();
 		else if (p[0] == Gone) positions.erase(a);
 		else if (p[0] == Pose && Seat(a)) positions[a] = {b, c, p[6]};
 		else if ((p[0] == Shared || p[0] == Cas) && a >= 0 && a <= 999999) {
@@ -367,6 +397,50 @@ struct Session {
 		if ((!to || to == self) && !Apply(p)) { phase = -1; error = 10; return; }
 		for (auto& link : links)
 			if (link.seat && (!to || to == link.seat)) link.Queue(p);
+	}
+
+	void NextTurn(int seat, int policy) {
+		if (policy && counter >= 999999) policy = 0;
+		if (policy) ++counter;
+		turn_deadline = Clock::now() + std::chrono::seconds(delay);
+		Deliver({Turn, 0, 0, counter, policy ? seat : 0, policy});
+	}
+
+	void Verdict(int verdict, int value) {
+		Deliver({Event, 0, 0, turn[0], turn[1], request[2], request[3], value, verdict});
+		NextTurn(turn[1] % Count() + 1, verdict == -2 ? 0 : turn[2]);
+	}
+
+	void Ballot(int from, const Packet& p) {
+		const int a = p[3], b = p[4], c = p[5], d = p[6];
+		auto reply = [&](int ok, int id = 0, int outcome = 0) {
+			Deliver({Reply, 0, 0, ok, id, outcome}, from);
+		};
+		if (p[0] == Turns && from == 1) {
+			if (a == 0) {
+				if (turn[2]) Verdict(-2, 0);
+				return reply(1);
+			}
+			if (counter >= 999999 || turn[2] || a < 1 || a > 2 || Count() < minimum ||
+					b < 0 || b > 3600 || c > d) return reply(-4);
+			delay = b;
+			low_code = c;
+			high_code = d;
+			NextTurn(1, a);
+			return reply(1, counter);
+		}
+		if (!turn[2] || a != counter) return reply(-4);
+		if (p[0] == Act && turn[1] == from && !request[0] && b >= low_code && b <= high_code) {
+			request = {a, from, b, c};
+			const bool automatic = turn[2] == 2;
+			if (automatic) Verdict(1, c);
+			return reply(1, a, automatic ? 1 : 0);
+		}
+		if (p[0] == Decide && from == 1 && request[0] && (b == 0 || b == 1)) {
+			Verdict(b, b ? c : 0);
+			return reply(1, a, b);
+		}
+		reply(-4);
 	}
 
 	void Launch() {
@@ -394,7 +468,8 @@ struct Session {
 		}
 		auto& player = players[from - 1];
 		if (phase == 2) {
-			if (p[0] == Ready) Deliver({Ready, 0, 0, from, a != 0});
+			if (ordered && (p[0] == Turns || p[0] == Act || p[0] == Decide)) Ballot(from, p);
+			else if (p[0] == Ready) Deliver({Ready, 0, 0, from, a != 0});
 			else if (p[0] == Message && a >= 0 && a <= Count()) Deliver({Message, 0, 0, from, b}, a);
 			else if (p[0] == Zone && a >= 0) {
 				Deliver({Clear}, from);
@@ -443,9 +518,9 @@ struct Session {
 		return phase >= 0;
 	}
 
-	void Command(int op, int a = 0, int b = 0, int c = 0) {
+	void Command(int op, int a = 0, int b = 0, int c = 0, int d = 0) {
 		if (phase < 2 || phase == 5) return;
-		Packet p{op, generation, match, a, b, c};
+		Packet p{op, generation, match, a, b, c, d};
 		if (Host()) {
 			if (!Action(1, p)) Close(error ? error : 5);
 		} else if (!links.empty()) links.front().Queue(p);
@@ -471,6 +546,7 @@ struct Session {
 			if (Host() && !link.seat) {
 				if (phase != 2 || p[0] != Join || !Compatible(p) || Count() >= capacity ||
 						(maximum && Count() >= maximum)) return false;
+				link.ordered = p[7] == 1;
 				link.seat = Count() + 1;
 				Lobby();
 				for (const auto& kv : shared) link.Queue({Shared, generation, match, kv.first, kv.second});
@@ -488,6 +564,7 @@ struct Session {
 		if (udp.fd != invalid) Discover(now);
 		if (phase <= 0) return;
 		if (Host()) {
+			if (ordered && turn[2] && delay && now >= turn_deadline) Verdict(-1, 0);
 			if ((phase == 3 || phase == 4) && now - progress > 30s) return Close(9);
 			for (int i = 0; i < 8 && links.size() < capacity + 8; ++i) {
 				const auto fd = accept(listener.fd, nullptr, nullptr);
@@ -522,6 +599,8 @@ int NetplayParty::Get(const char* field) {
 	if (key == "available") return Available();
 	if (key == "phase") { local.Pump(); return local.VisiblePhase(); }
 	if (key == "host") return local.Host();
+	if (key == "ordered") return local.ordered;
+	if (key == "status") return local.phase == 2 ? local.status : -9;
 	if (key == "count") return local.Count();
 	if (key == "self") return local.self;
 	if (key == "error") return local.error;
@@ -532,6 +611,28 @@ int NetplayParty::Get(const char* field) {
 	if (key == "result") return local.VisiblePhase() == 5 ? local.result : 0;
 	if (key == "casStatus") return local.cas_status;
 	return 0;
+}
+
+void NetplayParty::Hybrid(int) {} // LAN is already direct to the host.
+
+void NetplayParty::Extension(const char* name, const std::array<int, 6>& v, int) {
+	const std::string_view op(name);
+	local.answer = {};
+	const int command = op == "turns" ? Turns : op == "act" ? Act : op == "decide" ? Decide : 0;
+	if (local.phase != 2 || !local.ordered || !command) { local.status = -3; return; }
+	local.status = 0;
+	local.Command(command, v[0], v[1], v[2], v[3]);
+}
+
+void NetplayParty::Inspect(const char* name, int, int, std::array<int, 6>& out) {
+	const std::string_view op(name);
+	if (op == "turn") out = local.turn;
+	else if (op == "request") out = local.request;
+	else if (op == "answer") out = local.answer;
+	else if (op == "event" && !local.events.empty()) {
+		out = local.events.front();
+		local.events.pop_front();
+	}
 }
 
 void NetplayParty::Open(int room, int kind, int mode, int minimum, int maximum, int role, int rules) {

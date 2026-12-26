@@ -968,6 +968,9 @@ struct PartyPort {
 	static constexpr auto Position = NetplayParty::Position;
 	static constexpr auto CompareExchange = NetplayParty::CompareExchange;
 	static constexpr auto Shared = NetplayParty::Shared;
+	static constexpr auto Hybrid = NetplayParty::Hybrid;
+	static constexpr auto Extension = NetplayParty::Extension;
+	static constexpr auto Inspect = NetplayParty::Inspect;
 
 	void Close() {
 		if (match && match->party) match.reset();
@@ -1028,6 +1031,11 @@ void UpdateParty() {
 	// Bound work per tick even when a late viewer has many buffered rows.
 	for (int received = 0; received < 4096 &&
 			NetplayParty::TakeFrame(timeline.ConfirmedFrame() + 120, packet); ++received) {
+		// Negative seat numbers are local-only, unauthoritative RTC hints.
+		if (packet[0] < 0) {
+			timeline.Hint(-1 - packet[0], packet[1], packet[2]);
+			continue;
+		}
 		if (packet[0] < 1 || !timeline.Receive(packet[0] - 1, packet[1], packet[2])) {
 			AbortParty(true);
 			return;

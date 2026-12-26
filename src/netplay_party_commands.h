@@ -100,6 +100,39 @@ void PartyCommand(std::istringstream& args, Variables& vars, Write write, Port& 
 		}
 		return;
 	}
+	// Every operand is still an RM variable number. The fixed arities keep
+	// malformed comments from consuming an event or mutating the room.
+	if (op == "hybrid" && n == 1) { port.Hybrid(read(0)); return; }
+	struct Operation { const char* name; int inputs; int outputs; };
+	static constexpr Operation operations[] = {
+		{"turns",4,0}, {"act",3,0}, {"decide",3,0},
+		{"turn",0,3}, {"request",0,4}, {"event",0,6},
+		{"arena",4,0}, {"spawn",6,0}, {"patrol",3,0}, {"timer",3,0}, {"attr",3,0},
+		{"chest",5,0}, {"loot",1,0}, {"opened",1,0},
+		{"hero",2,0}, {"step",2,0}, {"hit",1,0},
+		{"entity",1,5}, {"smooth",2,4}, {"get_attr",2,1}, {"clock",1,2},
+		{"post",3,0}, {"notes",1,0}, {"erase",1,0}, {"flag",1,0},
+		{"score",2,0}, {"rank",2,0}, {"record",1,0}, {"sample",4,0},
+		{"publish",0,0}, {"ghost",2,0}, {"point",2,0},
+		{"answer",0,6}
+	};
+	for (auto item : operations) {
+		if (op != item.name) continue;
+		if (op == "answer") {
+			if (!n) return;
+			item.outputs = n;
+		}
+		if (n != item.inputs + item.outputs || !different(item.inputs)) return;
+		std::array<int, 6> values{};
+		if (item.outputs) {
+			port.Inspect(item.name, item.inputs ? read(0) : 0, item.inputs > 1 ? read(1) : 0, values);
+			for (int i = 0; i < item.outputs; ++i) put(item.inputs + i, values[i]);
+		} else {
+			for (int i = 0; i < n; ++i) values[i] = read(i);
+			port.Extension(item.name, values, n);
+		}
+		return;
+	}
 	if ((op == "open" || op == "create" || op == "join") && n >= 1) {
 		const int kind = op == "open" ? 0 : op == "create" ? 1 : 2;
 		port.Open(read(0), kind, n > 1 ? read(1) : 0, n > 2 ? read(2) : 2,
@@ -133,7 +166,9 @@ void PartyCommand(std::istringstream& args, Variables& vars, Write write, Port& 
 		else if (op == "cas_status") put(0, port.Get("casStatus"));
 		else if (op == "phase" || op == "count" || op == "self" || op == "host" ||
 			op == "mode" || op == "match" || op == "seed" || op == "error" ||
-			op == "result" || op == "role" || op == "map" || op == "recovering")
+			op == "result" || op == "role" || op == "map" || op == "recovering" ||
+			op == "direct" || op == "via_rtc" || op == "world" || op == "persistent" ||
+			op == "team" || op == "archive" || op == "wallet" || op == "status" || op == "ordered")
 			put(0, port.Get(op.c_str()));
 	}
 }

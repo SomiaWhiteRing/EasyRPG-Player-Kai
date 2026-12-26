@@ -25,5 +25,8 @@ namespace NetplayParty {
 	bool Position(int seat, std::array<int, 3>& pose);
 	void CompareExchange(int key, int expected, int value);
 	int Shared(int key);
+	void Hybrid(int policy);
+	void Extension(const char* name, const std::array<int, 6>& values, int count);
+	void Inspect(const char* name, int id, int field, std::array<int, 6>& out);
 }
 #endif

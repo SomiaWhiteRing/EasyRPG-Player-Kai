@@ -45,6 +45,19 @@ bool Position(int seat, std::array<int, 3>& pose) {
 		return 1;
 	}, seat, pose.data());
 }
+void Hybrid(int policy) { EM_ASM({ Module.party?.hybrid?.($0); }, policy); }
+void Extension(const char* name, const std::array<int, 6>& values, int count) {
+	EM_ASM({
+		const start = $1 >>> 2;
+		Module.party?.command?.(UTF8ToString($0), Array.from(HEAP32.subarray(start, start + $2)));
+	}, name, values.data(), count);
+}
+void Inspect(const char* name, int id, int field, std::array<int, 6>& out) {
+	EM_ASM({
+		const values = Module.party?.query?.(UTF8ToString($0), $1, $2);
+		if (values && values.length <= 6) HEAP32.set(values, $3 >>> 2);
+	}, name, id, field, out.data());
+}
 void CompareExchange(int key, int expected, int value) { EM_ASM({ Module.party?.cas($0, $1, $2); }, key, expected, value); }
 int Shared(int key) { return EM_ASM_INT({ return Module.party?.shared($0) ?? 0; }, key); }
 }
