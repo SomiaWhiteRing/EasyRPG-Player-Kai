@@ -80,6 +80,12 @@ void Run(int mode, bool close_on_result = false) {
 		NetplayParty::Extension("turns", {2, 0, 3, 9}, 4);
 		NetplayParty::Extension("act", {4, 3, 6}, 3);
 		wait([&]{return every([](Session* s){return s->events.size() == 4 && s->events.back()[4] == 6;});});
+		NetplayParty::Extension("turns", {}, 4);
+		NetplayParty::Extension("turns", {1, 0, 3, 9}, 4);
+		NetplayParty::Extension("act", {6, 5, 42}, 3);
+		CHECK(local.request[3] == 42);
+		wait([&]{return every([](Session* s){return s->turn[0] == 6 && s->turn[2] == 1;});});
+		for (auto s : all) s->events.resize(256);
 		// Map subscriptions belong to connections, not transient seat numbers.
 		third.Command(Zone, 77);
 		fourth.Command(Zone, 42);
@@ -87,6 +93,11 @@ void Run(int mode, bool close_on_result = false) {
 		NetplayParty::CompareExchange(32, 0, 7);
 		second.Close();
 		wait([&]{ return fourth.self == 3 && third.self == 2 && local.Count() == 3; });
+		for (auto s : {&local, &third, &fourth}) {
+			CHECK(s->events.size() == 257 && s->events.back() == (Session::Fields{6, 1, 0, 0, 0, -2}));
+			CHECK(!s->turn[2] && !s->request[0]);
+			s->events.clear();
+		}
 		CHECK(!NetplayParty::IsReady(1) && !NetplayParty::IsReady(2));
 		third.Command(Pose, 14, 29, 6);
 		wait([&]{ return local.positions.count(2); });

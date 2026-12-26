@@ -1636,7 +1636,13 @@ function createPartyRoutes(match, self, seats, policy, iceServers, send, offerHi
     link.port.postMessage({type: 'close'});
     link.port.close();
   };
-  const relay = (link, kind, fields) => send({op: 'route', match, to: link.seat, kind, ...fields});
+  const relay = (link, kind, fields) => {
+    const packet = {op: 'route', match, to: link.seat, kind, ...fields};
+    // Exceeding the relay's byte limit would disconnect the whole seat.
+    // Include the JSON envelope and escaped line breaks in the size check.
+    if (kind === 'signal' && new TextEncoder().encode(JSON.stringify(packet)).byteLength > 2048) return false;
+    return send(packet);
+  };
   const push = (link, command, sequence, keys = 0) => {
     const data = new ArrayBuffer(12);
     const view = new DataView(data);

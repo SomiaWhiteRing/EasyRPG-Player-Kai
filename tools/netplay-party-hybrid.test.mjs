@@ -23,7 +23,7 @@ function fixture(policy = 1, mode = 1, role = 0, capable = true) {
     constructor() { links.push(this.port1); }
   }
   const create = runInNewContext(source + '\ncreatePartyNetplay', {
-    WebSocket: Socket, MessageChannel: Channel, URL, postMessage() {}, performance: {now: () => now},
+    WebSocket: Socket, MessageChannel: Channel, URL, TextEncoder, postMessage() {}, performance: {now: () => now},
     setTimeout(f, ms) { timers.set(f, now + ms); return f; }, clearTimeout(f) { timers.delete(f); }
   });
   const party = create('https://relay.test/game/', capable);
@@ -64,7 +64,7 @@ function fixture(policy = 1, mode = 1, role = 0, capable = true) {
   };
   party.hybrid(policy);
   const join = open();
-  return {party, tick, relay, data, start, sample, join, open, lookup, output, messages, timers};
+  return {party, tick, relay, rtc, data, start, sample, join, open, lookup, output, messages, timers};
 }
 
 test('only a consenting player using Web rollback offers direct links, once per open', () => {
@@ -81,6 +81,27 @@ test('only a consenting player using Web rollback offers direct links, once per 
   f.party.hybrid(1);
   f.party.close();
   assert.equal(f.open().hybrid, undefined);
+  f.party.close();
+});
+
+test('signal limit counts the full UTF-8 packet and retires only the oversized path', () => {
+  const f = fixture();
+  f.start();
+  const value = {description: {type: 'offer', sdp: 'm=application 9\r\n' + '界'.repeat(580)}};
+  const packet = {op: 'route', match: 11, to: 2, kind: 'signal', value};
+  value.description.sdp += 'x'.repeat(2048 - Buffer.byteLength(JSON.stringify(packet)));
+  f.rtc({type: 'signal', value});
+  assert.deepEqual(f.messages.at(-1), packet);
+  assert.equal(Buffer.byteLength(JSON.stringify(f.messages.at(-1))), 2048);
+  const before = f.messages.length;
+  value.description.sdp += 'x';
+  assert.ok(JSON.stringify(packet).length < 2048);
+  f.rtc({type: 'signal', value});
+  assert.equal(f.messages.length, before);
+  assert.equal(f.output.at(-1).type, 'close');
+  assert.equal(f.lookup('phase'), 4);
+  assert.ok(f.party.input(0, 54));
+  assert.deepEqual(f.messages.at(-1), {op: 'input', match: 11, frame: 0, keys: 54});
   f.party.close();
 });
 
