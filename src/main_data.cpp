@@ -138,7 +138,7 @@ void Main_Data::Cleanup() {
 		if (auto* message = Game_Message::GetWindow()) message->FinishMessageProcessing(false);
 	}
 	Game_ManiacJs::Reset();
-	if (Player::game_config.netplay_enabled) Game_Netplay::Close();
+	if (Player::game_config.NetplayActive()) Game_Netplay::Close();
 	Output::ManiacConsoleClose();
 	Game_Map::Quit();
 

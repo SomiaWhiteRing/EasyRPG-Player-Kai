@@ -265,9 +265,9 @@ void Scene_Map::QueueManiacLoad(AsyncOp operation) {
 }
 
 void Scene_Map::vUpdate() {
-	if (Player::game_config.netplay_enabled && Game_Netplay::PreparesMap(Game_Map::GetMapId()) &&
+	if (Player::game_config.NetplayActive() && Game_Netplay::PreparesMap(Game_Map::GetMapId()) &&
 			UpdateNetplayOpening({})) return;
-	if (Player::game_config.netplay_enabled && Game_Netplay::UpdateMap()) {
+	if (Player::game_config.NetplayActive() && Game_Netplay::UpdateMap()) {
 		UpdateGraphics();
 		if (Main_Data::game_player->IsPendingTeleport()) UpdateStage2();
 		return;
@@ -384,7 +384,7 @@ void Scene_Map::UpdateSceneCalling() {
 
 void Scene_Map::StartPendingTeleport(TeleportParams tp) {
 	auto& transition = Transition::instance();
-	if (Player::game_config.netplay_enabled) {
+	if (Player::game_config.NetplayActive()) {
 		const auto [erase, show, delay] = Game_Netplay::TakeTransferFade();
 		if (erase > 0) {
 			tp.netplay_fade_out = erase;
@@ -415,7 +415,7 @@ void Scene_Map::FinishPendingTeleport(TeleportParams tp) {
 }
 
 void Scene_Map::FinishPendingTeleport2(MapUpdateAsyncContext actx, TeleportParams tp) {
-	const bool netplay_setup = Player::game_config.netplay_enabled && Game_Netplay::PreparesMap(Game_Map::GetMapId());
+	const bool netplay_setup = Player::game_config.NetplayActive() && Game_Netplay::PreparesMap(Game_Map::GetMapId());
 	if (!netplay_setup) PreUpdate(actx);
 
 	if (actx.IsActive()) {

@@ -465,7 +465,7 @@ void Player::MainLoop() {
 	// movie, netplay and transition presentation on the original path.
 	const auto ordinary_map = [] {
 		return IsPatchManiac() && Scene::instance && Scene::instance->type == Scene::Map
-			&& !game_config.netplay_enabled && !Game_Netplay::InMatch() && !Game_Netplay::HasPendingTerminalPresentation()
+			&& !game_config.NetplayActive() && !Game_Netplay::InMatch() && !Game_Netplay::HasPendingTerminalPresentation()
 			&& !Scene::IsAsyncPending() && !AsyncHandler::IsGraphicFilePending()
 			&& Main_Data::game_screen && !Main_Data::game_screen->IsMoviePlaying()
 			&& !EM_ASM_INT({ return Number(!!(Module.replayCheckpoint || Module.captureVideoFrame || Module.replayInput)); });
@@ -486,7 +486,7 @@ void Player::MainLoop() {
 #endif
 	int num_updates = 0;
 	while (!defer_tick && (Game_Clock::NextGameTimeStep() ||
-			(num_updates == 1 && game_config.netplay_enabled &&
+			(num_updates == 1 && game_config.NetplayActive() &&
 				Game_Clock::now() - frame_time < Game_Clock::GetTargetGameTimeStep() / 2 &&
 				Game_Netplay::TakeCatchUpTick()))) {
 		if (num_updates > 0) {
@@ -513,7 +513,7 @@ void Player::MainLoop() {
 
 		Scene::old_instances.clear();
 #ifdef PLAYER_WEB
-		if (game_config.netplay_enabled) show_local_change |= Game_Netplay::TakeLocalInputChange();
+		if (game_config.NetplayActive()) show_local_change |= Game_Netplay::TakeLocalInputChange();
 #endif
 		Scene::instance->MainFunction();
 
