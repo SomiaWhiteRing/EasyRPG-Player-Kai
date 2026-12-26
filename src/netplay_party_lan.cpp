@@ -173,11 +173,17 @@ struct Session {
 	bool ordered = false;
 	Clock::time_point turn_deadline{};
 
-	void CancelTurns() {
-		if (turn[2] && events.size() < 256)
-			events.push_back({turn[0], turn[1], request[2], request[3], 0, -2});
+	bool CancelTurns() {
+		// A roster change invalidates a pending ballot. Only the host saw its
+		// payload, so use the same empty action on all peers. Reserve one extra
+		// queue entry for cancellation, then fail closed on further overflow.
+		if (turn[2]) {
+			if (events.size() >= 257) return false;
+			events.push_back({turn[0], turn[1], 0, 0, 0, -2});
+		}
 		turn = request = answer = {};
 		status = -7;
+		return true;
 	}
 
 	bool Host() const { return listener.fd != invalid; }
@@ -198,7 +204,7 @@ struct Session {
 		udp.Reset();
 		listener.Reset();
 		links.clear();
-		CancelTurns();
+		turn = request = answer = {};
 		events.clear();
 		status = counter = 0;
 		ordered = false;
@@ -245,7 +251,7 @@ struct Session {
 	}
 
 	void Lobby() {
-		CancelTurns();
+		if (!CancelTurns()) { phase = -1; error = 10; return; }
 		ordered = mode == 2 && std::all_of(links.begin(), links.end(),
 			[](const Link& link) { return !link.seat || link.ordered; });
 		generation = generation % 999999 + 1;
@@ -340,7 +346,7 @@ struct Session {
 			if (a < 2 || a > 5 || b < 1 || b > capacity || (maximum && b > maximum) ||
 					c < 2 || c > b || p[1] < 1) return false;
 			if (a == 2) {
-				CancelTurns();
+				if (!CancelTurns()) return false;
 				ordered = mode == 2 && p[8] == -1;
 				players.assign(b, {});
 				self = c;
