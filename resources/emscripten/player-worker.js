@@ -1190,6 +1190,283 @@ function projectLegacyStart(first, second, rounds, blind) {
   return rounds ? {fighters: [first, second], rounds, blind} : {};
 }
 
+// Independent of the paired transport. A legacy endpoint must reject the JSON
+// handshake before seating anyone, even if it ignores the kaiParty query.
+function createPartyNetplay(endpoint) {
+  if (!endpoint || typeof WebSocket !== 'function') return;
+  let base;
+  try { base = new URL(endpoint); } catch { return; }
+  if (base.protocol === 'https:') base.protocol = 'wss:';
+  if (base.protocol === 'http:') base.protocol = 'ws:';
+  if (!['ws:', 'wss:'].includes(base.protocol)) return;
+  base.searchParams.set('kaiParty', '1');
+  base.searchParams.set('roomAccess', '1');
+
+  const integer = (n, lo = 0, hi = 2147483647) => Number.isInteger(n) && n >= lo && n <= hi;
+  const value = n => integer(n, -2147483648);
+  let socket, timer, address, join, state, token, ready, lastMessage, deadline;
+  let lastFinish, end, pull, live, received, complete, pending, queued, sent;
+  const messages = [], poses = new Map(), shared = new Map();
+  const resetMatch = () => {
+    lastFinish = end = undefined;
+    live = pull = false;
+    complete = queued = sent = 0;
+    received = [];
+    pending = new Map();
+    unacked.clear();
+  };
+  const unacked = new Map();
+  const detach = leave => {
+    clearTimeout(timer);
+    const old = socket;
+    socket = undefined;
+    if (!old) return;
+    if (leave && old.readyState === WebSocket.OPEN) {
+      try { old.send('{"op":"leave"}'); } catch { /* already disconnected */ }
+    }
+    old.close();
+  };
+  const close = (error = 0) => {
+    detach(true);
+    state = {phase: error ? -1 : 0, error};
+    token = undefined;
+    ready = [];
+    messages.length = 0;
+    poses.clear();
+    shared.clear();
+    resetMatch();
+  };
+  close();
+  const send = packet => {
+    if (socket?.readyState !== WebSocket.OPEN) return false;
+    if (socket.bufferedAmount > 262144) {
+      close(10);
+      return false;
+    }
+    try {
+      socket.send(JSON.stringify(packet));
+      return true;
+    } catch {
+      disconnected();
+      return false;
+    }
+  };
+
+  // In order per seat, but one seat can be many frames ahead of another.
+  // Retain the first incomplete frame across reconnects and ignore its
+  // already-delivered columns when the server retransmits a complete row.
+  function enqueue(seat, frame, keys) {
+    if (!integer(seat, 1, state.count) || !integer(frame) || !integer(keys, 0, 255)) return close(5);
+    if (frame < received[seat - 1]) return;
+    if (frame !== received[seat - 1] || frame - complete > 256 || queued >= 262144) return close(10);
+    if (seat === state.self) {
+      if (unacked.get(frame) !== keys) return close(8);
+      unacked.delete(frame);
+    }
+    received[seat - 1]++;
+    if (frame === complete && received.every(n => n > complete)) complete++;
+    if (!pending.has(frame)) pending.set(frame, []);
+    pending.get(frame).push([seat, frame, keys]);
+    queued++;
+  }
+  function requestPage() {
+    if (!state.role || state.phase !== 4 || live || pull || end || queued > 32 * state.count) return;
+    pull = send({op: 'pull', frame: complete, match: state.match});
+  }
+  function enterRoom(packet) {
+    const {phase, count, self, host, mode, match, seed} = packet;
+    if (!integer(phase, 2, 5) || !integer(count, 1, 262144) || !integer(self, 0, count) ||
+        (join.role === 0) !== (self > 0) || mode !== join.mode ||
+        (phase >= 3 && (!integer(match, 1, 999999) || !integer(seed, 1, 999999)))) return close(5);
+    if (packet.endFrame !== undefined) {
+      if (!integer(packet.endFrame, 0, 215999)) return close(5);
+      // A viewer which stopped too early will never drain another history page.
+      if (lastFinish && packet.endFrame !== lastFinish.frame) return close(8);
+      state.endFrame = packet.endFrame;
+    }
+    if (phase === 5 && state.role && !lastFinish) {
+      // The server finished before the viewer's map consumed its last frame.
+      if (state.phase !== 4 || match !== state.match) return close(7);
+      end = packet;
+      return;
+    }
+    if (phase === 2 && state.phase !== 2) { resetMatch(); delete state.endFrame; }
+    if (phase === 3 && state.phase !== 3) {
+      resetMatch();
+      received = new Array(count).fill(0);
+    }
+    if (phase >= 4 && (match !== state.match || count !== state.count || self !== state.self)) return close(7);
+    if (phase === 5 && (!lastFinish || lastFinish.value !== packet.result ||
+        (state.endFrame !== undefined && lastFinish.frame !== state.endFrame))) return close(8);
+    if (packet.token) token = packet.token;
+    ready = Array.isArray(packet.ready) ? packet.ready : [];
+    Object.assign(state, {phase, count, self, mode, host: host ? 1 : 0, match: match || 0,
+      seed: seed || 0, map: packet.map || 0, result: packet.result || 0, error: packet.error || 0});
+    if (phase === 5) state.recovering = 0;
+    requestPage();
+  }
+  function receive(data) {
+    if (typeof data !== 'string' || data.length > 524288) return close(10);
+    let p;
+    try { p = JSON.parse(data); } catch { return close(5); }
+    if (!p || typeof p.op !== 'string') return close(5);
+    lastMessage = performance.now();
+    if (p.op === 'room') return enterRoom(p);
+    if (p.op === 'error') {
+      state.error = integer(p.error, 1) ? p.error : 5;
+      if (p.fatal) close(state.error);
+      return;
+    }
+    if (p.op === 'pong') return;
+    if (p.op === 'message' && integer(p.from, 1, state.count) && value(p.value)) {
+      if (messages.length >= 256) return close(10);
+      messages.push([p.from, p.value]);
+    } else if (p.op === 'pose' && integer(p.seat, 1, state.count) && value(p.x) && value(p.y) && value(p.dir)) {
+      poses.set(p.seat, [p.x, p.y, p.dir]);
+    } else if (p.op === 'gone') {
+      poses.delete(p.seat);
+    } else if (p.op === 'clear') {
+      poses.clear();
+      if (p.roster) messages.length = 0;
+    } else if ((p.op === 'shared' || p.op === 'cas') && integer(p.key) && value(p.value)) {
+      if (!p.value) shared.delete(p.key);
+      else {
+        if (!shared.has(p.key) && shared.size >= 256) return close(10);
+        shared.set(p.key, p.value);
+      }
+      if (p.op === 'cas') state.casStatus = p.status === 1 ? 1 : -1;
+    } else if (state.phase === 4 && p.op === 'resumed' && state.recovering) {
+      if (!integer(p.next, 0, sent)) return close(7);
+      state.recovering = 0;
+      for (const [frame, keys] of unacked) {
+        if (frame >= p.next && !send({op: 'input', match: state.match, frame, keys})) return;
+      }
+      if (lastFinish) send(lastFinish);
+    } else if (state.phase === 4 && p.match === state.match) {
+      if (p.op === 'input') {
+        enqueue(p.seat, p.frame, p.keys);
+      } else if (p.op === 'frames') {
+        if (!Array.isArray(p.frames) || p.frames.length > 128 || !integer(p.start)) return close(5);
+        for (let i = 0; i < p.frames.length; i++) {
+          const row = p.frames[i];
+          if (!Array.isArray(row) || row.length !== state.count) return close(5);
+          for (let seat = 1; seat <= row.length; seat++) {
+            enqueue(seat, p.start + i, row[seat - 1]);
+            if (state.phase < 0) return;
+          }
+        }
+        pull = false;
+        live = !!p.live;
+        requestPage();
+      }
+    }
+  }
+
+  function disconnected() {
+    detach(false);
+    if (state.phase === 5 || end) return;
+    if (state.phase !== 4 || !token || state.role) return close(state.error || 9);
+    const now = performance.now();
+    if (!state.recovering) {
+      deadline = now + 10000;
+      state.recovering = 1;
+    }
+    if (now >= deadline) return close(9);
+    timer = setTimeout(connect, Math.min(300, deadline - now));
+  }
+  function connect() {
+    if (state.recovering && performance.now() >= deadline) return close(9);
+    let current;
+    try { current = socket = new WebSocket(address); } catch { return disconnected(); }
+    lastMessage = performance.now();
+    current.onopen = () => {
+      if (current !== socket) return;
+      send(state.recovering ? {op: 'resume', token, match: state.match, frame: complete} : join);
+    };
+    current.onmessage = ({data}) => { if (current === socket) receive(data); };
+    current.onclose = current.onerror = () => { if (current === socket) disconnected(); };
+    const tick = () => {
+      if (current !== socket) return;
+      const now = performance.now();
+      if (state.recovering && now >= deadline) return close(9);
+      const timeout = state.recovering ? 2500 : state.phase === 1 ? 10000 : 15000;
+      if (now - lastMessage >= timeout) return disconnected();
+      if (current.readyState === WebSocket.OPEN && !state.recovering && !send({op: 'ping'})) return;
+      timer = setTimeout(tick, state.recovering ? Math.min(2500, deadline - now) : 5000);
+    };
+    timer = setTimeout(tick, state.recovering ? Math.min(2500, deadline - lastMessage) : 5000);
+  }
+
+  return {
+    open(room, kind, mode, min, max, role, rules) {
+      close();
+      if (!integer(room, 1, 999999) || !integer(kind, 0, 2) || !integer(mode, 0, 2) ||
+          !integer(min, 1) || !integer(max) || (max && min > max) || !integer(role, 0, 2) ||
+          !integer(rules)) return close(5);
+      address = new URL(base);
+      address.pathname = address.pathname.replace(/\/?$/, '/' + room);
+      join = {op: 'join', kind, mode, min, max, role, rules};
+      state = {phase: 1, mode, role};
+      connect();
+    },
+    close: () => close(),
+    abort: error => close(error),
+    get(field) {
+      if (field === 'available') return 1;
+      if (field === 'endFrame') return state.endFrame ?? -1;
+      return integer(state[field], -2147483648) ? state[field] : 0;
+    },
+    isReady(seat) { return ready[seat - 1] ? 1 : 0; },
+    ready: value => state.phase === 2 && send({op: 'ready', value: value ? 1 : 0}),
+    launch: () => state.phase === 2 && send({op: 'launch'}),
+    loaded: map => state.phase === 3 && send({op: 'loaded', map, match: state.match}),
+    input(frame, keys) {
+      if (state.phase !== 4 || state.role || lastFinish) return false;
+      if (frame !== sent || !integer(keys, 0, 255) || unacked.size >= 256) return close(5);
+      unacked.set(sent++, keys);
+      return state.recovering || send({op: 'input', match: state.match, frame, keys});
+    },
+    takeFrame(maxFrame) {
+      if (state.phase !== 4) return null;
+      for (const [frame, list] of pending) {
+        if (frame > maxFrame) continue;
+        const sample = list.shift();
+        if (!list.length) pending.delete(frame);
+        queued--;
+        requestPage();
+        return sample;
+      }
+      return null;
+    },
+    finish(frame, value) {
+      if (state.phase !== 4 || lastFinish) return false;
+      if (state.endFrame !== undefined && frame !== state.endFrame) return close(8);
+      lastFinish = {op: 'finish', match: state.match, frame, value};
+      if (state.role) {
+        if (end) enterRoom(end);
+        return true;
+      }
+      return state.recovering || send(lastFinish);
+    },
+    reset: () => state.phase === 5 && send({op: 'reset'}),
+    send: (to, value) => state.phase === 2 && send({op: 'send', to, value}),
+    takeMessage: () => messages.shift() || null,
+    zone(value) {
+      if (state.phase !== 2) return false;
+      poses.clear();
+      return send({op: 'zone', value});
+    },
+    pose: (x, y, dir) => state.phase === 2 && send({op: 'pose', x, y, dir}),
+    getPose: seat => poses.get(seat) || null,
+    cas(key, expected, value) {
+      if (state.phase !== 2) return false;
+      state.casStatus = 0;
+      return send({op: 'cas', key, expected, value});
+    },
+    shared: key => shared.get(key) ?? 0,
+  };
+}
+
 function createNetplay(endpoint, rtcSupported, runtimeBase, recordingMaps) {
   if (!endpoint) return;
   const archive = new URL(endpoint).searchParams.get('archive');
@@ -2283,13 +2560,15 @@ self.onmessage = async ({data}) => {
       const storage = self.openPlayerStorage(data.storage);
       checkpointWorker = createReplayCheckpoints(data);
       const switchSpace = space => {
-        if (!Object.hasOwn(data.netplaySpaces ?? {}, space) || !engine?.netplay || engine.netplay.state() > 0) return false;
+        if (!Object.hasOwn(data.netplaySpaces ?? {}, space) || !engine?.netplay || engine.netplay.state() > 0 || engine.party?.get('phase') > 0) return false;
         const next = createNetplay(data.netplaySpaces[space], data.netplayRtc, data.runtimeBase, data.recordingMaps);
         if (!next) return false;
         if (engine.netplay.watchEnabled()) next.watch({op: 'enable', advanced:engine.netplay.watchAdvanced()});
         engine.netplay.stopDirectory();
         engine.netplay.close();
         engine.netplay = next;
+        engine.party?.close();
+        engine.party = createPartyNetplay(data.netplaySpaces[space]);
         return true;
       };
       videoExportService = createVideoExportService(data, createGameServices(data.gameServices, data.workId, data.runtimeBase, switchSpace));
@@ -2306,6 +2585,7 @@ self.onmessage = async ({data}) => {
         readGameFile: storage?.read,
         mountSaves: storage && ((FS, paths) => storage.mountSaves(FS, paths, writeStorage)),
         movieSource: storage?.movieSource,
+        party: createPartyNetplay(data.netplayEndpoint),
         netplay: createNetplay(data.netplayEndpoint, data.netplayRtc, data.runtimeBase, data.recordingMaps),
         gameServices: videoExportService,
         observeInputCheckpoint: observe ? (frame, digest) =>
@@ -2384,6 +2664,7 @@ self.onmessage = async ({data}) => {
         engine.stopping = true;
         engine.netplay?.stopDirectory();
         engine.netplay?.endMatch('closed');
+        engine.party?.close();
         cancelNameInput();
         consoleCommand({op: 'close'});
         finishConsoleInput(null);

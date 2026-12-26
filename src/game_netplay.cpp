@@ -17,6 +17,9 @@
 #include "maniac_picture_renderer.h"
 #include "maniac_string_storage.h"
 #include "netplay_rollback.h"
+#include "netplay_party_commands.h"
+#include "netplay_party_timeline.h"
+#include "netplay_party_transport.h"
 #include "netplay_legacy.h"
 #include "player.h"
 #include "scene_map.h"
@@ -71,6 +74,7 @@ struct Effects {
 	int motion = 0;
 	bool picture_birth = false;
 	bool stop = false;
+	int party_result = 0;
 	bool result = false;
 	std::optional<std::array<int, 2>> score;
 	std::string outcome;
@@ -97,6 +101,7 @@ struct FrameContext {
 	const std::map<int, int>& presented_samples;
 	const std::map<int, std::pair<int, int>>& drawn_pictures;
 	std::map<int, PictureContinuationUpdate> continuations;
+	Game_Netplay::PartyFrame* party = nullptr;
 };
 
 FrameContext* frame = nullptr;
@@ -361,13 +366,20 @@ struct MapWorld {
 		Game_ManiacJs::RunNetplayProjection(seat, stopping);
 	}
 
+	bool Step(int index, const std::vector<int>& inputs, bool known, Effects& effects,
+			bool& needs_confirmation, bool publishable, const std::vector<int>& actual) {
+		Game_Netplay::PartyFrame current{inputs, actual, index, seat + 1, known,
+			needs_confirmation, effects.input_signal, effects.stop, effects.party_result};
+		return Step(index, std::array<int, 2>{}, known, effects, needs_confirmation, publishable, false, &current);
+	}
+
 	bool Step(int index, std::array<int, 2> inputs, bool known, Effects& effects, bool& needs_confirmation,
-			bool publishable = true, bool fast_forward = false) {
+			bool publishable = true, bool fast_forward = false, Game_Netplay::PartyFrame* party = nullptr) {
 		#if defined(_WIN32) && defined(HAVE_NLOHMANN_JSON)
 		effects.inputs = inputs;
 #endif
 		FrameContext context{index, seat, inputs, known, effects, needs_confirmation,
-			captured_pictures, picture_transforms, picture_births, presented_samples, drawn_pictures, {}};
+			captured_pictures, picture_transforms, picture_births, presented_samples, drawn_pictures, {}, party};
 		frame = &context;
 		const bool complete = Game_Map::UpdateNetplay();
 		frame = nullptr;
@@ -426,6 +438,11 @@ struct MapWorld {
 	}
 
 	bool Publish(int index, Effects effects, bool record = true) {
+		if (party_mode) {
+			// A predicted stop must never send a terminal report.
+			if (effects.stop) NetplayParty::Finish(index, effects.party_result);
+			record = false;
+		}
 #ifdef PLAYER_WEB
 		if (record && effects.round) {
 			const auto& round = *effects.round;
@@ -491,7 +508,8 @@ struct MapWorld {
 	// Bridge a short starvation with position offsets only. The game still
 	// reads the last confirmed samples, and the predicted frame never owns
 	// a sprite, a birth, a sound or a result.
-	void PreviewMotion(const Game_Netplay::Rollback<MapWorld>& timeline) {
+	template<class Timeline>
+	void PreviewMotion(const Timeline& timeline) {
 		if (motion != 1 || stopping) {
 			preview = 0;
 			return;
@@ -554,7 +572,7 @@ struct MapWorld {
 		}
 		if (effects.terminal) Restore(std::move(*effects.terminal));
 #ifdef PLAYER_WEB
-		if (record && effects.result) {
+		if (!party_mode && record && effects.result) {
 			EM_ASM({ Module.netplay?.recordResult?.(); });
 		}
 #endif
@@ -587,6 +605,7 @@ struct MapWorld {
 	std::map<int, Projection> projections;
 	std::deque<Effects> pending;
 	std::vector<Sprite_Picture::NetplayPose> opening_pictures;
+	bool party_mode = false;
 	bool stopping = false;
 	bool pending_signal = false;
 	const int seat;
@@ -865,7 +884,7 @@ struct Match {
 
 	~Match() {
 #ifdef PLAYER_WEB
-		if (!input_stream) EM_ASM({ Module.netplay?.endMatch?.('match_end'); });
+		if (!input_stream && !party) EM_ASM({ Module.netplay?.endMatch?.('match_end'); });
 #endif
 	}
 
@@ -892,6 +911,10 @@ struct Match {
 #endif
 	MapWorld world;
 	Game_Netplay::Rollback<MapWorld> timeline;
+	std::optional<Game_Netplay::PartyTimeline<MapWorld>> party;
+	std::unique_ptr<MapWorld::Snapshot> party_initial;
+
+	int VisibleFrame() const { return party ? party->VisibleFrame() : timeline.VisibleFrame(); }
 };
 
 std::unique_ptr<Match> match;
@@ -914,6 +937,17 @@ void SeedRng(uint32_t seed) {
 	Rand::GetRNG().seed(seed);
 }
 
+int Buttons(bool signal) {
+	return (Input::IsPressed(Input::LEFT) ? 1 : 0) |
+		(Input::IsPressed(Input::RIGHT) ? 2 : 0) |
+		(Input::IsPressed(Input::UP) ? 4 : 0) |
+		(Input::IsPressed(Input::DOWN) ? 8 : 0) |
+		(Input::IsPressed(Input::DECISION) ? 16 : 0) |
+		(Input::IsPressed(Input::CANCEL) ? 32 : 0) |
+		(Input::IsPressed(Input::SHIFT) ? 64 : 0) |
+		(signal ? confirmed_signal_bit : 0);
+}
+
 int ReadTransportState() {
 #ifdef PLAYER_WEB
 	return EM_ASM_INT({ return Module.netplay?.state() ?? 0; });
@@ -922,6 +956,125 @@ int ReadTransportState() {
 #endif
 }
 
+struct PartyPort {
+	static constexpr auto Get = NetplayParty::Get;
+	static constexpr auto Ready = NetplayParty::Ready;
+	static constexpr auto IsReady = NetplayParty::IsReady;
+	static constexpr auto Reset = NetplayParty::Reset;
+	static constexpr auto Send = NetplayParty::Send;
+	static constexpr auto Receive = NetplayParty::Receive;
+	static constexpr auto Zone = NetplayParty::Zone;
+	static constexpr auto Pose = NetplayParty::Pose;
+	static constexpr auto Position = NetplayParty::Position;
+	static constexpr auto CompareExchange = NetplayParty::CompareExchange;
+	static constexpr auto Shared = NetplayParty::Shared;
+
+	void Close() {
+		if (match && match->party) match.reset();
+		NetplayParty::Close();
+		Player::game_config.netplay_party_active = false;
+	}
+
+	void Open(int room, int kind, int mode, int minimum, int maximum, int role, int rules) {
+		if (!match && ReadTransportState() <= 0 && Get("available")) {
+			NetplayParty::Open(room, kind, mode, minimum, maximum, role, rules);
+			Player::game_config.netplay_party_active = true;
+		}
+	}
+
+	bool Launch() {
+		if (Get("phase") != 2 || !Get("host") || Get("mode") == 2) return false;
+		NetplayParty::Launch();
+		return true;
+	}
+
+	bool Begin() {
+		if (match || Get("phase") != 3) return false;
+		const int count = Get("count"), seat = Get("self") - 1;
+		const int id = Get("match"), seed = Get("seed"), mode = Get("mode");
+		if (count < 1 || seat < -1 || seat >= count || id <= 0 || seed <= 0 ||
+				mode < 0 || mode > 1 || (seat < 0) != (Get("role") != 0)) return false;
+		ClearPreparation();
+		match = std::make_unique<Match>(id, seed, seat, false, 1);
+		match->world.party_mode = true;
+		match->party.emplace(match->world, seat, count, mode == 1);
+		NetplayParty::Loaded(match->map_id);
+		return true;
+	}
+};
+
+void AbortParty(bool disconnect) {
+	// Never return to the regular event interpreter on a speculative branch.
+	if (match->party_initial) match->world.Restore(std::move(*match->party_initial));
+	match.reset();
+	if (disconnect) NetplayParty::Abort(8);
+}
+
+void UpdateParty() {
+	const int phase = NetplayParty::Get("phase");
+	if (phase == 3 && NetplayParty::Get("match") == match->id) return;
+	if (phase != 4 || NetplayParty::Get("match") != match->id) {
+		AbortParty(false);
+		return;
+	}
+	if (!match->started) {
+		match->party_initial = std::make_unique<MapWorld::Snapshot>(match->world.Capture());
+		SeedRng(static_cast<uint32_t>(match->seed));
+		match->started = true;
+	}
+	auto& timeline = *match->party;
+	auto& world = match->world;
+	std::array<int, 3> packet;
+	// Bound work per tick even when a late viewer has many buffered rows.
+	for (int received = 0; received < 4096 &&
+			NetplayParty::TakeFrame(timeline.ConfirmedFrame() + 120, packet); ++received) {
+		if (packet[0] < 1 || !timeline.Receive(packet[0] - 1, packet[1], packet[2])) {
+			AbortParty(true);
+			return;
+		}
+	}
+	if (match->seat >= 0 && !NetplayParty::Get("recovering")) {
+		const int keys = Buttons(world.pending_signal);
+		if (auto index = timeline.QueueLocal(keys)) {
+			world.pending_signal = false;
+#ifdef PLAYER_WEB
+			const int buttons = keys & (confirmed_signal_bit - 1);
+			if (buttons != match->last_buttons && !match->changed_input_frame)
+				match->changed_input_frame = *index + 1;
+			match->last_buttons = buttons;
+#endif
+			NetplayParty::Input(*index, keys);
+		}
+	}
+	world.Pace(timeline.VisibleFrame() + 1, timeline.ConfirmedFrame());
+	world.Present(true, false);
+	if (!timeline.Update(Game_Clock::GetFrame())) {
+		AbortParty(true);
+		return;
+	}
+	// Catch up live viewers only. A replay plays at its original rate.
+	if (match->seat < 0 && NetplayParty::Get("role") == 1) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+		for (int n = 0; n < 4 && !world.stopping &&
+				timeline.ReceivedFrame() - timeline.VisibleFrame() > 8 &&
+				std::chrono::steady_clock::now() < deadline; ++n) {
+			world.Present(false, false);
+			if (!timeline.Update(Game_Clock::GetFrame())) {
+				AbortParty(true);
+				return;
+			}
+		}
+	}
+	if (match->seat < 0 && !world.stopping) {
+		const int end = NetplayParty::Get("endFrame");
+		if (end >= 0 && timeline.ConfirmedFrame() >= end) {
+			AbortParty(true);
+			return;
+		}
+	}
+	world.PreviewMotion(timeline);
+	world.PresentContinuations();
+}
 #endif
 
 }
@@ -934,6 +1087,29 @@ void Game_Netplay::Command(std::string_view comment) {
 	std::istringstream args{std::string(comment)};
 	std::string prefix, command;
 	args >> prefix >> command;
+	if (command == "party") {
+#ifdef PLAYER_NETPLAY
+		if ((frame && !frame->party) || (match && !match->party)) return;
+		auto& vars = *Main_Data::game_variables;
+		PartyPort port;
+		PartyCommand(args, vars, [&](int id, int value) {
+			if (vars.Get(id) != value) {
+				vars.Set(id, value);
+				Game_Map::SetNeedRefreshForVarChange(id);
+			}
+		}, port, frame ? frame->party : nullptr);
+#else
+		std::string operation;
+		int target;
+		if (args >> operation >> target && operation == "capabilities" &&
+				Main_Data::game_variables->IsValid(target)) {
+			Main_Data::game_variables->Set(target, 0);
+			Game_Map::SetNeedRefreshForVarChange(target);
+		}
+#endif
+		return;
+	}
+	if ((frame && frame->party) || (Player::game_config.netplay_party_active && command != "close")) return;
 	if (command == "close" && !frame) {
 		Close();
 		return;
@@ -1344,6 +1520,8 @@ void Game_Netplay::Command(std::string_view comment) {
 void Game_Netplay::Close() {
 	Game_ManiacJs::TakeSession();
 #ifdef PLAYER_NETPLAY
+	NetplayParty::Close();
+	Player::game_config.netplay_party_active = false;
 	const bool local = prepare_local || (match && match->input_stream);
 #ifdef PLAYER_WEB
 	if (!local) EM_ASM({ Module.netplay?.endMatch?.('closed'); });
@@ -1379,7 +1557,8 @@ bool Game_Netplay::TakeLocalInputChange() {
 #ifdef PLAYER_WEB
 	// Project reads the current visible frame on the upcoming map tick.
 	// Waiting for that frame avoids drawing the old pose on key-down.
-	if (match && match->changed_input_frame && match->timeline.VisibleFrame() >= match->changed_input_frame) {
+	if (match && match->changed_input_frame &&
+			match->VisibleFrame() + (match->party ? 1 : 0) >= match->changed_input_frame) {
 		match->changed_input_frame = 0;
 		return true;
 	}
@@ -1427,7 +1606,8 @@ void Game_Netplay::CompleteTerminalPresentation() {
 
 bool Game_Netplay::WaitingForInput() {
 #ifdef PLAYER_NETPLAY
-	return match && match->stall_exit && !match->world.stopping && match->timeline.WaitingForInput();
+	return match && !match->world.stopping &&
+		(match->party ? match->party->WaitingForInput() : match->stall_exit && match->timeline.WaitingForInput());
 #else
 	return false;
 #endif
@@ -1583,10 +1763,22 @@ bool Game_Netplay::UpdateMap() {
 		return true;
 	}
 	if (match->world.stopping) {
+		if (match->party) {
+			const int phase = NetplayParty::Get("phase");
+			if (phase == 4) return true;
+			if (phase != 5 || NetplayParty::Get("match") != match->id) {
+				AbortParty(false);
+				return true;
+			}
+		}
 		if (!match->terminal_presentation_pending) {
 			match->terminal_presentation_pending = match->world.Present();
-			match->world.Project(match->world.pending.size());
+			if (!match->party) match->world.Project(match->world.pending.size());
 		}
+		return true;
+	}
+	if (match->party) {
+		UpdateParty();
 		return true;
 	}
 	if (ReadTransportState() != match->seat + 3) {
@@ -1674,14 +1866,7 @@ bool Game_Netplay::UpdateMap() {
 		match->world.Project(match->world.pending.size());
 		return true;
 	}
-	const int input = (Input::IsPressed(Input::LEFT) ? 1 : 0) |
-		(Input::IsPressed(Input::RIGHT) ? 2 : 0) |
-		(Input::IsPressed(Input::UP) ? 4 : 0) |
-		(Input::IsPressed(Input::DOWN) ? 8 : 0) |
-		(Input::IsPressed(Input::DECISION) ? 16 : 0) |
-		(Input::IsPressed(Input::CANCEL) ? 32 : 0) |
-		(Input::IsPressed(Input::SHIFT) ? 64 : 0) |
-		(match->world.pending_signal ? confirmed_signal_bit : 0);
+	const int input = Buttons(match->world.pending_signal);
 	if (auto index = match->timeline.QueueLocal(input)) {
 		match->world.pending_signal = false;
 #ifdef PLAYER_WEB
@@ -1877,7 +2062,7 @@ void Game_Netplay::RecordPictureDraw(int id, int x, int y, bool immediate) {
 		world.drawn_pictures.insert_or_assign(id, std::pair{x, y});
 		const auto view = world.picture_transforms.find(id);
 		if (immediate && view != world.picture_transforms.end() && view->second.unseen_fallback)
-			world.immediate_draws.insert_or_assign(id, match->timeline.VisibleFrame());
+			world.immediate_draws.insert_or_assign(id, match->VisibleFrame());
 	}
 #else
 	(void)id;

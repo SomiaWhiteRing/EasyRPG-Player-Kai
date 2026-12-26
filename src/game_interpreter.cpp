@@ -3018,7 +3018,8 @@ std::optional<bool> Game_Interpreter::HandleDestinyScript(const lcf::rpg::EventC
 }
 
 bool Game_Interpreter::CommandComment(const lcf::rpg::EventCommand &com) {
-	if (Player::game_config.netplay_enabled && StartsWith(com.string, "@netplay ")) {
+	if (StartsWith(com.string, "@netplay ") && (Player::game_config.netplay_enabled ||
+			(Player::game_config.netplay_party_allowed && StartsWith(com.string, "@netplay party ")))) {
 		Game_Netplay::Command(ToString(com.string));
 		return true;
 	}

@@ -40,6 +40,10 @@ struct Game_ConfigGame {
 	StringConfigParam engine_path{ "Engine Path", "Sets the executable to be used by the engine auto-detection", "Game", "EnginePath", std::string() };
 	BoolConfigParam fake_resolution{ "Fake Metrics", "Makes games run on higher resolutions (with some success)", "Game", "FakeResolution", false };
 	bool netplay_enabled = false;
+	// An explicit opt-out also disables the editor-only party commands.
+	bool netplay_party_allowed = true;
+	bool netplay_party_active = false;
+	bool NetplayActive() const { return netplay_enabled || netplay_party_active; }
 	BoolConfigParam patch_easyrpg{ "EasyRPG", "EasyRPG Engine Extensions", "Patch", "EasyRPG", false };
 	BoolConfigParam patch_destiny{ "Destiny Patch", "", "Patch", "Destiny", false };
 	BoolConfigParam patch_dynrpg{ "DynRPG", "", "Patch", "DynRPG", false };

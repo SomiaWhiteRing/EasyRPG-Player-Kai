@@ -16,7 +16,7 @@ namespace lcf::rpg {
 }
 
 namespace Game_Netplay {
-	// Called only for an explicitly enabled project.
+	// Legacy commands require project opt-in. Party comments can opt in directly.
 	void Command(std::string_view comment);
 	void SetOutcome(std::string outcome);
 	void Close();

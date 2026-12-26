@@ -229,6 +229,7 @@ void Game_ConfigGame::LoadFromStream(Filesystem_Stream::InputStream& is) {
 	engine_path.FromIni(ini);
 	fake_resolution.FromIni(ini);
 	netplay_enabled = ini.GetBoolean("Netplay", "Enabled", false);
+	netplay_party_allowed = ini.GetBoolean("Netplay", "Enabled", true);
 
 	if (patch_easyrpg.FromIni(ini)) {
 		patch_override = true;
