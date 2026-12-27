@@ -1138,6 +1138,15 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
         const url = new URL(data.url);
         if (url.protocol === 'https:' || url.protocol === 'http:') window.open(url.href, '_blank', 'noopener,noreferrer');
       } catch { /* Invalid game-supplied URL. */ }
+    } else if (data.type === 'party-endpoint') {
+      try {
+        const url = await options.refreshPartyEndpoint(data.space);
+        data.port.postMessage(typeof url === 'string' ? url : null);
+      } catch {
+        data.port.postMessage(null);
+      } finally {
+        data.port.close();
+      }
     } else if (data.type === 'netplay-rtc') {
       // A new direct probe must not close a live input-only direct path.
       const path = data.round === undefined ? 'legacy' : data.round + ':' + data.path;
@@ -1476,6 +1485,7 @@ window.createEasyRpgPlayer = async function createEasyRpgPlayer(options) {
       observe: typeof options.onEvent === 'function',
       workId: options.workId, sampleRate: context.sampleRate, wasmModule, runtimeData, arguments: options.arguments || [],
       netplayEndpoint: options.netplayEndpoint, netplaySpaces: options.netplaySpaces, recordingMaps: options.recordingMaps,
+      refreshPartyEndpoint: typeof options.refreshPartyEndpoint === 'function',
       gameServices: options.gameServices ?? (options.netplayEndpoint ? 'game-services.js' : undefined),
       netplayRtc: typeof RTCPeerConnection === 'function' &&
         typeof RTCPeerConnection.prototype.createDataChannel === 'function',

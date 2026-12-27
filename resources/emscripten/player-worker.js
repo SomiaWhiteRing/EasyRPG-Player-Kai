@@ -1192,7 +1192,7 @@ function projectLegacyStart(first, second, rounds, blind) {
 
 // Independent of the paired transport. A legacy endpoint must reject the JSON
 // handshake before seating anyone, even if it ignores the kaiParty query.
-function createPartyNetplay(endpoint, rtcSupported = false) {
+function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
   if (!endpoint || typeof WebSocket !== 'function') return;
   let base;
   try { base = new URL(endpoint); } catch { return; }
@@ -1201,6 +1201,29 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
   if (!['ws:', 'wss:'].includes(base.protocol)) return;
   base.searchParams.set('kaiParty', '1');
   base.searchParams.set('roomAccess', '1');
+
+  // Only the authenticated host can renew a ticket. Never send a resume
+  // token or a pending write to a different service or work.
+  let renewing;
+  function ticketScope(path) {
+    const ticket = /^(.*\/identity\/)([\w-]+)\.[\w-]+\/$/.exec(path);
+    if (!ticket) throw new Error('Missing party ticket');
+    // Compare the host's grants, excluding expiry. The server verifies the signature.
+    const [user, room, access, , team, rules] = JSON.parse(atob(ticket[2].replace(/-/g, '+').replace(/_/g, '/')));
+    return JSON.stringify([ticket[1], user, room, access, team, rules]);
+  }
+  function renew() {
+    if (!renewing) renewing = refresh().then(value => {
+      const url = new URL(value);
+      if (url.protocol === 'https:') url.protocol = 'wss:';
+      if (url.protocol === 'http:') url.protocol = 'ws:';
+      if (url.origin !== base.origin || url.username || url.password ||
+          ticketScope(base.pathname) !== ticketScope(url.pathname)) return false;
+      base.pathname = url.pathname;
+      return true;
+    }).catch(() => false).finally(() => { renewing = undefined; });
+    return renewing;
+  }
 
   const integer = (n, lo = 0, hi = 2147483647) => Number.isInteger(n) && n >= lo && n <= hi;
   const value = n => integer(n, -2147483648);
@@ -1632,8 +1655,16 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
     if (now >= deadline) return close(9);
     timer = setTimeout(connect, Math.min(300, deadline - now));
   }
-  function connect() {
+  async function connect() {
     if (state.recovering && performance.now() >= deadline) return close(9);
+    if (refresh) {
+      const opening = state;
+      const ok = await renew();
+      if (opening !== state) return;
+      if (!ok) return state.recovering ? disconnected() : close(9);
+      if (state.recovering && performance.now() >= deadline) return close(9);
+      address.pathname = base.pathname + address.pathname.split('/').pop();
+    }
     let current;
     try { current = socket = new WebSocket(address); } catch { return disconnected(); }
     lastMessage = performance.now();
@@ -1753,19 +1784,19 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
     command, query,
     shared: key => shared.get(key) ?? 0,
   };
-  v2 = api.v2 = createDomainClient(base,api);
+  v2 = api.v2 = createDomainClient(base,api,refresh && renew);
   return api;
 }
 
-function createKaiParty(endpoint, rtcSupported) {
-  return createPartyNetplay(endpoint,rtcSupported) ?? {
+function createKaiParty(endpoint, rtcSupported, refresh) {
+  return createPartyNetplay(endpoint,rtcSupported,refresh) ?? {
     v2:createDomainClient(null,null), get:() => 0, close() {}
   };
 }
 
 // V2 runs separate, bounded channels. The event interpreter owns the only
 // reference to its request ID. No global "last reply" is used for new games.
-function createDomainClient(base, match) {
+function createDomainClient(base, match, renew) {
   const requests = new Map(), channels = new Map(), uncertain = new Map();
   // When a page changes while waiting, discard its variable destinations.
   // Retain a short-lived receipt only. Repeating the same operation in a
@@ -1917,12 +1948,13 @@ function createDomainClient(base, match) {
     const start = openings.has(name);
     const job = requests.get(id);
     if (!job || job.deadline <= clock()) return [-9];
-    let c = channels.get(scope);
-    if (c && c.room !== room) return [-6];
-    if (!c) {
+    if (!channels.has(scope)) {
       if (!start && scope !== 'records' && !check) return [-6];
-      c = channel(scope,room);
+      if (renew && !await renew()) return [-9];
+      if (requests.get(id) !== job || job.result || job.deadline <= clock()) return [-9];
     }
+    const c = channels.get(scope) ?? channel(scope,room);
+    if (c.room !== room) return [-6];
     if (start && (c.joined || c.joining)) return [-6];
     if (start) c.joining = true;
     job.channel = c;
@@ -3583,6 +3615,17 @@ self.onmessage = async ({data}) => {
         new URL(`${engineName}.js`, data.runtimeBase).href);
       const storage = self.openPlayerStorage(data.storage);
       checkpointWorker = createReplayCheckpoints(data);
+      const refreshParty = space => data.refreshPartyEndpoint ? () => new Promise(resolve => {
+        const {port1, port2} = new MessageChannel();
+        const finish = value => {
+          clearTimeout(timer);
+          port1.close();
+          resolve(value);
+        };
+        const timer = setTimeout(() => finish(null), 3000);
+        port1.onmessage = event => finish(event.data);
+        postMessage({type: 'party-endpoint', space, port: port2}, [port2]);
+      }) : undefined;
       const switchSpace = space => {
         if (!Object.hasOwn(data.netplaySpaces ?? {}, space) || !engine?.netplay || engine.netplay.state() > 0 || engine.party?.get('phase') > 0 || engine.party?.v2?.active()) return false;
         const next = createNetplay(data.netplaySpaces[space], data.netplayRtc, data.runtimeBase, data.recordingMaps);
@@ -3593,7 +3636,7 @@ self.onmessage = async ({data}) => {
         engine.netplay = next;
         engine.party?.v2?.reset();
         engine.party?.close();
-        engine.party = createKaiParty(data.netplaySpaces[space], data.netplayRtc);
+        engine.party = createKaiParty(data.netplaySpaces[space], data.netplayRtc, refreshParty(space));
         return true;
       };
       videoExportService = createVideoExportService(data, createGameServices(data.gameServices, data.workId, data.runtimeBase, switchSpace));
@@ -3610,7 +3653,7 @@ self.onmessage = async ({data}) => {
         readGameFile: storage?.read,
         mountSaves: storage && ((FS, paths) => storage.mountSaves(FS, paths, writeStorage)),
         movieSource: storage?.movieSource,
-        party: createKaiParty(data.netplayEndpoint, data.netplayRtc),
+        party: createKaiParty(data.netplayEndpoint, data.netplayRtc, refreshParty(null)),
         netplay: createNetplay(data.netplayEndpoint, data.netplayRtc, data.runtimeBase, data.recordingMaps),
         gameServices: videoExportService,
         observeInputCheckpoint: observe ? (frame, digest) =>

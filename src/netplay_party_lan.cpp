@@ -748,6 +748,7 @@ struct Slot {
 	std::string_view waiting{};
 	Values inputs{};
 	int generation = 0;
+	Clock::time_point started{};
 
 	void Clear() { id = 0; waiting = {}; }
 	void Stop() {
@@ -756,6 +757,7 @@ struct Slot {
 	}
 	bool Start(int request, std::string_view name, const Values& args, Values& out) {
 		id = request;
+		started = Clock::now();
 		waiting = name;
 		inputs = args;
 		generation = s.generation;
@@ -809,7 +811,18 @@ struct Native {
 		const auto verb = name.substr(split + 1);
 		const auto answer = [&](int status) { out[0] = status; return true; };
 		if (domain == "sys") {
-			if (verb == "check") return answer(-11);
+			if (verb == "check") {
+				// A timed-out write still owns its original slot. Never send it twice.
+				for (auto* pending : {&map, &desk}) {
+					if (!pending->id || pending->id != v[0]) continue;
+					if (pending->s.phase >= 2 && pending->Poll(out)) return true;
+					if (pending->s.phase >= 2 && Clock::now() - pending->started < 20s)
+						return answer(-11);
+					pending->Stop();
+					break;
+				}
+				return answer(-7);
+			}
 			return answer(Available() && (verb == "has lock" || verb == "has roll" ||
 				verb == "has table" || verb == "has map"));
 		}
