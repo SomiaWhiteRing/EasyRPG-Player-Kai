@@ -1229,6 +1229,7 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
   const value = n => integer(n, -2147483648);
   let socket, timer, address, join, state, token, ready, lastMessage, deadline;
   let lastFinish, end, pull, live, received, complete, missing, pending, firstPending, queued, sent;
+  let watchResume = false;
   let v2;
   let nextPolicy = 0, policy = 0, routes;
   const releaseRoutes = () => {
@@ -1419,7 +1420,7 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
     releaseRoutes();
     state.direct = state.via_rtc = 0;
     lastFinish = end = undefined;
-    live = pull = false;
+    live = pull = watchResume = false;
     complete = queued = sent = 0;
     received = [];
     pending = new Map();
@@ -1498,6 +1499,14 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
     if (!integer(phase, 2, 5) || !integer(count, 1, 262144) || !integer(self, 0, count) ||
         (join.role === 0) !== (self > 0) || mode !== join.mode ||
         (phase >= 3 && (!integer(match, 1, 999999) || !integer(seed, 1, 999999)))) return close(5);
+    if (state.role === 1 && state.recovering) {
+      // Never reset the viewer onto a new match. Keep already enqueued
+      // inputs and pull only rows after the last complete network row.
+      if (phase < 4 || match !== state.match || seed !== state.seed || count !== state.count ||
+          packet.map !== state.map || packet.watchCursor !== complete) return close(7);
+      state.recovering = 0;
+      live = pull = false;
+    }
     if (packet.endFrame !== undefined) {
       if (!integer(packet.endFrame, 0, 215999)) return close(5);
       // A viewer which stopped too early will never drain another history page.
@@ -1533,6 +1542,7 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
     if (join.op === 'match2') {
       if (packet.v2 !== 1 || !integer(packet.delay,0,8) || !integer(packet.window,0,8) ||
           !integer(packet.audience,0,512) || !integer(packet.min,1) || !integer(packet.max,1)) return close(3);
+      if (state.role === 1 && phase === 4) watchResume = integer(packet.watchCursor);
       for (const key of ['rules','min','max','delay','window','audience']) state[key] = packet[key];
     }
     if (packet.token) token = packet.token;
@@ -1646,7 +1656,7 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
   function disconnected() {
     detach(false);
     if (state.phase === 5 || end) return;
-    if (state.phase !== 4 || !token || state.role) return close(state.error || 9);
+    if (state.phase !== 4 || (state.role ? !watchResume : !token)) return close(state.error || 9);
     const now = performance.now();
     if (!state.recovering) {
       deadline = now + 10000;
@@ -1670,6 +1680,10 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
     lastMessage = performance.now();
     current.onopen = () => {
       if (current !== socket) return;
+      if (state.recovering && state.role === 1) {
+        send({...join, watchCursor: complete, match: state.match, seed: state.seed, map: state.map});
+        return;
+      }
       send(state.recovering ? {op: join.op === 'match2' ? 'resume2' : 'resume', token, match: state.match,
         ...(join.op === 'match2' && {mode:join.mode}), frame: complete} : join);
     };
