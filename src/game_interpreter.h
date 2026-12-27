@@ -25,6 +25,7 @@
 #include <vector>
 #include "async_handler.h"
 #include "game_character.h"
+#include "game_netplay.h"
 #include "game_actor.h"
 #include "game_interpreter_shared.h"
 #include <lcf/dbarray.h>
@@ -406,6 +407,7 @@ protected:
 
 	lcf::rpg::SaveEventExecState _state;
 	KeyInputState _keyinput;
+	Game_Netplay::V2::Event netplay_event;
 	AsyncOp _async_op = {};
 	std::shared_ptr<ManiacTextPicture::Operation> maniac_text_picture_pending;
 	std::optional<lcf::rpg::EventCommand> maniac_generated_command_pending;

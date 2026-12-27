@@ -16,6 +16,22 @@ namespace lcf::rpg {
 }
 
 namespace Game_Netplay {
+	namespace V2 {
+		// The command cursor advances before the interpreter sleeps. Saving a game
+		// cannot reissue a write on load. Only live event instances own reply slots.
+		struct Event {
+			int pending = 0;
+			int uncertain = 0;
+			int fault = 0;
+		};
+
+		bool IsCommand(std::string_view comment);
+		bool Execute(Event& event, std::string_view comment);
+		bool Resume(Event& event);
+		void Cancel(Event& event);
+		void Pump();
+	}
+
 	// Legacy commands require project opt-in. Party comments can opt in directly.
 	void Command(std::string_view comment);
 	void SetOutcome(std::string outcome);

@@ -1,0 +1,137 @@
+command	kind	read	write
+build arena	Wait	宽 高 出生横坐标 出生纵坐标	状态
+build attr	Wait	怪物号 属性号 值	状态
+build cancel	Wait	-	状态
+build instance	Wait	模板号 队伍上限	状态
+build key	Wait	共享键	状态
+build patrol	Wait	怪物号 半径 每步秒数	状态
+build personal	Wait	宝箱号 横坐标 纵坐标 奖励数	状态
+build prize	Wait	怪物号 奖励数	状态
+build publish	Wait	-	状态
+build shared	Wait	宝箱号 横坐标 纵坐标 奖励数	状态
+build spawn	Wait	怪物号 横坐标 纵坐标 体力 复活秒数	状态
+build start	Wait	世界号 规则版 房间上限	状态
+build team	Wait	宝箱号 横坐标 纵坐标 奖励数	状态
+build temp	Wait	房号 规则版 房间上限	状态
+build timer	Wait	时钟号 周期秒数 每次增量	状态
+build zone	Wait	分区 区上限	状态
+frame active	Frame	-	有效
+frame cancel	Frame	席号	按下
+frame count	Frame	-	人数
+frame down	Frame	席号	按下
+frame finish	Frame	结果	-
+frame index	Frame	-	帧号
+frame input	Frame	席号	按键组合 来源
+frame known	Frame	-	已确认
+frame left	Frame	席号	按下
+frame ok	Frame	席号	按下
+frame pulse	Frame	席号	按下
+frame right	Frame	席号	按下
+frame shift	Frame	席号	按下
+frame signal	Frame	是否发出	-
+frame up	Frame	席号	按下
+ghost begin	Local	赛道 版本	成功
+ghost clear	Local	-	成功
+ghost discard	Local	-	成功
+ghost find	Wait	赛道 版本 游标	状态 记录号 末帧
+ghost load	Wait	赛道 版本 记录号	状态 末帧
+ghost point	Read	帧号	有效 采样帧 横坐标 纵坐标 朝向
+ghost publish	Wait	-	状态 记录号
+ghost sample	Local	帧号 横坐标 纵坐标 朝向	成功
+lock create	Wait	房号 最少 最多 规则版	状态
+lock delay	Wait	输入延迟帧	状态
+lock join	Wait	房号 最少 最多 规则版	状态
+lock open	Wait	房号 最少 最多 规则版	状态
+lock replay	Wait	房号 规则版	状态
+lock watch	Wait	房号 规则版	状态
+map cas	Wait	键 预期值 新值	状态 已写入 当前值
+map crowd	Read	-	同区人数 区上限 全房上限
+map enter	Wait	频道 版本 房间上限 分区 区上限	状态
+map get	Read	键	值
+map go	Wait	分区 区上限	状态
+map hear	Take	-	有消息 发送席 消息
+map info	Read	-	本人席号 房间人数 同区人数 分区 名单版本
+map leave	Wait	-	状态
+map other	Read	席号	可见 横坐标 纵坐标 朝向
+map pose	Stream	横坐标 纵坐标 朝向	-
+map say	Stream	消息	-
+map tell	Stream	目标席 消息	-
+match again	Wait	-	状态
+match audience	Wait	观众上限	状态
+match info	Read	-	席号 玩家数 房主 身份 规则版
+match leave	Wait	-	状态
+match loaded	Wait	-	状态
+match phase	Read	-	阶段
+match ready	Wait	是否准备	状态
+match ready_at	Read	席号	已准备
+match recovery	Read	-	正在恢复 剩余秒数
+match result	Read	-	已确认 结果 终局帧
+match rules	Read	-	最少 最多 延迟帧 预测窗 观众上限
+match start	Wait	-	状态
+notes erase	Wait	板号 版本 留言号	状态
+notes flag	Wait	板号 版本 留言号	状态
+notes post	Wait	板号 版本 句型 词甲 词乙	状态
+notes read	Wait	板号 版本 游标	状态 留言号 句型
+notes words	Wait	板号 版本 留言号	状态 词甲 词乙
+raid cas	Wait	键 预期值 新值	状态 已写入 当前值
+raid enter	Wait	模板号	状态 实例号
+raid get	Wait	键	状态 值
+raid info	Read	-	在副本 实例号 模板号 队员数
+raid leave	Wait	-	状态
+rank mine	Wait	榜号 赛季	状态 有记录 个人最高 名次
+rank read	Wait	榜号 赛季 名次	状态 有记录 分数
+rank submit	Wait	榜号 赛季 分数	状态 个人最高 名次
+roll create	Wait	房号 最少 最多 规则版	状态
+roll hybrid	Local	-	成功
+roll join	Wait	房号 最少 最多 规则版	状态
+roll open	Wait	房号 最少 最多 规则版	状态
+roll relay	Local	-	成功
+roll replay	Wait	房号 规则版	状态
+roll routes	Read	-	直连峰值 抢先输入数
+roll watch	Wait	房号 规则版	状态
+roll window	Wait	最多预测帧	状态
+sys check	Wait	-	状态
+sys fault	Read	-	故障
+sys has build	Read	-	支持
+sys has ghost	Read	-	支持
+sys has lock	Read	-	支持
+sys has map	Read	-	支持
+sys has notes	Read	-	支持
+sys has raid	Read	-	支持
+sys has rank	Read	-	支持
+sys has roll	Read	-	支持
+sys has table	Read	-	支持
+sys has world	Read	-	支持
+sys version	Read	-	语法版本
+table ask	Take	-	轮号 行动席 行动码 附值
+table auto	Wait	每步秒数 最小行动码 最大行动码	状态
+table create	Wait	桌号 最少 最多 规则版	状态
+table end	Wait	-	状态
+table event	Take	-	轮号 行动席 行动码 附值 结果 结论
+table host	Wait	每步秒数 最小行动码 最大行动码	状态
+table info	Read	-	本人席号 入座数 桌主 已开轮
+table join	Wait	桌号 最少 最多 规则版	状态
+table judge	Wait	轮号 允许 结果	状态
+table leave	Wait	-	状态
+table open	Wait	桌号 最少 最多 规则版	状态
+table play	Wait	轮号 行动码 附值	状态
+table turn	Read	-	轮号 行动席 剩余秒数
+world attr	Read	实体号 属性号	值
+world cas	Wait	键 预期值 新值	状态 已写入 当前值
+world clock	Read	时钟号	累计值 次数
+world enter	Wait	世界号 规则版 分区	状态
+world entity	Read	实体号	版本 横坐标 纵坐标 朝向 体力
+world get	Wait	键	状态 值
+world go	Wait	分区	状态
+world hit	Wait	怪物号	状态 剩余体力 本次奖励
+world info	Read	-	角色号 队号 全服在线 同区人数 分区
+world leave	Wait	-	状态
+world loot	Wait	宝箱号	状态 本次到账 余额
+world opened	Wait	宝箱号	状态 已领
+world persistent	Read	-	是否持久
+world smooth	Read	实体号 插值毫秒	可见 横像素 纵像素 朝向
+world step	Wait	横向增量 纵向增量	状态 横坐标 纵坐标
+world visit	Wait	房号 规则版 分区	状态
+world wallet	Wait	-	状态 余额
+world who	Read	同区序号	有效 角色号
+world zone	Read	-	同区人数 上限 分区 区版本

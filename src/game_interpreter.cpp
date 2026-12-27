@@ -139,11 +139,13 @@ Game_Interpreter::Game_Interpreter(bool _main_flag) {
 }
 
 Game_Interpreter::~Game_Interpreter() {
+	Game_Netplay::V2::Cancel(netplay_event);
 	if (maniac_text_picture_pending) maniac_text_picture_pending->Cancel();
 }
 
 // Clear.
 void Game_Interpreter::Clear() {
+	Game_Netplay::V2::Cancel(netplay_event);
 	if (maniac_text_picture_pending) maniac_text_picture_pending->Cancel();
 	maniac_text_picture_pending.reset();
 	maniac_generated_command_pending.reset();
@@ -485,6 +487,10 @@ void Game_Interpreter::Update(bool reset_loop_count) {
 		return;
 	}
 
+	// Network requests yield just this interpreter, not map updates or other
+	// parallel events. Their program counter already points to the next line.
+	if (netplay_event.pending && !Game_Netplay::V2::Resume(netplay_event)) return;
+
 	while (loop_count < loop_limit) {
 		// If something is calling a menu, we're allowed to execute only 1 command per interpreter. So we pass through if loop_count == 0, and stop at 1 or greater.
 		// RPG_RT compatible behavior.
@@ -649,6 +655,7 @@ void Game_Interpreter::Update(bool reset_loop_count) {
 		if (index_before_exec == frame->current_command) {
 			frame->current_command++;
 		}
+		if (netplay_event.pending) break;
 	}
 
 	if (_async_op.GetType() == AsyncOp::eYieldRepeat) {
@@ -1207,6 +1214,7 @@ bool Game_Interpreter::OnFinishStackFrame() {
 
 	int event_id = frame.event_id;
 
+	if (is_base_frame && main_flag) Game_Netplay::V2::Cancel(netplay_event);
 	if (is_base_frame && event_id > 0) {
 		Game_Event* evnt = Game_Map::GetEvent(event_id);
 		if (!evnt) {
@@ -3018,10 +3026,26 @@ std::optional<bool> Game_Interpreter::HandleDestinyScript(const lcf::rpg::EventC
 }
 
 bool Game_Interpreter::CommandComment(const lcf::rpg::EventCommand &com) {
-	if (StartsWith(com.string, "@netplay ") && (Player::game_config.netplay_enabled ||
-			(Player::game_config.netplay_party_allowed && StartsWith(com.string, "@netplay party ")))) {
-		Game_Netplay::Command(ToString(com.string));
-		return true;
+	if (StartsWith(com.string, "@netplay ")) {
+		const std::string_view line = com.string;
+		if (Player::game_config.netplay_party_allowed && Game_Netplay::V2::IsCommand(line)) {
+			const int previous = netplay_event.fault;
+			if (!Game_Netplay::V2::Execute(netplay_event, line)) {
+				if (previous != netplay_event.fault && Player::debug_flag) {
+					Output::Warning("Netplay {} on map {}, event {}, line {}", netplay_event.fault,
+						Game_Map::GetMapId(), GetCurrentEventId(), GetFrame().current_command + 1);
+				}
+				// A malformed command must not let stale reply variables drive
+				// the success branch. No other interpreter is stopped.
+				GetFrame().current_command = static_cast<int>(GetFrame().commands.size());
+			}
+			return true;
+		}
+		if (Player::game_config.netplay_enabled ||
+				(Player::game_config.netplay_party_allowed && StartsWith(com.string, "@netplay party "))) {
+			Game_Netplay::Command(line);
+			return true;
+		}
 	}
 	if (auto handled = HandleDynRpgScript(com); handled.has_value()) {
 		return *handled;
@@ -3034,6 +3058,7 @@ bool Game_Interpreter::CommandComment(const lcf::rpg::EventCommand &com) {
 }
 
 void Game_Interpreter::EndEventProcessing() {
+	Game_Netplay::V2::Cancel(netplay_event);
 	auto& frame = GetFrame();
 	const auto& list = frame.commands;
 	auto& index = frame.current_command;

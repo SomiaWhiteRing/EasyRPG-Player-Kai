@@ -18,8 +18,10 @@ namespace Game_Netplay {
 template<class World>
 class PartyTimeline {
 public:
-	PartyTimeline(World& world, int local_seat, int count, bool rollback)
-		: world(world), seat(local_seat), players(count), predict(rollback && local_seat >= 0) {}
+	PartyTimeline(World& world, int local_seat, int count, bool rollback,
+			int prediction_window = 60, int queue_depth = 3)
+		: world(world), seat(local_seat), players(count), predict(rollback && local_seat >= 0),
+		  window(std::clamp(prediction_window, 1, 60)), depth(std::clamp(queue_depth, 1, 9)) {}
 
 	int VisibleFrame() const { return next - 1; }
 	int ConfirmedFrame() const { return confirmed - 1; }
@@ -76,7 +78,7 @@ public:
 	}
 
 	std::optional<int> QueueLocal(int input) {
-		if (seat < 0 || stopped || send - next >= (predict ? 1 : 3) ||
+		if (seat < 0 || stopped || send - next >= (predict ? 1 : depth) ||
 				(predict && next - confirmed >= window) || !Receive(seat, send, input)) return {};
 		return send++;
 	}
@@ -126,7 +128,6 @@ public:
 
 private:
 	static constexpr int receive_window = 128;
-	static constexpr int window = 60;
 	static constexpr int stride = 4;
 
 	using Snapshot = typename World::Snapshot;
@@ -231,6 +232,8 @@ private:
 	int seat;
 	int players;
 	bool predict;
+	int window;
+	int depth;
 	bool stopped = false;
 	int next = 0;
 	int send = 0;

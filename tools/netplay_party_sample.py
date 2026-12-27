@@ -1,10 +1,13 @@
 """Build a stock RM2k/2k3 map and indexed pictures. No runtime scripts required.
-Usage: python tools/netplay_party_sample.py <new empty output directory>
+Usage: python tools/netplay_party_sample.py <new empty output directory> [--v2 lock|roll]
+
+By default the map remains byte-identical to the legacy four-seat sample.
+For V2 use a lock or roll ticket for room 438, rules 1. Reserve V1..V34.
 """
 from contextlib import contextmanager
 from pathlib import Path
 import struct
-import sys
+import argparse
 import zlib
 
 
@@ -36,8 +39,8 @@ def emit(code, *params, text=''):
     commands.append((code, depth, text, params))
 
 
-def party(line):
-    text = '@netplay party ' + line
+def netplay(line):
+    text = '@netplay ' + line
     assert len(text) <= 40
     emit(12410, text=text)
 
@@ -65,47 +68,61 @@ def move(slot, vx, vy):
     emit(11120, slot, 1, vx, vy, 0, 100, 0, 1, 100, 100, 100, 100, 0, 0, 0, 0)
 
 
-def event():
+def event(mode=None):
+    commands.clear()
+
+    def party(legacy, modern):
+        if not mode:
+            netplay('party ' + legacy)
+        elif modern:
+            netplay(modern)
+
+    # V2 V5 holds the rule version and V20 is the waiting command status.
+    # Sample phase once per lobby tick. A waiting command resumes at the
+    # next instruction, so a successful start loads the board on the next tick.
     # V1 active, V2 stage, V3 phase, V4 room, V5 mode, V6 seats.
     # V7..V14 lobby and loop scratch, V15 frame, V16 winner.
     # V17 target, V18 center, V19 awarded, V21..24 X, V25..28 Y, V31..34 scores.
     var(1, 0)
-    party('active 1')
+    party('active 1', 'frame active > 1')
     with when(1, 0):
         with when(2, 0):
             var(7, 0)
-            party('capabilities 7')
+            party('capabilities 7', f'sys has {mode} > 7')
             with when(7, 0):
                 show(10, 'Offline')
                 var(2, 9)
             with when(7, 1):
                 var(4, 438)
-                var(5, 0)
+                var(5, 1 if mode else 0)
                 var(6, 4)
                 var(8, 1)
-                party('open 4 5 6 6')
+                party('open 4 5 6 6', f'{mode} open 4 6 6 5 > 20')
                 var(2, 1)
                 show(10, 'Wait')
-        party('phase 3')
+        party('phase 3', 'match phase > 3')
+        if mode:
+            with when(20, 0, 4):
+                var(3, -1)
         with when(3, 2):
-            party('count 7')
-            party('self 9')
+            party('count 7', 'match info > 9 7 11 10 12')
+            party('self 9', None)
             for seat in range(1, 5):
                 with when(9, seat):
                     show(11, 'P' + str(seat), 160, 164)
             with when(7, 6, 0, True):
-                party('ready_at 9 10')
+                party('ready_at 9 10', 'match ready_at 9 > 10')
                 with when(10, 0):
-                    party('ready 8')
-                party('host 11')
+                    party('ready 8', 'match ready 8 > 20')
+                party('host 11', None)
                 with when(11, 1):
                     var(12, 0)
                     for seat in range(1, 5):
                         var(13, seat)
-                        party('ready_at 13 14')
+                        party('ready_at 13 14', 'match ready_at 13 > 14')
                         var(12, 14, 1, True)
                     with when(12, 6, 0, True):
-                        party('launch')
+                        party('launch', 'match start > 20')
         with when(3, 3):
             emit(11130, 10)
             emit(11130, 11)
@@ -124,30 +141,32 @@ def event():
                 with when(9, seat):
                     show(7, 'P' + str(seat), 172, 20)
             var(2, 2)
-            party('begin')
+            party('begin', 'match loaded > 20')
         with when(3, 5):
-            party('result 16')
+            party('result 16', 'match result > 7 16 15')
             show(12, 'End')
             for seat in range(1, 5):
                 with when(16, seat):
                     show(13, 'P' + str(seat), 160, 150)
             emit(11410, 10)
-            party('close')
+            party('close', 'match leave > 20')
             var(2, 9)
         with when(3, 0, 4):
             show(12, 'Error')
-            party('close')
+            party('close', 'match leave > 20')
+            if mode:
+                var(20, 0)
             var(2, 9)
     with when(1, 1):
-        party('frame 15')
+        party('frame 15', 'frame index > 15')
         var(19, 0)
         for seat in range(1, 5):
             x = 20 + seat
             var(13, seat)
-            party('left 13 14')
+            party('left 13 14', 'frame left 13 > 14')
             with when(14, 1):
                 var(x, 2, 2)
-            party('right 13 14')
+            party('right 13 14', 'frame right 13 > 14')
             with when(14, 1):
                 var(x, 2, 1)
             with when(x, 44, 4):
@@ -170,9 +189,9 @@ def event():
             var(17, 2, 3)
             move(2, 17, 18)
         with when(15, 1799, 1):
-            party('stop 16')
+            party('stop 16', 'frame finish 16')
         with when(16, 0, 3):
-            party('stop 16')
+            party('stop 16', 'frame finish 16')
     emit(10)
     assert depth == 0
     emit(0)  # LCF array terminator (4 zero bytes), distinct from END=10.
@@ -182,10 +201,10 @@ def event():
     return field(1, b'Party') + field(2, 0) + field(3, 0) + field(5, one(page))
 
 
-def lmu():
+def lmu(mode=None):
     return (b'\x0aLcfMapUnit' + field(1, 1) + field(2, 20) + field(3, 15) +
             field(71, struct.pack('<H', 5000) * 300) + field(72, struct.pack('<H', 10000) * 300) +
-            field(81, one(event())) + field(91, 1) + b'\0')
+            field(81, one(event(mode))) + field(91, 1) + b'\0')
 
 
 colors = ['ff00ff', '111d2e', '21384d', 'f7f3da', 'ffc556', '50e3b1', '79befa', 'f78098', 'c1a6ff']
@@ -245,11 +264,15 @@ def image(folder, name, w, h, fill=1, title='', sub=''):
 
 
 if __name__ == '__main__':
-    out = Path(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('out', type=Path)
+    parser.add_argument('--v2', choices=['lock', 'roll'])
+    options = parser.parse_args()
+    out = options.out
     out.mkdir(parents=True, exist_ok=False)
     pictures = out / 'Picture'
     pictures.mkdir()
-    (out / 'Map0001.lmu').write_bytes(lmu())
+    (out / 'Map0001.lmu').write_bytes(lmu(options.v2))
     image(pictures, 'Board', 320, 240)
     image(pictures, 'Lamp', 8, 160, 0)
     for i in range(1, 5):
