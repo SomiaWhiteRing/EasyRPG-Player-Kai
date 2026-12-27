@@ -1205,7 +1205,7 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
   const integer = (n, lo = 0, hi = 2147483647) => Number.isInteger(n) && n >= lo && n <= hi;
   const value = n => integer(n, -2147483648);
   let socket, timer, address, join, state, token, ready, lastMessage, deadline;
-  let lastFinish, end, pull, live, received, complete, pending, queued, sent;
+  let lastFinish, end, pull, live, received, complete, missing, pending, firstPending, queued, sent;
   let nextPolicy = 0, policy = 0, routes;
   const releaseRoutes = () => {
     if (!routes) return;
@@ -1218,19 +1218,104 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
   // Social commands share the authenticated socket, never the rollback queue.
   // Replies are correlated with the latest request, even across a zone change.
   let epoch, serial, zoneStart, answer, turn, request;
+  let rosterVersion, snapshot, sequence, repairing, snapshotTimer;
+  const nextVersion = n => n % 2147483647 + 1;
+  const zoneTypes = ['entity', 'attr', 'clock', 'wallet'];
   const entities = new Map(), attributes = new Map(), clocks = new Map(), events = [];
   function resetZone() {
+    clearTimeout(snapshotTimer);
+    snapshot = undefined;
+    repairing = false;
+    sequence = 0;
     entities.clear();
     attributes.clear();
     clocks.clear();
   }
   function resetExtensions() {
     resetZone();
-    zoneStart = serial = epoch = 0;
+    rosterVersion = zoneStart = serial = epoch = 0;
     answer = turn = request = [];
     events.length = 0;
   }
+  function watchSnapshot() {
+    clearTimeout(snapshotTimer);
+    snapshotTimer = setTimeout(() => repairing ? close(9) : repairZone(), 4000);
+  }
+  function repairZone() {
+    snapshot = undefined;
+    if (!repairing) {
+      repairing = true;
+      watchSnapshot();
+      if (!send({op: 'resync', epoch})) close(9);
+    }
+  }
+  function roster(packet) {
+    // Seats are compacted on departure. Only negative entity IDs are
+    // avatars. Keep monsters, attributes, interpolation and clocks intact.
+    poses.clear();
+    messages.length = 0;
+    turn = request = [];
+    const {removed, count, roster: version} = packet;
+    const gap = rosterVersion && (version !== nextVersion(rosterVersion) ||
+      count !== state.count + (removed ? -1 : 1));
+    const first = !rosterVersion;
+    rosterVersion = version;
+    if (first || packet.repair === 1) {
+      snapshot = undefined;
+      watchSnapshot();
+      return;
+    }
+    if (gap || snapshot) return repairZone();
+    if (!removed) return;
+    const moved = [];
+    for (const [id, avatar] of entities) {
+      if (id > -removed) continue;
+      entities.delete(id);
+      const fields = attributes.get(id);
+      attributes.delete(id);
+      if (id === -removed) continue;
+      avatar.data[0] = avatar.last[0] = id + 1;
+      moved.push([id + 1, avatar, fields]);
+    }
+    for (const [id, avatar, fields] of moved) {
+      entities.set(id, avatar);
+      if (fields) attributes.set(id, fields);
+    }
+  }
+  function receiveSnapshot(p) {
+    if (!join.zoneBatch || !state.world || p.epoch !== epoch) return;
+    if (!integer(p.seq, 1) || !integer(p.total, 1, 64) || !integer(p.page, 0, p.total - 1) ||
+        !Array.isArray(p.rows)) return close(5);
+    if (rosterVersion && p.version !== rosterVersion) return repairZone();
+    if (!p.page) {
+      if (sequence && !repairing && p.seq !== nextVersion(sequence)) return repairZone();
+      snapshot = {seq: p.seq, total: p.total, page: 0, rows: []};
+      watchSnapshot();
+    }
+    if (!snapshot || p.seq !== snapshot.seq || p.total !== snapshot.total ||
+        p.page !== snapshot.page) return repairZone();
+    if (snapshot.rows.length + p.rows.length > 3072) return close(10);
+    for (const row of p.rows) {
+      if (!Array.isArray(row) || !integer(row[0], 0, 3) ||
+          row.length !== [7, 4, 4, 2][row[0]] || !row.every(value)) return close(5);
+      snapshot.rows.push(row);
+    }
+    if (++snapshot.page !== snapshot.total) return;
+    // All pages are checked before replacing the visible zone in one task.
+    const {rows, seq} = snapshot;
+    resetZone();
+    sequence = seq;
+    for (const [type, ...values] of rows) {
+      update({name: zoneTypes[type], values, epoch});
+      if (state.phase < 0) return;
+    }
+  }
   function update(p) {
+    if (p.seq !== undefined && zoneTypes.includes(p.name)) {
+      if (p.epoch !== epoch) return;
+      if (snapshot || repairing || !sequence || p.seq !== nextVersion(sequence)) return repairZone();
+      sequence = p.seq;
+    }
     const v = p.values;
     if (!Array.isArray(v) || v.length > 6 || !v.every(value)) return close(5);
     if (p.op === 'reply') {
@@ -1314,6 +1399,7 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
     complete = queued = sent = 0;
     received = [];
     pending = new Map();
+    firstPending = Infinity;
     unacked.clear();
   };
   const unacked = new Map();
@@ -1369,9 +1455,13 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
     }
     routes?.confirm(seat, frame, keys);
     received[seat - 1]++;
-    if (frame === complete && received.every(n => n > complete)) complete++;
-    if (!pending.has(frame)) pending.set(frame, []);
-    pending.get(frame).push([seat, frame, keys]);
+    if (frame === complete && --missing === 0) {
+      complete++;
+      for (const next of received) if (next === complete) missing++;
+    }
+    if (!pending.has(frame)) pending.set(frame, {samples: [], index: 0});
+    pending.get(frame).samples.push([seat, frame, keys]);
+    firstPending = Math.min(firstPending, frame);
     queued++;
   }
   function requestPage() {
@@ -1399,11 +1489,16 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
     if (phase === 3 && state.phase !== 3) {
       resetMatch();
       received = new Array(count).fill(0);
+      missing = count;
     }
     if (phase >= 4 && (match !== state.match || count !== state.count || self !== state.self)) return close(7);
     if (phase === 5 && (!lastFinish || lastFinish.value !== packet.result ||
         (state.endFrame !== undefined && lastFinish.frame !== state.endFrame))) return close(8);
     if (phase === 2 && mode === 2) {
+      if (packet.roster !== undefined) {
+        if (!integer(packet.roster, 1) || !integer(packet.removed, 0, count + 1)) return close(5);
+        roster(packet);
+      }
       state.world = Number(packet.world === 1);
       state.ordered = state.world;
       state.team = integer(packet.team, 0, 999999) ? packet.team : 0;
@@ -1426,6 +1521,8 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
     try { p = JSON.parse(data); } catch { return close(5); }
     if (!p || typeof p.op !== 'string') return close(5);
     lastMessage = performance.now();
+    if (p.op === 'drain' && integer(p.id, 1)) return send({op: 'ack', id: p.id});
+    if (p.op === 'snapshot') return receiveSnapshot(p);
     if (p.op === 'update' || p.op === 'reply') return update(p);
     if (p.op === 'room') return enterRoom(p);
     if (p.op === 'route') {
@@ -1451,13 +1548,23 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
     if (p.op === 'message' && integer(p.from, 1, state.count) && value(p.value)) {
       if (messages.length >= 256) return close(10);
       messages.push([p.from, p.value]);
+    } else if (p.op === 'poses' && join.poseBatch) {
+      if (!Array.isArray(p.rows) || p.rows.length > state.count) return close(5);
+      for (const row of p.rows) {
+        if (!Array.isArray(row) || row.length !== 4 || !integer(row[0], 1, state.count) ||
+            !row.every(value) || !integer(row[3], 0, 9)) return close(5);
+        if (row[0] !== state.self) poses.set(row[0], row.slice(1));
+      }
     } else if (p.op === 'pose' && integer(p.seat, 1, state.count) && value(p.x) && value(p.y) && value(p.dir)) {
       poses.set(p.seat, [p.x, p.y, p.dir]);
     } else if (p.op === 'gone') {
       poses.delete(p.seat);
     } else if (p.op === 'clear') {
       poses.clear();
-      if (p.roster || p.epoch === epoch) resetZone();
+      if (p.roster || p.epoch === epoch) {
+        resetZone();
+        if (rosterVersion) watchSnapshot();
+      }
       if (p.roster) {
         messages.length = 0;
         turn = request = [];
@@ -1479,6 +1586,14 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
     } else if (state.phase === 4 && p.match === state.match) {
       if (p.op === 'input') {
         enqueue(p.seat, p.frame, p.keys);
+      } else if (p.op === 'inputs') {
+        if (!join.batch || state.mode !== 1 || !Array.isArray(p.inputs) ||
+            !p.inputs.length || p.inputs.length > 16) return close(5);
+        for (const entry of p.inputs) {
+          if (!Array.isArray(entry) || entry.length !== 3) return close(5);
+          enqueue(...entry);
+          if (state.phase < 0) return;
+        }
       } else if (p.op === 'frames') {
         if (!Array.isArray(p.frames) || p.frames.length > 128 || !integer(p.start)) return close(5);
         for (let i = 0; i < p.frames.length; i++) {
@@ -1543,10 +1658,11 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
           !integer(rules)) return close(5);
       address = new URL(base);
       address.pathname = address.pathname.replace(/\/?$/, '/' + room);
-      join = {op: 'join', kind, mode, min, max, role, rules};
+      join = {op: 'join', kind, mode, min, max, role, rules, flow: 1};
+      if (!role && mode !== 2) join.batch = 1;
       if (policy && rtcSupported && !role && mode === 1 &&
           typeof MessageChannel === 'function' && typeof postMessage === 'function') join.hybrid = 1;
-      if (mode === 2) join.ext = 1;
+      if (mode === 2) Object.assign(join, {ext: 1, rosterDelta: 1, zoneBatch: 1, poseBatch: 1});
       state = {phase: 1, mode, role};
       connect();
     },
@@ -1573,10 +1689,16 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
     },
     takeFrame(maxFrame) {
       if (state.phase !== 4) return null;
-      for (const [frame, list] of pending) {
-        if (frame > maxFrame) continue;
-        const sample = list.shift();
-        if (!list.length) pending.delete(frame);
+      // A later packet may fill a gap behind the first inserted Map key.
+      // Drain the earliest *available* row without waiting on missing seats.
+      if (firstPending <= maxFrame && pending.size) {
+        const row = pending.get(firstPending);
+        const sample = row.samples[row.index++];
+        if (row.index === row.samples.length) {
+          pending.delete(firstPending);
+          if (!pending.size) firstPending = Infinity;
+          else do { firstPending++; } while (!pending.has(firstPending));
+        }
         queued--;
         requestPage();
         return sample;
@@ -1601,6 +1723,7 @@ function createPartyNetplay(endpoint, rtcSupported = false) {
       poses.clear();
       if (!state.world) return send({op: 'zone', value});
       resetZone();
+      if (rosterVersion) watchSnapshot();
       zoneStart = serial;
       answer = [];
       state.status = -7;
