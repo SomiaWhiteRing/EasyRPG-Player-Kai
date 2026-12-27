@@ -60,6 +60,7 @@ int main() {
 		for (int i = 0; i < sig.outputs; ++i) assert(call.Output(i) == 71 + i);
 		assert(!Parse(text + " 77", valid, call));
 	}
+	assert(!Recognized("@netplay frame 9") && !Recognized("@netplay frame   00001"));
 	assert(!Recognized("@netplay party open 1..6") && !Recognized("@netplay open 1"));
 	for (auto invalid : {"@netplay nope open 1", "@netplay world hit 1 > 3 3 4",
 			"@netplay table event > 1..5", "@netplay table event > 1..7",

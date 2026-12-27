@@ -104,6 +104,7 @@ void competition(bool rollback) {
 	const int room = 72148 + rollback;
 	for (int i = 0; i < 8; ++i)
 		assert(command(i, rollback ? "roll open" : "lock open", {room, 2, 8, 2})[0] == 1);
+	assert(command(0, "match rules")[rollback ? 3 : 2] == (rollback ? 4 : 2));
 	assert(command(0, rollback ? "roll window" : "lock delay", {3})[0] == 1);
 	wait([&] { return command(7, "match rules")[rollback ? 3 : 2] == 3; });
 	assert(command(0, "match audience", {1})[0] == -3);
@@ -136,6 +137,9 @@ void competition(bool rollback) {
 }
 }
 int main() {
+	clients[0].match.phase = 2; // A V1 room must not claim V2 ownership.
+	assert(!clients[0].app.Active());
+	clients[0].match.Close();
 	village();
 	competition(false);
 	competition(true);

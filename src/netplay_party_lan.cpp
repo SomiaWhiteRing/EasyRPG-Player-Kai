@@ -172,7 +172,7 @@ struct Session {
 	std::list<Link> links;
 	int phase = 0, error = 0, self = 0, mode = 0, room = 0, kind = 0;
 	int minimum = 0, maximum = 0, rules = 0, port = 0, generation = 0;
-	int match = 0, seed = 0, map = 0, result = 0, last = -1, cas_status = 0, complete = 0;
+	int match = 0, seed = 0, map = 0, result = 0, last = -1, cas_status = 0, cas_value = 0, complete = 0;
 	Clock::time_point deadline{}, query_at{}, progress{};
 	std::vector<Player> players;
 	std::map<int, Triple> positions;
@@ -231,7 +231,7 @@ struct Session {
 		frames.clear();
 		phase = why ? -1 : 0;
 		error = why;
-		self = match = map = seed = result = mode = generation = cas_status = complete = 0;
+		self = match = map = seed = result = mode = generation = cas_status = cas_value = complete = 0;
 		last = -1;
 	}
 
@@ -244,6 +244,7 @@ struct Session {
 	void Open(int number, int action, int sync, int low, int high, int role, int version, Channel domain = Legacy) {
 		Close();
 		channel = domain;
+		if (domain == Competition && !sync) input_delay = 2;
 		if (role != 0) return Close(3); // native seats only, no spectator stream
 		if (number <= 0 || number > 999999 || action < 0 || action > 2 || sync < 0 || sync > 2 ||
 				low < 1 || high < 0 || (high && low > high) || version < 0) return Close(5);
@@ -430,7 +431,7 @@ struct Session {
 			if (b && !shared.count(a) && shared.size() >= 256) return false;
 			if (b) shared[a] = b;
 			else shared.erase(a);
-			if (p[0] == Cas) cas_status = c;
+			if (p[0] == Cas) { cas_status = c; cas_value = b; }
 		} else return false;
 		return true;
 	}
@@ -796,7 +797,7 @@ struct Slot {
 			if (initial && out[0] < 0) s.Close();
 		} else if (waiting == "map cas") {
 			if (!s.cas_status) return false;
-			out = {1, s.cas_status == 1, s.shared.count(inputs[0]) ? s.shared.at(inputs[0]) : 0};
+			out = {1, s.cas_status == 1, s.cas_value};
 		} else if (waiting == "action") {
 			if (!s.status) return false;
 			out[0] = s.status;
@@ -820,7 +821,7 @@ struct Native {
 			if (slot->s.phase > 0) slot->s.Pump();
 	}
 	bool Active() const {
-		return game.s.phase > 0 || map.s.phase > 0 || desk.s.phase > 0;
+		return (game.s.channel == Competition && game.s.phase > 0) || map.s.phase > 0 || desk.s.phase > 0;
 	}
 
 	bool Run(std::string_view name, const Values& v, int current_map, int id, Values& out) {

@@ -1158,7 +1158,7 @@ struct Port {
 
 	void Sync() {
 #ifdef PLAYER_NETPLAY
-		const bool active = v2.Busy() || NetplayParty::V2::Active();
+		const bool active = (using_v2 && match && match->party) || v2.Busy() || NetplayParty::V2::Active();
 		if (using_v2 || active) Player::game_config.netplay_party_active = active;
 		using_v2 = active;
 #endif
@@ -1216,6 +1216,7 @@ void Pump() {
 void Game_Netplay::Command(std::string_view comment) {
 	// Never pass a new-format session through the legacy transport, including
 	// the legacy global close instruction. Shutdown uses Close() directly.
+	if (using_v2 && !frame) V2::Port{}.Sync();
 	if (using_v2) return;
 	std::istringstream args{std::string(comment)};
 	std::string prefix, command;

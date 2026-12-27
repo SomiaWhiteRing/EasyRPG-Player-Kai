@@ -1,6 +1,7 @@
 // Run against an adjacent VIPRPG-ZH-Archive checkout with ws installed.
 // node tools/netplay-party-load.mjs ../VIPRPG-ZH-Archive [mode=0] [players=32]
 //     [observers=4] [seconds=30] [rooms=1] [fps=60]
+// Set KAI_NETPLAY_V2=1 to use the isolated lock/roll protocol and V2 event replies.
 // Local sockets only. Timing and memory include the clients, without WASM,
 // rendering or network simulation. The pool reports all outgoing application
 // packets and payload bytes (including heartbeat replies, excluding framing)
@@ -15,6 +16,7 @@ import {setTimeout as wait} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
 import {runInNewContext} from 'node:vm';
 
+const v2 = process.env.KAI_NETPLAY_V2 === '1';
 const [archive, ...args] = process.argv.slice(2);
 assert.ok(archive, 'Supply the path to the archive checkout');
 const [mode = 0, players = 32, observers = 4, seconds = 30, rooms = 1, fps = 60] = args.map(Number);
@@ -74,24 +76,42 @@ async function until(check, stage) {
   }
 }
 
+let serial = 0;
+async function call(p, name, args = []) {
+  const id = ++serial;
+  let result = p.v2.run(name, args, 5, id);
+  if (result === null) await until(() => (result = p.v2.poll(id)) !== null, name);
+  assert.equal(result[0], 1, name + ' error ' + result[0]);
+}
+
 const lag = monitorEventLoopDelay({resolution: 1});
 try {
+  const opening = [];
+  const domain = mode ? 'roll' : 'lock';
   for (let id = 1; id <= rooms; id++) {
     const remaining = new Uint32Array(frames).fill(players * (players + observers));
     for (let i = 0; i < players + observers; i++) {
       const party = create(base);
       nextClient = {party, received: new Uint32Array(players), remaining};
-      party.open(id, 0, mode, Math.min(players, 2), 0, Number(i >= players), 1);
+      if (v2) {
+        if (i === players) await Promise.all(opening);
+        opening.push(i < players ? call(party, domain + ' open', [id, Math.min(players, 2), 0, 1]) :
+          call(party, domain + ' watch', [id, 1]));
+      } else party.open(id, 0, mode, Math.min(players, 2), 0, Number(i >= players), 1);
       all.push(party);
       if (i < players) seats.push(party);
     }
   }
+  await Promise.all(opening);
   await until(() => seats.every(p => p.get('count') === players), 'join');
-  for (const p of seats) p.ready(1);
+  if (v2) await Promise.all(seats.map(p => call(p,'match ready',[1])));
+  else for (const p of seats) p.ready(1);
   await until(() => seats.every(p => p.isReady(p.get('self'))), 'ready');
-  for (const p of seats) if (p.get('host')) p.launch();
+  if (v2) await Promise.all(seats.filter(p => p.get('host')).map(p => call(p,'match start')));
+  else for (const p of seats) if (p.get('host')) p.launch();
   await until(() => all.every(p => p.get('phase') === 3), 'launch');
-  for (const p of all) p.loaded(5);
+  if (v2) await Promise.all(all.map(p => call(p,'match loaded')));
+  else for (const p of all) p.loaded(5);
   await until(() => all.every(p => p.get('phase') === 4) &&
     [...pool.rooms.values()].every(r => [...r.viewers].every(v => v.live)), 'load');
 
@@ -122,7 +142,7 @@ try {
   }
   arrivals.sort((a, b) => a - b);
   const percentile = q => +arrivals[Math.ceil(q * arrivals.length) - 1].toFixed(3);
-  console.log(JSON.stringify({mode, players, observers, rooms, fps, frames, elapsedMs,
+  console.log(JSON.stringify({v2, mode, players, observers, rooms, fps, frames, elapsedMs,
     packets: sent - before.sent, payloadBytes: bytes - before.bytes, completed,
     p50Ms: percentile(.50), p95Ms: percentile(.95), p99Ms: percentile(.99),
     late: arrivals.filter(ms => ms > step).length, eventLoopP95Ms: lag.percentile(95) / 1e6,

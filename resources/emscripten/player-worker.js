@@ -1767,6 +1767,10 @@ function createKaiParty(endpoint, rtcSupported) {
 // reference to its request ID. No global "last reply" is used for new games.
 function createDomainClient(base, match) {
   const requests = new Map(), channels = new Map(), uncertain = new Map();
+  // When a page changes while waiting, discard its variable destinations.
+  // Retain a short-lived receipt only. Repeating the same operation in a
+  // fresh event must lead to reconciliation, not a second submission.
+  const detached = new Map();
   const mutations = new Set(['map cas', 'table play', 'table judge', 'world hit', 'world loot', 'world cas',
     'raid cas', 'build publish', 'notes post', 'notes erase', 'notes flag', 'rank submit', 'ghost publish']);
   const openings = new Set(['map enter', 'table open', 'table create', 'table join', 'world enter',
@@ -1799,12 +1803,29 @@ function createDomainClient(base, match) {
     if (scope === 'realm') return realm.update(name, v);
     if (!Array.isArray(v) || v.length > 512 || !v.every(valid)) return false;
     if (scope === 'map') {
-      if (name === 'info' && v.length === 7) {
+      if (name === 'info' && (v.length === 7 || v.length === 8)) {
+        if (v.length === 8) {
+          // Seats above the departed member shift down by one. The
+          // queued messages still carry the old identities.
+          const removed = v[7];
+          if (v[1] !== map[1] - 1 || removed < 1 || removed > map[1] || removed === map[0]) return false;
+          const previous = [...poses];
+          poses.clear();
+          for (const [seat,pose] of previous) {
+            if (seat !== removed) poses.set(seat > removed ? seat - 1 : seat, pose);
+          }
+          messages.length = 0;
+        } else if (!map.length || map[3] !== v[3]) {
+          poses.clear();
+          messages.length = 0;
+        }
         map = v;
-        poses.clear();
-        messages.length = 0;
-      } else if (name === 'message' && v.length === 2 && messages.length < 256) {
-        messages.push([1,...v]);
+      } else if (name === 'crowd' && v.length === 2) {
+        if (!map.length || v[0] < 1 || v[0] > map[5] || v[1] < 0 || v[1] > map[1] || v[1] === map[0]) return false;
+        map[2] = v[0];
+        if (v[1]) poses.delete(v[1]);
+      } else if (name === 'message' && v.length === 2) {
+        if (messages.length < 256) messages.push([1,...v]);
       } else if (name === 'poses' && !(v.length % 4)) {
         for (let i = 0; i < v.length; i += 4) {
           if (v[i] < 1 || v[i] > map[1]) return false;
@@ -1913,7 +1934,7 @@ function createDomainClient(base, match) {
       const packet = {op:'call',name,args,serial};
       if (check) packet.token = check.token;
       c.inflight.set(serial,{done:resolve,write});
-      if (write) job.receipt = {scope,room,token:c.token,serial};
+      if (write) job.receipt = {scope,room,token:c.token,serial,key:job.key,owner:id};
       if (!c.send(packet)) {
         c.inflight.delete(serial);
         job.receipt = undefined;
@@ -1978,8 +1999,9 @@ function createDomainClient(base, match) {
   async function check(original,id) {
     const ref = uncertain.get(original);
     if (!ref) return [-11];
-    const result = await request(ref.scope,ref.room,'check',[ref.serial],id,ref);
-    if (result[0] !== 1 && result[0] !== -11 && result[0] !== -4 && result[0] !== -8) return [-11];
+    const reply = await request(ref.scope,ref.room,'check',[ref.serial],id,ref);
+    if (reply[0] !== 1 || reply.length < 2) return [-11];
+    const result = reply.slice(1);
     if (result[0] !== -11) {
       uncertain.delete(original);
       records.resolve(original,result);
@@ -2021,7 +2043,11 @@ function createDomainClient(base, match) {
       case 'map hear': return messages.shift() ?? [];
       case 'map pose': case 'map tell': case 'map say': {
         const c = channels.get('map');
-        if (c?.joined && !c.send({op:'call',serial:++c.serial,name,args:a})) terminate(c);
+        if (c?.joined) {
+          const packet = {op:'call',serial:++c.serial,name,args:a};
+          if (name === 'map tell' && a[0]) packet.generation = map[4];
+          if (!c.send(packet)) terminate(c);
+        }
         return [];
       }
     }
@@ -2040,6 +2066,22 @@ function createDomainClient(base, match) {
     const bulk = ['world enter','world visit','world go','raid enter','raid leave','ghost publish','ghost load'].includes(name);
     const timeout = bulk ? 29500 : 9500;
     const job = {deadline:clock()+timeout,check:name === 'sys check'};
+    if (mutations.has(name)) {
+      const scope = name.startsWith('map ') ? 'map' : name.startsWith('table ') ? 'table' :
+        /^(rank|notes|ghost) /.test(name) ? 'records' : 'realm';
+      const room = scope === 'records' ? 1 : channels.get(scope)?.room;
+      job.key = JSON.stringify([scope,room,name,args,name === 'ghost publish' ? records.recording() : 0]);
+      const receipt = detached.get(job.key);
+      if (receipt) {
+        detached.delete(job.key);
+        if (receipt.until > clock()) {
+          uncertain.set(id,receipt);
+          if (name === 'ghost publish') records.transfer(receipt.owner,id);
+          return [-11];
+        }
+        if (name === 'ghost publish') records.abandon(receipt.owner);
+      }
+    }
     requests.set(id,job);
     let result;
     try { result = execute(name,args,mapId,id); } catch { result = [-9]; }
@@ -2054,6 +2096,7 @@ function createDomainClient(base, match) {
   function poll(id) {
     const job = requests.get(id);
     if (!job) return [-9];
+    if (!job.result && clock() >= job.deadline) expire(id,job);
     if (!job.result) return null;
     clearTimeout(job.timer);
     requests.delete(id);
@@ -2068,6 +2111,15 @@ function createDomainClient(base, match) {
       if (job.channel?.joining) terminate(job.channel);
       requests.delete(id);
     }
+    const receipt = uncertain.get(id) ?? job?.receipt;
+    if (receipt?.key) {
+      if (detached.size >= 128) {
+        const key = detached.keys().next().value;
+        records.abandon(detached.get(key).owner);
+        detached.delete(key);
+      }
+      detached.set(receipt.key,{...receipt,owner:id,until:clock()+60000});
+    }
     uncertain.delete(id);
   }
   function reset() {
@@ -2076,6 +2128,7 @@ function createDomainClient(base, match) {
     if (contest) match.close();
     records.reset();
     uncertain.clear();
+    detached.clear();
     contest = hybrid = false;
   }
   const active = () => !!(contest || requests.size || uncertain.size || channels.has('map') ||
@@ -2169,7 +2222,7 @@ function createRecordsClient(request) {
     switch (op) {
       case 'ghost begin':
         if (draft || args.length !== 2 || !valid(args[0], 1, 999999) || !valid(args[1])) return [0];
-        draft = {course: args[0], version: args[1], rows: [], last: -1};
+        draft = {id: requestId, course: args[0], version: args[1], rows: [], last: -1};
         return [1];
       case 'ghost sample':
         if (!draft || upload || args.length !== 4 || draft.rows.length >= maxSamples * 4 ||
@@ -2205,7 +2258,16 @@ function createRecordsClient(request) {
       default: return [-3];
     }
   }
-  return {run, reset, resolve};
+  function transfer(previous,id) {
+    if (upload?.id === previous) upload.id = id;
+  }
+  function abandon(previous) {
+    if (upload?.id === previous) {
+      // Never turn an indeterminate publication into a second copy.
+      draft = upload = undefined;
+    }
+  }
+  return {run, reset, resolve, transfer, abandon, recording:() => draft?.id};
 }
 
 // Show a new zone only after its last page arrives. No per-frame polling

@@ -37,6 +37,12 @@ inline std::string_view Token(std::string_view& s) {
 inline bool Recognized(std::string_view comment) {
 	if (Token(comment) != "@netplay") return false;
 	const auto domain = Token(comment);
+	// The original two-seat transport owns "@netplay frame <variable>".
+	// Only an alphabetic subcommand selects the new frame namespace.
+	if (domain == "frame") {
+		const auto action = Token(comment);
+		return !action.empty() && action.front() >= 'a' && action.front() <= 'z';
+	}
 	return std::binary_search(std::begin(domains), std::end(domains), domain);
 }
 
@@ -197,7 +203,8 @@ public:
 		if (!port.Poll(event.pending, out)) {
 			if (Clock::now() < it->second.deadline) return false;
 			const auto name = it->second.call.sig->name;
-			out[0] = name == "sys check" || name == "world loot" || name == "world hit" ||
+			out[0] = name == "sys check" || name == "map cas" || name == "table play" ||
+				name == "table judge" || name == "world loot" || name == "world hit" ||
 				name == "world cas" || name == "raid cas" || name == "rank submit" ||
 				name == "notes post" || name == "notes erase" || name == "notes flag" ||
 				name == "ghost publish" || name == "build publish" ? -11 : -9;
@@ -242,7 +249,7 @@ public:
 				in[0] = event.uncertain;
 				count = 1;
 			} else if (sig.kind == Kind::Wait && event.uncertain) {
-				write(call.Output(0), -11);
+				Store(call, Values{-11}, write);
 				return true;
 			}
 			do { serial = serial == 2147483647 ? 1 : serial + 1; } while (requests.count(serial));

@@ -98,6 +98,37 @@ void LockstepAndViewer() {
 	CHECK(!empty.Update(1) && !out_of_range.Update(2));
 }
 
+void NegotiatedLimits() {
+	for (int window = 1; window <= 8; ++window) {
+		Table rows(window + 1, Row(2));
+		World world(rows);
+		Timeline game(world, 0, 2, true, window);
+		for (int i = 0; i < window; ++i) {
+			CHECK(game.QueueLocal(0) == i);
+			CHECK(game.Update(i));
+		}
+		CHECK(game.VisibleFrame() == window - 1 && game.WaitingForInput());
+		CHECK(!game.QueueLocal(0));
+		for (int i = 0; i < window; ++i) CHECK(game.Receive(1, i, 0));
+		CHECK(game.Update(window));
+		CHECK(game.QueueLocal(0) == window);
+	}
+	for (int delay = 0; delay <= 8; ++delay) {
+		Table rows(delay + 2, Row(2));
+		rows[delay][0] = 23;
+		World world(rows);
+		Timeline game(world, 0, 2, false, 1, delay + 1);
+		for (int i = 0; i < delay; ++i) CHECK(game.QueueLocal(0) == i);
+		CHECK(game.QueueLocal(23) == delay);
+		CHECK(!game.QueueLocal(42));
+		for (int i = 0; i <= delay; ++i) {
+			CHECK(game.Receive(1, i, 0));
+			CHECK(game.Update(i));
+			CHECK(world.last == rows[i]);
+		}
+	}
+}
+
 void Prediction() {
 	const Table rows{{0, 131, 0}, {1, 3, 0}, {2, 4, 8}};
 	World world(rows);
@@ -213,6 +244,7 @@ void Jitter(int n, int seat, bool rollback) {
 
 int main() {
 	LockstepAndViewer();
+	NegotiatedLimits();
 	Prediction();
 	DirectHints();
 	MissingAndRecovery();
