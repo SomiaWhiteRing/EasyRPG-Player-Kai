@@ -1229,7 +1229,8 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
   const value = n => integer(n, -2147483648);
   let socket, timer, address, join, state, token, ready, lastMessage, deadline;
   let lastFinish, end, pull, live, received, complete, missing, pending, firstPending, queued, sent;
-  let watchResume = false;
+  let watchResume = false, resultResume = false;
+  let inputTimer, replacement;
   let v2;
   let nextPolicy = 0, policy = 0, routes;
   const releaseRoutes = () => {
@@ -1417,10 +1418,11 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
     return true;
   }
   const resetMatch = () => {
+    stopInputWatch();
     releaseRoutes();
     state.direct = state.via_rtc = 0;
     lastFinish = end = undefined;
-    live = pull = watchResume = false;
+    live = pull = watchResume = resultResume = false;
     complete = queued = sent = 0;
     received = [];
     pending = new Map();
@@ -1429,6 +1431,7 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
   };
   const unacked = new Map();
   const detach = leave => {
+    stopInputWatch();
     releaseRoutes();
     clearTimeout(timer);
     const old = socket;
@@ -1543,6 +1546,7 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
       if (packet.v2 !== 1 || !integer(packet.delay,0,8) || !integer(packet.window,0,8) ||
           !integer(packet.audience,0,512) || !integer(packet.min,1) || !integer(packet.max,1)) return close(3);
       if (state.role === 1 && phase === 4) watchResume = integer(packet.watchCursor);
+      if (!state.role && phase === 4) resultResume = packet.resultResume === 1;
       for (const key of ['rules','min','max','delay','window','audience']) state[key] = packet[key];
     }
     if (packet.token) token = packet.token;
@@ -1550,6 +1554,7 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
     Object.assign(state, {phase, count, self, mode, host: host ? 1 : 0, match: match || 0,
       seed: seed || 0, map: packet.map || 0, result: packet.result || 0, error: packet.error || 0});
     if (phase === 5) {
+      stopInputWatch();
       state.recovering = 0;
       releaseRoutes();
     }
@@ -1625,6 +1630,7 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
         if (frame >= p.next && !send({op: 'input', match: state.match, frame, keys})) return;
       }
       if (lastFinish) send(lastFinish);
+      watchInputs();
     } else if (state.phase === 4 && p.match === state.match) {
       if (p.op === 'input') {
         enqueue(p.seat, p.frame, p.keys);
@@ -1653,6 +1659,73 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
     }
   }
 
+  function stopInputWatch() {
+    clearTimeout(inputTimer);
+    inputTimer = undefined;
+    const old = replacement;
+    replacement = undefined;
+    old?.close();
+  }
+  function resumeRequest() {
+    const modern = join.op === 'match2';
+    const result = resultResume && lastFinish;
+    return {op: modern ? 'resume2' : 'resume', token, match: state.match,
+      ...(modern && {mode: join.mode}), frame: result ? Math.min(complete, result.frame + 1) : complete,
+      ...(result && {resultFrame: result.frame})};
+  }
+  function waitingForInput() {
+    return state.phase === 4 && !state.recovering && token && join.op === 'match2' &&
+      state.mode === 1 && (lastFinish ? resultResume : sent > complete);
+  }
+  function watchInputs() {
+    if (inputTimer !== undefined || !waitingForInput()) return;
+    inputTimer = setTimeout(checkInputs, 100);
+  }
+  function checkInputs() {
+    inputTimer = undefined;
+    if (!waitingForInput()) return;
+    const quiet = performance.now() - lastMessage;
+    if (quiet < 100) return watchInputs();
+    // A missing remote seat can stall the row even on a healthy connection.
+    // Check liveness before trying a different socket, including at the last row.
+    if (quiet < 200) {
+      if (send({op: 'ping'})) watchInputs();
+      return;
+    }
+    const since = lastMessage;
+    let next;
+    try { next = replacement = new WebSocket(address); } catch { return watchInputs(); }
+    const cancel = () => {
+      if (replacement !== next) return;
+      stopInputWatch();
+      if (waitingForInput()) inputTimer = setTimeout(checkInputs, 500);
+    };
+    inputTimer = setTimeout(cancel, 1500);
+    next.onerror = next.onclose = cancel;
+    next.onopen = () => {
+      if (replacement !== next) return;
+      if (lastMessage !== since || !waitingForInput()) return cancel();
+      // Keep the seat and uplink until the server accepts the handoff.
+      // A full pool or a rejected ticket must not evict the original socket.
+      next.onmessage = ({data}) => {
+        if (replacement !== next) return;
+        if (typeof data !== 'string' || data.length > 524288) return cancel();
+        let packet;
+        try { packet = JSON.parse(data); } catch { return cancel(); }
+        if (packet?.op !== 'room') return cancel();
+        switchSocket(next);
+        enterRoom(packet);
+      };
+      try { next.send(JSON.stringify(resumeRequest())); } catch { cancel(); }
+    };
+  }
+  function switchSocket(next) {
+    replacement = undefined;
+    detach(false);
+    state.recovering = 1;
+    deadline = performance.now() + 10000;
+    attach(next);
+  }
   function disconnected() {
     detach(false);
     if (state.phase === 5 || end) return;
@@ -1676,7 +1749,11 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
       address.pathname = base.pathname + address.pathname.split('/').pop();
     }
     let current;
-    try { current = socket = new WebSocket(address); } catch { return disconnected(); }
+    try { current = new WebSocket(address); } catch { return disconnected(); }
+    attach(current);
+  }
+  function attach(current) {
+    socket = current;
     lastMessage = performance.now();
     current.onopen = () => {
       if (current !== socket) return;
@@ -1684,11 +1761,15 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
         send({...join, watchCursor: complete, match: state.match, seed: state.seed, map: state.map});
         return;
       }
-      send(state.recovering ? {op: join.op === 'match2' ? 'resume2' : 'resume', token, match: state.match,
-        ...(join.op === 'match2' && {mode:join.mode}), frame: complete} : join);
+      send(state.recovering ? resumeRequest() : join);
     };
     current.onmessage = ({data}) => { if (current === socket) receive(data); };
-    current.onclose = current.onerror = () => { if (current === socket) disconnected(); };
+    current.onclose = current.onerror = () => {
+      if (current !== socket) return;
+      // The relay may close the superseded connection before the first reply.
+      if (replacement?.readyState === WebSocket.OPEN && replacement.onmessage) switchSocket(replacement);
+      else disconnected();
+    };
     const tick = () => {
       if (current !== socket) return;
       const now = performance.now();
@@ -1742,6 +1823,7 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
       if (state.phase !== 4 || state.role || lastFinish) return false;
       if (frame !== sent || !integer(keys, 0, 255) || unacked.size >= 256) return close(5);
       unacked.set(sent++, keys);
+      watchInputs();
       routes?.input(frame, keys);
       return state.recovering || send({op: 'input', match: state.match, frame, keys});
     },
@@ -1771,6 +1853,7 @@ function createPartyNetplay(endpoint, rtcSupported = false, refresh) {
         if (end) enterRoom(end);
         return true;
       }
+      watchInputs();
       return state.recovering || send(lastFinish);
     },
     reset: () => state.phase === 5 && send({op: 'reset'}),
