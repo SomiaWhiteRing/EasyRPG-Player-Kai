@@ -20,6 +20,7 @@
 #include "netplay_party_commands.h"
 #include "netplay_party_timeline.h"
 #include "netplay_party_transport.h"
+#include "netplay_v2_commands.h"
 #include "netplay_legacy.h"
 #include "player.h"
 #include "scene_map.h"
@@ -105,6 +106,8 @@ struct FrameContext {
 };
 
 FrameContext* frame = nullptr;
+Game_Netplay::V2::Dispatcher v2;
+bool using_v2 = false;
 
 #ifdef PLAYER_NETPLAY
 
@@ -913,6 +916,7 @@ struct Match {
 	Game_Netplay::Rollback<MapWorld> timeline;
 	std::optional<Game_Netplay::PartyTimeline<MapWorld>> party;
 	std::unique_ptr<MapWorld::Snapshot> party_initial;
+	int neutral_prefix = 0;
 
 	int VisibleFrame() const { return party ? party->VisibleFrame() : timeline.VisibleFrame(); }
 };
@@ -991,8 +995,9 @@ struct PartyPort {
 		return true;
 	}
 
-	bool Begin() {
-		if (match || Get("phase") != 3) return false;
+	bool Begin(bool v2_loaded = false) {
+		const int phase = Get("phase");
+		if (match || (phase != 3 && !(v2_loaded && phase == 4))) return false;
 		const int count = Get("count"), seat = Get("self") - 1;
 		const int id = Get("match"), seed = Get("seed"), mode = Get("mode");
 		if (count < 1 || seat < -1 || seat >= count || id <= 0 || seed <= 0 ||
@@ -1000,8 +1005,13 @@ struct PartyPort {
 		ClearPreparation();
 		match = std::make_unique<Match>(id, seed, seat, false, 1);
 		match->world.party_mode = true;
-		match->party.emplace(match->world, seat, count, mode == 1);
-		NetplayParty::Loaded(match->map_id);
+		const int window = v2_loaded && mode == 1 ? std::clamp(Get("window"), 1, 8) : 60;
+		const int delay = v2_loaded && mode == 0 && seat >= 0 ? std::clamp(Get("delay"), 0, 8) : 0;
+		match->party.emplace(match->world, seat, count, mode == 1, window, v2_loaded ? delay + 1 : 3);
+		if (!v2_loaded) NetplayParty::Loaded(match->map_id);
+		// Seed exactly the negotiated number of neutral frames. The first
+		// real sample is then sent at index 'delay' on the first live tick.
+		match->neutral_prefix = delay;
 		return true;
 	}
 };
@@ -1042,6 +1052,12 @@ void UpdateParty() {
 		}
 	}
 	if (match->seat >= 0 && !NetplayParty::Get("recovering")) {
+		while (match->neutral_prefix > 0) {
+			const auto prefix = timeline.QueueLocal(0);
+			if (!prefix) { AbortParty(true); return; }
+			NetplayParty::Input(*prefix, 0);
+			--match->neutral_prefix;
+		}
 		const int keys = Buttons(world.pending_signal);
 		if (auto index = timeline.QueueLocal(keys)) {
 			world.pending_signal = false;
@@ -1091,7 +1107,116 @@ void Game_Netplay::SetOutcome(std::string outcome) {
 	if (frame) frame->effects.outcome = std::move(outcome);
 }
 
+namespace Game_Netplay::V2 {
+namespace {
+struct Port {
+	bool Run(const Signature& sig, const Values& in, int count, int map, int id, Values& out) {
+#ifdef PLAYER_NETPLAY
+		if (sig.name.substr(0, 8) != "sys has " && !using_v2 &&
+				(Player::game_config.netplay_party_active || match || ReadTransportState() > 0)) {
+			if (sig.kind == Kind::Wait) out[0] = -6;
+			return true;
+		}
+		if (sig.name == "match loaded" && (match || NetplayParty::Get("phase") != 3)) {
+			out[0] = -6;
+			return true;
+		}
+		return NetplayParty::V2::Run(sig.name, in, count, map, id, out);
+#else
+		(void)in; (void)count; (void)map; (void)id;
+		if (sig.kind == Kind::Wait) out[0] = -3;
+		return true;
+#endif
+	}
+
+	bool Poll(int id, Values& out) {
+#ifdef PLAYER_NETPLAY
+		return NetplayParty::V2::Poll(id, out);
+#else
+		(void)id;
+		out[0] = -3;
+		return true;
+#endif
+	}
+
+	void Drop(int id) {
+#ifdef PLAYER_NETPLAY
+		NetplayParty::V2::Drop(id);
+#else
+		(void)id;
+#endif
+	}
+
+	bool Begin(int map) {
+#ifdef PLAYER_NETPLAY
+		return Game_Map::GetMapId() == map && PartyPort{}.Begin(true);
+#else
+		(void)map;
+		return false;
+#endif
+	}
+
+	void Sync() {
+#ifdef PLAYER_NETPLAY
+		const bool active = v2.Busy() || NetplayParty::V2::Active();
+		if (using_v2 || active) Player::game_config.netplay_party_active = active;
+		using_v2 = active;
+#endif
+	}
+};
+
+void Write(int id, int value) {
+	auto& vars = *Main_Data::game_variables;
+	if (vars.IsValid(id) && vars.Get(id) != value) {
+		vars.Set(id, value);
+		Game_Map::SetNeedRefreshForVarChange(id);
+	}
+}
+}
+
+bool IsCommand(std::string_view comment) { return Recognized(comment); }
+
+bool Execute(Event& event, std::string_view comment) {
+	auto& vars = *Main_Data::game_variables;
+	Call call;
+	if (!Parse(comment, [&](int id) { return vars.IsValid(id); }, call)) {
+		event.fault = -5;
+		return false;
+	}
+	Port port;
+	const bool ok = v2.Run(event, call, vars, Write, port, Game_Map::GetMapId(),
+		frame && using_v2 ? frame->party : nullptr, frame != nullptr);
+	if (call.sig->kind == Kind::Wait && !frame) port.Sync();
+	return ok;
+}
+
+bool Resume(Event& event) {
+	if (frame) return false;
+	Port port;
+	if (!v2.Resume(event, port, Write)) return false;
+	port.Sync();
+	return true;
+}
+
+void Cancel(Event& event) {
+	if (event.pending || event.uncertain) {
+		Port port;
+		v2.Cancel(event, port);
+		port.Sync();
+	} else event.fault = 0;
+}
+
+void Pump() {
+#ifdef PLAYER_NETPLAY
+	if (using_v2) NetplayParty::V2::Pump();
+#endif
+}
+}
+
 void Game_Netplay::Command(std::string_view comment) {
+	// Never pass a new-format session through the legacy transport, including
+	// the legacy global close instruction. Shutdown uses Close() directly.
+	if (using_v2) return;
 	std::istringstream args{std::string(comment)};
 	std::string prefix, command;
 	args >> prefix >> command;
@@ -1527,7 +1652,10 @@ void Game_Netplay::Command(std::string_view comment) {
 
 void Game_Netplay::Close() {
 	Game_ManiacJs::TakeSession();
+	v2.Reset();
+	using_v2 = false;
 #ifdef PLAYER_NETPLAY
+	NetplayParty::V2::Reset();
 	NetplayParty::Close();
 	Player::game_config.netplay_party_active = false;
 	const bool local = prepare_local || (match && match->input_stream);

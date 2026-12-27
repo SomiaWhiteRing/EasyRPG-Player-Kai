@@ -42,12 +42,15 @@ using Packet = std::array<int, 9>;
 using Triple = std::array<int, 3>;
 constexpr int magic = 0x4b505431; // KPT1
 constexpr unsigned short discovery_port = 39220;
+// V2 domains have independent discovery, membership and round generations.
+// Preserve KPT1 and port 39220 byte for byte for old party projects.
+enum Channel { Legacy, Competition, Village, Table };
 constexpr std::size_t queue_bytes = 1024 * 1024;
 constexpr int ahead = 120;
 // Service budget: one complete lookahead window must fit a connection queue.
 constexpr int capacity = static_cast<int>(queue_bytes / (sizeof(Packet) * ahead));
 enum Op { Query = 1, Offer, Join, State, Ready, Loaded, Input, Finish, Message,
-	Zone, Pose, Gone, Clear, Cas, Shared, Ping, Turns, Act, Decide, Turn, Event, Reply };
+	Zone, Pose, Gone, Clear, Cas, Shared, Ping, Turns, Act, Decide, Turn, Event, Reply, Rules, MoveZone, MovedZone, Crowd, Say };
 static_assert(sizeof(Packet) == 36);
 
 #ifdef _WIN32
@@ -155,6 +158,16 @@ struct Player {
 };
 
 struct Session {
+	Channel channel = Legacy;
+	int input_delay = 0, prediction = 4, visible_zone = 0, zone_limit = 0, crowd = 0;
+	int moved_zone = 0, requested = 0;
+	std::map<int, int> zone_limits;
+	unsigned short Discovery() const { return static_cast<unsigned short>(discovery_port + channel); }
+	int Limit() const {
+		const int cap = channel == Legacy ? capacity : 32;
+		return maximum ? std::min(maximum, cap) : cap;
+	}
+	bool Admitting() const { return phase == 2 && Count() < Limit() && !(channel == Table && turn[2]); }
 	Socket udp, listener;
 	std::list<Link> links;
 	int phase = 0, error = 0, self = 0, mode = 0, room = 0, kind = 0;
@@ -203,6 +216,9 @@ struct Session {
 	void Close(int why = 0) {
 		udp.Reset();
 		listener.Reset();
+		input_delay = visible_zone = zone_limit = crowd = moved_zone = requested = 0;
+		prediction = 4;
+		zone_limits.clear();
 		links.clear();
 		turn = request = answer = {};
 		events.clear();
@@ -219,18 +235,19 @@ struct Session {
 		last = -1;
 	}
 
-	Packet Hello(int op) const { return {op, magic, room, mode, minimum, maximum, rules, op == Join && mode == 2 ? 1 : 0}; }
+	Packet Hello(int op) const { return {op, magic + channel, room, mode, minimum, maximum, rules, op == Join && mode == 2 ? 1 : 0}; }
 	bool Compatible(const Packet& p) const {
-		return p[1] == magic && p[2] == room && p[3] == mode && p[4] == minimum &&
+		return p[1] == magic + channel && p[2] == room && p[3] == mode && p[4] == minimum &&
 			p[5] == maximum && p[6] == rules;
 	}
 
-	void Open(int number, int action, int sync, int low, int high, int role, int version) {
+	void Open(int number, int action, int sync, int low, int high, int role, int version, Channel domain = Legacy) {
 		Close();
+		channel = domain;
 		if (role != 0) return Close(3); // native seats only, no spectator stream
 		if (number <= 0 || number > 999999 || action < 0 || action > 2 || sync < 0 || sync > 2 ||
 				low < 1 || high < 0 || (high && low > high) || version < 0) return Close(5);
-		if (low > capacity) return Close(10);
+		if (low > Limit()) return Close(10);
 		if (!Available() || !udp.Reset(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP))) return Close(9);
 		udp.Enable(SOL_SOCKET, SO_BROADCAST);
 		if (!udp.Bind(0)) return Close(9);
@@ -246,8 +263,12 @@ struct Session {
 	}
 
 	void Publish() {
-		for (auto& link : links) if (link.seat)
-			link.Queue({State, generation, match, phase, Count(), link.seat, seed, map, phase == 2 && ordered ? -1 : result});
+		for (auto& link : links) if (link.seat) {
+			link.Queue({State, generation, match, phase, Count(), link.seat, seed,
+				channel == Competition && phase == 5 ? last : map, phase == 2 && ordered ? -1 : result});
+			if (channel == Competition && phase == 2)
+				link.Queue({Rules, generation, match, input_delay, prediction});
+		}
 	}
 
 	void Lobby() {
@@ -273,6 +294,7 @@ struct Session {
 		positions.clear();
 		frames.clear();
 		Publish();
+		if (channel == Village) NotifyCrowd();
 	}
 
 	void Create() {
@@ -284,7 +306,7 @@ struct Session {
 				!udp.Reset(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP))) return Close(9);
 		port = ntohs(address.sin_port);
 		udp.Enable(SOL_SOCKET, SO_REUSEADDR);
-		if (!udp.Bind(discovery_port)) return Close(9);
+		if (!udp.Bind(Discovery())) return Close(9);
 		Lobby();
 	}
 
@@ -293,7 +315,7 @@ struct Session {
 			query_at = now + 200ms;
 			sockaddr_in target{};
 			target.sin_family = AF_INET;
-			target.sin_port = htons(discovery_port);
+			target.sin_port = htons(Discovery());
 			const auto wire = Encode(Hello(Query));
 			for (auto addr : {std::uint32_t(INADDR_BROADCAST), std::uint32_t(INADDR_LOOPBACK)}) {
 				target.sin_addr.s_addr = htonl(addr);
@@ -309,11 +331,11 @@ struct Session {
 			if (n < 0) break;
 			if (n != static_cast<int>(sizeof(Wire))) continue;
 			const auto p = Decode(bytes);
-			if (p[1] != magic || p[2] != room) continue;
+			if (p[1] != magic + channel || p[2] != room) continue;
 			if (Host() && p[0] == Query) {
 				auto reply = Hello(Offer);
 				reply[7] = port;
-				reply[8] = (phase != 2 || Count() >= (maximum ? std::min(maximum, capacity) : capacity)) ? 2 : 0;
+				reply[8] = Admitting() ? 0 : 2;
 				const auto wire = Encode(reply);
 				sendto(udp.fd, reinterpret_cast<const char*>(wire.data()), sizeof(wire), 0,
 					reinterpret_cast<sockaddr*>(&address), size);
@@ -343,7 +365,7 @@ struct Session {
 	bool Apply(const Packet& p) {
 		const int a = p[3], b = p[4], c = p[5];
 		if (p[0] == State && !Host()) {
-			if (a < 2 || a > 5 || b < 1 || b > capacity || (maximum && b > maximum) ||
+			if (a < 2 || a > 5 || b < 1 || b > Limit() ||
 					c < 2 || c > b || p[1] < 1) return false;
 			if (a == 2) {
 				if (!CancelTurns()) return false;
@@ -361,12 +383,24 @@ struct Session {
 			phase = a;
 			match = p[2];
 			seed = p[6];
-			map = p[7];
+			if (channel == Competition && phase == 5) last = p[7];
+			else map = p[7];
 			result = p[8];
 			return true;
 		}
 		if (generation != p[1] || match != p[2]) return false;
-		if (p[0] == Ready && Seat(a)) players[a - 1].ready = b != 0;
+		if (p[0] == Rules && channel == Competition && phase == 2 && a >= 0 && a <= 8 && b >= 1 && b <= 8) {
+			input_delay = a;
+			prediction = b;
+			for (auto& player : players) player.ready = false;
+		} else if (p[0] == MovedZone && channel == Village) {
+			moved_zone = a;
+			if (a == 1) visible_zone = b;
+		} else if (p[0] == Crowd && channel == Village) {
+			crowd = a;
+			zone_limit = b;
+			visible_zone = c;
+		} else if (p[0] == Ready && Seat(a)) players[a - 1].ready = b != 0;
 		else if (p[0] == Input && phase == 4 && Seat(a) && b >= 0 && b < INT_MAX && c >= 0 && c <= 255) {
 			if (b != players[a - 1].next || b - complete >= ahead || frames.size() >= queue_bytes / sizeof(Triple))
 				return false;
@@ -379,6 +413,10 @@ struct Session {
 		} else if (p[0] == Message && Seat(a) && messages.size() < 256) messages.push_back({a, b});
 		else if (p[0] == Turn && ordered) {
 			turn = {a, b, c};
+			if (channel == Table) {
+				delay = std::clamp(p[6], 0, 3600);
+				turn_deadline = Clock::now() + std::chrono::seconds(delay);
+			}
 			request = {};
 		} else if (p[0] == Event && ordered && events.size() < 256) {
 			events.push_back({a, b, c, p[6], p[7], p[8]});
@@ -409,7 +447,7 @@ struct Session {
 		if (policy && counter >= 999999) policy = 0;
 		if (policy) ++counter;
 		turn_deadline = Clock::now() + std::chrono::seconds(delay);
-		Deliver({Turn, 0, 0, counter, policy ? seat : 0, policy});
+		Deliver({Turn, 0, 0, counter, policy ? seat : 0, policy, channel == Table ? delay : 0});
 	}
 
 	void Verdict(int verdict, int value) {
@@ -462,34 +500,71 @@ struct Session {
 		Publish();
 	}
 
+	void NotifyCrowd() {
+		std::map<int, int> counts;
+		for (const auto& member : players) ++counts[member.zone];
+		for (int seat = 1; seat <= Count(); ++seat) {
+			const int zone = players[seat - 1].zone;
+			if (zone) Deliver({Crowd, 0, 0, counts.at(zone), zone_limits.at(zone), zone}, seat);
+		}
+	}
+
+	void ChangeZone(int from, int target, int cap) {
+		const auto reply = [&](int status) { Deliver({MovedZone, 0, 0, status, target}, from); };
+		if (target < 1 || target > 999999 || cap < 1 || cap > Limit()) return reply(-5);
+		if (zone_limits.count(target) && zone_limits.at(target) != cap) return reply(-3);
+		if (!zone_limits.count(target) && zone_limits.size() >= 256) return reply(-10);
+		auto& player = players[from - 1];
+		if (player.zone == target) return reply(1);
+		if (std::count_if(players.begin(), players.end(), [&](const auto& p) { return p.zone == target; }) >= cap)
+			return reply(-2);
+		zone_limits[target] = cap;
+		Move(from, target);
+		NotifyCrowd();
+		reply(1);
+	}
+
+	void Move(int from, int target) {
+		auto& player = players[from - 1];
+		Deliver({Clear}, from);
+		for (int i = 1; i <= Count(); ++i) if (i != from) {
+			const auto& peer = players[i - 1];
+			if (peer.zone == player.zone) Deliver({Gone, 0, 0, from}, i);
+			if (peer.zone == target && peer.moved) {
+				const auto& v = peer.position;
+				Deliver({Pose, 0, 0, i, v[0], v[1], v[2]}, from);
+			}
+		}
+		player.zone = target;
+		player.moved = false;
+	}
+
 	bool Action(int from, const Packet& p) {
 		if (!Seat(from)) return false;
 		const int a = p[3], b = p[4], c = p[5];
 		if (p[1] != generation || p[2] != match) {
 			// A roster change can overtake a pending CAS. Tell the same
 			// connection it failed so its event never waits indefinitely.
+			if (phase == 2 && p[0] == MoveZone && channel == Village) Deliver({MovedZone, 0, 0, -7}, from);
 			if (phase == 2 && p[0] == Cas && a >= 0 && a <= 999999)
 				Deliver({Cas, 0, 0, a, shared.count(a) ? shared.at(a) : 0, -1}, from);
 			return true;
 		}
 		auto& player = players[from - 1];
 		if (phase == 2) {
-			if (ordered && (p[0] == Turns || p[0] == Act || p[0] == Decide)) Ballot(from, p);
+			if (channel == Table && p[0] != Turns && p[0] != Act && p[0] != Decide) return false;
+			if (channel == Competition && p[0] != Ready) return false;
+			if (channel == Village && p[0] != MoveZone &&
+					(!player.zone || (p[0] != Say && p[0] != Message && p[0] != Cas && p[0] != Pose))) return false;
+			if (p[0] == MoveZone && channel == Village) ChangeZone(from, a, b);
+			else if (p[0] == Say && channel == Village) {
+				for (int i = 1; i <= Count(); ++i)
+					if (players[i - 1].zone == player.zone) Deliver({Message, 0, 0, from, a}, i);
+			} else if (ordered && (p[0] == Turns || p[0] == Act || p[0] == Decide)) Ballot(from, p);
 			else if (p[0] == Ready) Deliver({Ready, 0, 0, from, a != 0});
 			else if (p[0] == Message && a >= 0 && a <= Count()) Deliver({Message, 0, 0, from, b}, a);
-			else if (p[0] == Zone && a >= 0) {
-				Deliver({Clear}, from);
-				for (int i = 1; i <= Count(); ++i) if (i != from) {
-					const auto& peer = players[i - 1];
-					if (peer.zone == player.zone) Deliver({Gone, 0, 0, from}, i);
-					if (peer.zone == a && peer.moved) {
-						const auto& v = peer.position;
-						Deliver({Pose, 0, 0, i, v[0], v[1], v[2]}, from);
-					}
-				}
-				player.zone = a;
-				player.moved = false;
-			} else if (p[0] == Pose && c >= 0 && c <= 9) {
+			else if (p[0] == Zone && a >= 0) Move(from, a);
+			else if (p[0] == Pose && c >= 0 && c <= 9) {
 				player.position = {a, b, c};
 				player.moved = true;
 				for (int i = 1; i <= Count(); ++i)
@@ -550,8 +625,7 @@ struct Session {
 			const auto p = Decode(link.input.data() + i);
 			i += sizeof(Wire);
 			if (Host() && !link.seat) {
-				if (phase != 2 || p[0] != Join || !Compatible(p) || Count() >= capacity ||
-						(maximum && Count() >= maximum)) return false;
+				if (!Admitting() || p[0] != Join || !Compatible(p) || (channel == Table && p[7] != 1)) return false;
 				link.ordered = p[7] == 1;
 				link.seat = Count() + 1;
 				Lobby();
@@ -612,6 +686,8 @@ int NetplayParty::Get(const char* field) {
 	if (key == "error") return local.error;
 	if (key == "mode") return local.mode;
 	if (key == "seed") return local.seed;
+	if (key == "window") return local.prediction;
+	if (key == "delay") return local.input_delay;
 	if (key == "match") return local.match;
 	if (key == "map") return local.map;
 	if (key == "result") return local.VisiblePhase() == 5 ? local.result : 0;
@@ -681,5 +757,222 @@ void NetplayParty::CompareExchange(int key, int expected, int value) {
 	local.Command(Cas, key, expected, value);
 }
 int NetplayParty::Shared(int key) { return local.shared.count(key) ? local.shared.at(key) : 0; }
+
+namespace NetplayParty::V2 {
+namespace {
+// An acknowledged operation can be in flight in each domain independently.
+// The LAN adapter never multiplexes a map's CAS and a table's ballot reply.
+struct Slot {
+	Session& s;
+	int id = 0;
+	std::string_view waiting{};
+	Values inputs{};
+	int generation = 0;
+
+	void Clear() { id = 0; waiting = {}; }
+	void Stop() {
+		Clear();
+		s.Close();
+	}
+	bool Start(int request, std::string_view name, const Values& args, Values& out) {
+		id = request;
+		waiting = name;
+		inputs = args;
+		generation = s.generation;
+		return Poll(out);
+	}
+	bool Poll(Values& out) {
+		if (s.phase == 1) return false;
+		if (s.phase < 2) out[0] = s.error ? -s.error : -9;
+		else if (waiting == "map enter" || waiting == "map go") {
+			const bool initial = waiting == "map enter";
+			if (initial && (!generation || s.moved_zone == -7)) {
+				generation = s.generation;
+				s.moved_zone = 0;
+				s.Command(MoveZone, inputs[3], inputs[4]);
+			}
+			if (!s.moved_zone) return false;
+			out[0] = s.moved_zone;
+			if (initial && out[0] < 0) s.Close();
+		} else if (waiting == "map cas") {
+			if (!s.cas_status) return false;
+			out = {1, s.cas_status == 1, s.shared.count(inputs[0]) ? s.shared.at(inputs[0]) : 0};
+		} else if (waiting == "action") {
+			if (!s.status) return false;
+			out[0] = s.status;
+		} else if (waiting == "match ready") {
+			if (s.generation != generation) out[0] = -7;
+			else if (!s.Seat(s.self) || s.players[s.self - 1].ready != (inputs[0] != 0)) return false;
+			else out[0] = 1;
+		} else out[0] = 1;
+		Clear();
+		return true;
+	}
+};
+
+struct Native {
+	Session village, table;
+	Slot game, map, desk;
+	explicit Native(Session& s) : game{s}, map{village}, desk{table} {}
+
+	void Pump() {
+		for (auto* slot : {&game, &map, &desk})
+			if (slot->s.phase > 0) slot->s.Pump();
+	}
+	bool Active() const {
+		return game.s.phase > 0 || map.s.phase > 0 || desk.s.phase > 0;
+	}
+
+	bool Run(std::string_view name, const Values& v, int current_map, int id, Values& out) {
+		const auto split = name.find(' ');
+		const auto domain = name.substr(0, split);
+		const auto verb = name.substr(split + 1);
+		const auto answer = [&](int status) { out[0] = status; return true; };
+		if (domain == "sys") {
+			if (verb == "check") return answer(-11);
+			return answer(Available() && (verb == "has lock" || verb == "has roll" ||
+				verb == "has table" || verb == "has map"));
+		}
+		if (domain == "roll" && verb == "relay") return answer(1);
+		if (domain == "roll" && (verb == "routes" || verb == "hybrid")) return true;
+		if (domain == "ghost" && (verb == "begin" || verb == "sample" || verb == "discard" ||
+				verb == "point" || verb == "clear")) return true;
+		if (domain == "world" && (verb == "info" || verb == "persistent" || verb == "smooth" ||
+				verb == "attr" || verb == "clock" || verb == "entity" || verb == "zone" ||
+				verb == "who")) return true;
+		if (name == "raid info") return true;
+		if (domain != "map" && domain != "table" && domain != "match" && domain != "lock" && domain != "roll")
+			return answer(-3);
+		if (verb == "watch" || verb == "replay" || verb == "audience") return answer(-3);
+		Slot& slot = domain == "map" ? map : domain == "table" ? desk : game;
+		Session& s = slot.s;
+		if (verb == "open" || verb == "join" || verb == "create" || verb == "enter") {
+			const bool competition = &slot == &game;
+			if (slot.id || s.phase > 0 || (competition ? (table.phase > 0 || village.phase > 0) : game.s.phase > 0))
+				return answer(-6);
+			if (domain == "map") {
+				if (v[2] < 1 || v[3] < 1 || v[4] < 1 || v[4] > v[2]) return answer(-5);
+				s.Open(v[0], 0, 2, 1, v[2], 0, v[1], Village);
+			} else {
+				s.Open(v[0], verb == "open" ? 0 : verb == "join" ? 2 : 1,
+					competition ? int(domain == "roll") : 2, v[1], v[2], 0, v[3], competition ? Competition : Table);
+			}
+			return slot.Start(id, name, v, out);
+		}
+		if (verb == "leave") {
+			slot.Stop();
+			return answer(1);
+		}
+		if (name == "match phase") return answer(s.phase < 0 ? -s.error : s.VisiblePhase());
+		if (name == "match info") {
+			if (s.phase >= 2) out = {s.self, s.Count(), s.Host(), 0, s.rules};
+		} else if (name == "match result") {
+			if (s.VisiblePhase() == 5) out = {1, s.result, s.last};
+		} else if (name == "match rules") {
+			if (s.phase >= 2) out = {s.minimum, s.Limit(), s.input_delay, s.mode == 1 ? s.prediction : 0, 0};
+		} else if (name == "match ready_at") {
+			out[0] = s.Seat(v[0]) && s.players[v[0] - 1].ready;
+		} else if (name == "match recovery") return true;
+		else if (name == "map info") {
+			if (s.phase == 2) out = {s.self, s.Count(), s.crowd, s.visible_zone, s.generation};
+		} else if (name == "map crowd") {
+			if (s.phase == 2) out = {s.crowd, s.zone_limit, s.Limit()};
+		} else if (name == "map other") {
+			const auto found = s.positions.find(v[0]);
+			if (found != s.positions.end()) out = {1, found->second[0], found->second[1], found->second[2]};
+		} else if (name == "map get") {
+			if (s.shared.count(v[0])) out[0] = s.shared.at(v[0]);
+		} else if (name == "map hear") {
+			if (!s.messages.empty()) {
+				out = {1, s.messages.front()[0], s.messages.front()[1]};
+				s.messages.pop_front();
+			}
+		} else if (name == "table info") {
+			if (s.phase == 2) out = {s.self, s.Count(), s.Host(), s.turn[2] != 0};
+		} else if (name == "table turn") {
+			if (s.turn[2]) {
+				const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(s.turn_deadline - Clock::now());
+				out = {s.turn[0], s.turn[1], s.delay ? std::max(0, static_cast<int>((ms.count() + 999) / 1000)) : 0};
+			}
+		} else if (name == "table ask") {
+			if (s.Host() && s.request[0] && s.requested != s.request[0]) {
+				out = s.request;
+				s.requested = s.request[0];
+			}
+		} else if (name == "table event") {
+			if (!s.events.empty()) {
+				out = s.events.front();
+				s.events.pop_front();
+			}
+		} else if (slot.id) return answer(-6);
+		else if (name == "match loaded") {
+			if (s.phase != 3 || current_map <= 0 || current_map > 9999) return answer(-6);
+			s.Command(::Loaded, current_map);
+			return answer(s.phase < 0 ? -s.error : 1);
+		} else if (name == "match again") {
+			if (!s.Host() || s.VisiblePhase() != 5) return answer(-6);
+			s.Lobby();
+			return answer(1);
+		} else if (s.phase != 2) return answer(-6);
+		else if (name == "lock delay" || name == "roll window") {
+			if (!s.Host() || s.mode != static_cast<int>(domain == "roll")) return answer(-4);
+			if (v[0] < s.mode || v[0] > 8) return answer(-5);
+			s.Deliver({Rules, 0, 0, s.mode ? 0 : v[0], s.mode ? v[0] : 4});
+			return answer(1);
+		} else if (name == "match ready") {
+			if (v[0] != 0 && v[0] != 1) return answer(-5);
+			s.Command(::Ready, v[0]);
+			return slot.Start(id, name, v, out);
+		} else if (name == "match start") {
+			s.Launch();
+			return answer(s.phase == 3 ? 1 : -s.error);
+		} else if (name == "map go") {
+			s.moved_zone = 0;
+			s.Command(MoveZone, v[0], v[1]);
+			return slot.Start(id, name, v, out);
+		} else if (name == "map cas") {
+			if (v[0] < 0 || v[0] > 999999) return answer(-5);
+			s.cas_status = 0;
+			s.Command(Cas, v[0], v[1], v[2]);
+			return slot.Start(id, name, v, out);
+		} else if (name == "map pose") {
+			if (v[2] >= 0 && v[2] <= 9) s.Command(::Pose, v[0], v[1], v[2]);
+		} else if (name == "map tell") {
+			if (v[0] >= 0 && v[0] <= s.Count()) s.Command(Message, v[0], v[1]);
+		} else if (name == "map say") s.Command(Say, v[0]);
+		else if (domain == "table" && s.ordered) {
+			s.status = 0;
+			if (verb == "host" || verb == "auto") s.Command(Turns, verb == "host" ? 1 : 2, v[0], v[1], v[2]);
+			else if (verb == "end") s.Command(Turns);
+			else if (verb == "play") s.Command(Act, v[0], v[1], v[2]);
+			else if (verb == "judge") s.Command(Decide, v[0], v[1], v[2]);
+			else return answer(-3);
+			return slot.Start(id, "action", v, out);
+		} else return answer(-3);
+		return true;
+	}
+};
+Native native(local);
+}
+
+bool Active() { return native.Active(); }
+void Pump() { native.Pump(); }
+void Drop(int id) {
+	for (auto* slot : {&native.game, &native.map, &native.desk})
+		if (slot->id == id) slot->Stop();
+}
+void Reset() {
+	for (auto* slot : {&native.game, &native.map, &native.desk}) slot->Stop();
+}
+bool Run(std::string_view name, const Values& inputs, int, int map, int id, Values& out) {
+	return native.Run(name, inputs, map, id, out);
+}
+bool Poll(int id, Values& out) {
+	for (auto* slot : {&native.game, &native.map, &native.desk})
+		if (slot->id == id) return slot->Poll(out);
+	out[0] = -7;
+	return true;
+}
+}
 
 #endif

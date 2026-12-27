@@ -216,6 +216,8 @@ add_library(${PROJECT_NAME} OBJECT
 	src/game_netplay.h
 	src/netplay_rollback.h
 	src/netplay_party_commands.h
+	src/netplay_v2_catalog.h
+	src/netplay_v2_commands.h
 	src/netplay_party_timeline.h
 	src/netplay_party_transport.h
 	src/game_config_game.h

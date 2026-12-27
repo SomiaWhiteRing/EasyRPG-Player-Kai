@@ -2,10 +2,22 @@
 #define EP_NETPLAY_PARTY_TRANSPORT_H
 
 #include <array>
+#include <string_view>
 
 // Local adapter for the party command interpreter. All public seats are
 // 1-based, with seat zero reserved for a viewer. Frames start at zero.
 namespace NetplayParty {
+	namespace V2 {
+		using Values = std::array<int, 6>;
+		// False means that the interpreter must poll again on the next tick.
+		bool Run(std::string_view name, const Values& inputs, int count, int map, int id, Values& out);
+		bool Poll(int id, Values& out);
+		void Drop(int id);
+		void Reset();
+		void Pump();
+		bool Active();
+	}
+
 	int Get(const char* field);
 	void Open(int room, int kind, int mode, int minimum, int maximum, int role, int rules);
 	void Close();

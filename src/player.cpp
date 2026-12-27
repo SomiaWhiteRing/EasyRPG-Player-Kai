@@ -512,6 +512,9 @@ void Player::MainLoop() {
 		if (DisplayUi->IsFocusPaused()) break;
 
 		Scene::old_instances.clear();
+#if defined(_WIN32) && defined(HAVE_NLOHMANN_JSON)
+		Game_Netplay::V2::Pump();
+#endif
 #ifdef PLAYER_WEB
 		if (game_config.NetplayActive()) show_local_change |= Game_Netplay::TakeLocalInputChange();
 #endif

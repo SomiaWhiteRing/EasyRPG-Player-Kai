@@ -3,6 +3,35 @@
 #include <emscripten.h>
 
 namespace NetplayParty {
+namespace V2 {
+bool Run(std::string_view name, const Values& inputs, int count, int map, int id, Values& out) {
+	// Signature names come from the static catalog, never untrusted script.
+	return EM_ASM_INT({
+		const start = $1 >>> 2;
+		const v = Module.party?.v2;
+		const op = UTF8ToString($0);
+		const reply = v ? v.run(op, Array.from(HEAP32.subarray(start, start + $2)), $3, $4)
+			: (op.startsWith("sys has ") ? [0] : [-3]);
+		if (reply == null) return 0;
+		if (reply.length <= 6) HEAP32.set(reply, $5 >>> 2);
+		return 1;
+	}, name.data(), inputs.data(), count, map, id, out.data());
+}
+bool Poll(int id, Values& out) {
+	return EM_ASM_INT({
+		const v = Module.party?.v2;
+		const reply = v ? v.poll($0) : [-9];
+		if (reply == null) return 0;
+		if (reply.length <= 6) HEAP32.set(reply, $1 >>> 2);
+		return 1;
+	}, id, out.data());
+}
+void Drop(int id) { EM_ASM({ Module.party?.v2?.drop($0); }, id); }
+void Reset() { EM_ASM({ Module.party?.v2?.reset(); }); }
+void Pump() {}
+bool Active() { return EM_ASM_INT({ return Number(!!Module.party?.v2?.active()); }); }
+}
+
 int Get(const char* field) {
 	return EM_ASM_INT({ return Module.party?.get(UTF8ToString($0)) ?? 0; }, field);
 }
