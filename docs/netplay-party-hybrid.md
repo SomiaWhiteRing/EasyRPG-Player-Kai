@@ -46,18 +46,3 @@
 - 开启者不超过五人时两两尝试。超过五人后，每人只连接开启名单中前后各两位，首尾相接。其余玩家仍通过中继互通。
 - 单条直连测速 1.2 秒无应答就停发直连输入，通道可用时会继续测速。通道关闭或穿透失败时照常走中继。多人直连不提供 TURN。
   中继断线时按原规则尝试恢复，本局恢复后继续走中继。
-
-## 开发者复测
-
-取对应版本的 Kai 和 VIPRPG-ZH-Archive。在空目录中使用 Node.js 24，替换下面两处仓库路径。
-已有本机 Chromium 时可设置环境变量 `CHROMIUM_PATH`，跳过浏览器安装。
-
-```sh
-npm install --no-save --no-package-lock ws@8 playwright
-npx playwright install chromium
-node /path/to/Kai/tools/netplay-party-hybrid-browser.mjs /path/to/VIPRPG-ZH-Archive
-```
-
-脚本使用四个独立 Chromium 上下文、真实 WebRTC 数据通道、本机 STUN 和 WebSocket，给中继下行增加 38 毫秒延迟。
-前三人开启直连，第四人只走中继。第 24 帧切断第一人的直连，第 48 帧切断其余直连。跑完 72 帧，每端应有 288 条唯一的确认输入并以相同结果结算。
-该测试覆盖浏览器传输和房间服务，公网穿透率和实际游戏帧率需按部署环境另测。

@@ -1,7 +1,5 @@
 // Native party rooms use a separate discovery protocol and a TCP star.
-// Only the socket adapter differs in the standalone POSIX loopback test.
-#if defined(HAVE_NLOHMANN_JSON) && (defined(_WIN32) || defined(KAI_PARTY_LAN_TEST))
-#ifdef _WIN32
+#if defined(HAVE_NLOHMANN_JSON) && defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -10,14 +8,6 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <cerrno>
-#include <fcntl.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
 
 #include "netplay_party_transport.h"
 
@@ -53,7 +43,6 @@ enum Op { Query = 1, Offer, Join, State, Ready, Loaded, Input, Finish, Message,
 	Zone, Pose, Gone, Clear, Cas, Shared, Ping, Turns, Act, Decide, Turn, Event, Reply, Rules, MoveZone, MovedZone, Crowd, Say };
 static_assert(sizeof(Packet) == 36);
 
-#ifdef _WIN32
 using Handle = SOCKET;
 using AddressLength = int;
 constexpr Handle invalid = INVALID_SOCKET;
@@ -71,16 +60,6 @@ bool Nonblocking(Handle fd) {
 	return ioctlsocket(fd, FIONBIO, &yes) == 0;
 }
 void Release(Handle fd) { closesocket(fd); }
-#else
-using Handle = int;
-using AddressLength = socklen_t;
-constexpr Handle invalid = -1;
-constexpr int send_flags = MSG_NOSIGNAL;
-bool Blocked() { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS; }
-bool Available() { return true; }
-bool Nonblocking(Handle fd) { return fcntl(fd, F_SETFL, O_NONBLOCK) == 0; }
-void Release(Handle fd) { close(fd); }
-#endif
 
 struct Socket {
 	Handle fd = invalid;

@@ -144,13 +144,6 @@ Windows 局域网通过 UDP 39220 发现房主，使用独立 TCP 连接。无�
 若停在大厅且 `@netplay party error 20` 得到 10，先减少人数或等其他房间结束，不要每帧重发开赛请求。
 长局断线恢复也要求原入口仍有效。
 
-在归档站仓库安装 `ws` 后，从相邻的 Kai 仓库运行下面的命令。它在本机创建一个锁步房间，
-让 32 名玩家和 4 名观众一起玩 60 秒，每秒 60 帧。负载测试不包含游戏渲染。
-
-```sh
-node tools/netplay-party-load.mjs ../VIPRPG-ZH-Archive 0 32 4 60 1 60
-```
-
 ## 进一步制作
 
 [轮流行动、常驻世界和异步玩法](netplay-party-world.md)　[回滚房自动选线](netplay-party-hybrid.md)
