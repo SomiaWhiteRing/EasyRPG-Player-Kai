@@ -62,7 +62,7 @@ test('party URL retains signed identity and archive, never seats via the paired 
   assert.equal(socket.url.searchParams.get('archive'), '42');
   assert.equal(socket.url.searchParams.get('kaiParty'), '1');
   assert.equal(socket.url.searchParams.get('roomAccess'), '1');
-  assert.deepEqual(socket.sent[0], {op: 'join', kind: 0, mode: 0, min: 3, max: 0, role: 0, rules: 1});
+  assert.deepEqual(socket.sent[0], {op: 'join', kind: 0, mode: 0, min: 3, max: 0, role: 0, rules: 1, flow: 1, batch: 1});
   assert.equal(party.get('phase'), 2);
   assert.equal(party.isReady(1), 1);
   assert.equal(party.isReady(2), 0);
@@ -111,6 +111,36 @@ test('ahead columns never hide lagging seats, echoes are consumed exactly once, 
   start();
   assert.equal(party.takeFrame(0), null);
   assert.equal(party.input(0, 5), true);
+});
+
+test('rollback batches correct earlier gaps before taking newer input, including duplicate echoes', () => {
+  const {party, socket, start} = fixture(0, 1, 3);
+  assert.equal(socket.sent[0].batch, 1);
+  start();
+  party.input(0, 3);
+  party.input(1, 4);
+  const deliver = inputs => socket.deliver({op: 'inputs', match: 707, inputs});
+  deliver([[1, 0, 3], [1, 1, 4]]);
+  assert.deepEqual([...party.takeFrame(1)], [1, 0, 3]);
+  deliver([[3, 0, 9], [3, 1, 0], [2, 0, 7], [1, 1, 4]]);
+  const samples = [];
+  for (let item; item = party.takeFrame(1);) samples.push([...item]);
+  assert.deepEqual(samples, [[3, 0, 9], [2, 0, 7], [1, 1, 4], [3, 1, 0]]);
+  deliver([[2, 1, 255]]);
+  assert.deepEqual([...party.takeFrame(1)], [2, 1, 255]);
+  assert.equal(party.get('phase'), 4);
+  party.close();
+});
+
+test('malformed, oversized or unnegotiated rollback batches cannot populate the input queue', () => {
+  for (const [mode, inputs] of [[1, []], [1, Array(17).fill([2, 0, 3])],
+    [1, [[2, 0, 1], [3, 0]]], [1, [[2, 0, 256]]], [0, [[2, 0, 1]]]]) {
+    const {party, socket, start} = fixture(0, mode, 3);
+    start();
+    socket.deliver({op: 'inputs', match: 707, inputs});
+    assert.equal(party.get('error'), 5);
+    assert.equal(party.takeFrame(0), null);
+  }
 });
 
 test('recovery requests the first incomplete row, sends only missing local inputs and ignores superseded socket callbacks', () => {
@@ -281,4 +311,58 @@ test('world updates are scoped, old replies cannot complete a newer command and 
   party.close();
   assert.equal(party.query('clock',1).length, 0);
   assert.equal(party.get('status'), -9);
+});
+
+test('roster changes reindex every avatar while preserving monsters, attributes and clocks', () => {
+  const {party, socket, status} = fixture(0, 2, 3);
+  assert.equal(socket.sent[0].rosterDelta, 1);
+  assert.equal(socket.sent[0].zoneBatch, 1);
+  socket.deliver(status(2, {world:1, roster:5, removed:0}));
+  const part = {op:'snapshot', epoch:0, version:5, seq:1, total:2};
+  socket.deliver({...part, page:0, rows:[[0,1,5,4,2,7,8],[1,1,8,22],[2,1,28,4]]});
+  assert.equal(party.query('entity',1).length, 0);
+  socket.deliver({...part, page:1, rows:[[0,-3,2,1,4,1,2],[0,-2,3,4,2,1,1],[3,15]]});
+  assert.equal(party.get('wallet'), 15);
+  socket.deliver({op:'poses', rows:[[1,5,3,4],[2,7,4,2]]});
+  assert.equal(party.getPose(1), null);
+  assert.deepEqual([...party.getPose(2)], [7,4,2]);
+  socket.deliver(status(2, {world:1, count:2, roster:6, removed:2}));
+  assert.deepEqual([...party.query('entity',-2)], [2,1,4,1,2]);
+  assert.equal(party.query('entity',-3).length, 0);
+  assert.equal(party.getPose(2), null);
+  assert.deepEqual([...party.query('get_attr',1,8)], [22]);
+  assert.deepEqual([...party.query('clock',1)], [28,4]);
+  socket.deliver({op:'update', epoch:0, seq:2, name:'entity', values:[-2,4,4,2,1,3]});
+  assert.deepEqual([...party.query('entity',-2)], [4,4,2,1,3]);
+});
+
+test('a missing roster or snapshot page requests one repair and times out safely', () => {
+  const {party, socket, status, timers} = fixture(0, 2);
+  const baseline = {world:1, roster:1, removed:0};
+  socket.deliver(status(2, baseline));
+  const part = {op:'snapshot', epoch:0, version:1, seq:1, total:1, page:0, rows:[[2,1,28,4]]};
+  socket.deliver(part);
+  socket.deliver({...part, version:3, seq:2});
+  assert.deepEqual(socket.sent.at(-1), {op:'resync', epoch:0});
+  socket.deliver(status(2, {...baseline, roster:3, repair:1}));
+  socket.deliver({...part, version:3, seq:3, rows:[[2,1,35,5]]});
+  assert.deepEqual([...party.query('clock',1)], [35,5]);
+  socket.deliver({op:'update',epoch:0,seq:4,name:'clock',values:[1,42,6]});
+  assert.deepEqual([...party.query('clock',1)], [42,6]);
+  socket.deliver({...part, version:3, seq:5, total:2});
+  assert.deepEqual([...party.query('clock',1)], [42,6]);
+  [...timers].at(-1)();
+  assert.equal(socket.sent.filter(p => p.op === 'resync').length, 2);
+  socket.deliver(status(2, {...baseline, roster:3, repair:1}));
+  socket.deliver({...part, version:3, seq:6, total:2});
+  [...timers].at(-1)();
+  assert.equal(party.get('error'), 9);
+  assert.equal(party.get('phase'), -1);
+});
+
+test('acknowledge the relay delivery marker without waiting for the game frame', () => {
+  const {socket} = fixture(0, 2);
+  assert.equal(socket.sent[0].flow, 1);
+  socket.deliver({op:'drain',id:11});
+  assert.deepEqual(socket.sent.at(-1), {op:'ack',id:11});
 });
